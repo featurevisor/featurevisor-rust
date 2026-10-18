@@ -53,6 +53,237 @@ const DATAFILE: &str = r#"{
   }
 }"#;
 
+#[tokio::test]
+async fn shared_provider_conformance() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../conformance/openfeature-provider.json")).unwrap();
+    assert_eq!(fixture["kind"], "featurevisor.openfeature-provider");
+    assert_eq!(fixture["schemaVersion"], 1);
+    let cases = fixture["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    let make_provider = |field: &str| {
+        FeaturevisorProvider::new(FeaturevisorProviderOptions {
+            featurevisor_options: FeaturevisorOptions {
+                datafile: Some(DatafileInput::Json(fixture["datafile"].to_string())),
+                log_level: Some(LogLevel::Fatal),
+                ..Default::default()
+            },
+            targeting_key_field: field.to_string(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let provider = make_provider("userId");
+    fn portable_value(value: &open_feature::Value) -> serde_json::Value {
+        use open_feature::Value;
+        match value {
+            Value::Bool(v) => serde_json::json!(v),
+            Value::Int(v) => serde_json::json!(v),
+            Value::Float(v) => serde_json::json!(v),
+            Value::String(v) => serde_json::json!(v),
+            Value::Array(v) => serde_json::Value::Array(v.iter().map(portable_value).collect()),
+            Value::Struct(v) => serde_json::Value::Object(
+                v.fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), portable_value(v)))
+                    .collect(),
+            ),
+        }
+    }
+    let context_for = |source: &serde_json::Value| {
+        let mut context = EvaluationContext::default();
+        if let Some(key) = source
+            .get("targetingKey")
+            .and_then(serde_json::Value::as_str)
+        {
+            context = context.with_targeting_key(key);
+        }
+        for (key, value) in source.as_object().unwrap() {
+            if key != "targetingKey" {
+                if let Some(text) = value.as_str() {
+                    context = context.with_custom_field(key, text);
+                } else if let Some(boolean) = value.as_bool() {
+                    context = context.with_custom_field(key, boolean);
+                }
+            }
+        }
+        context
+    };
+    let mut executed = 0;
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let source = case["context"].clone();
+        let context = context_for(&source);
+        let key = case["flagKey"].as_str().unwrap();
+        let expected = &case["expected"];
+        if name == "feature JSON null" || name == "global JSON null" {
+            // The upstream Rust structure type has no null representation.
+            // Exercise this accepted native limitation instead of skipping it.
+            let error = provider
+                .resolve_struct_value(key, &context)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, EvaluationErrorCode::TypeMismatch, "{name}");
+            assert_eq!(case["context"], source, "{name} input mutated");
+            executed += 1;
+            continue;
+        }
+        match case["type"].as_str().unwrap() {
+            "boolean" => match provider.resolve_bool_value(key, &context).await {
+                Ok(result) => {
+                    assert_eq!(result.value, expected["value"].as_bool().unwrap(), "{name}");
+                    if let Some(reason) = expected["reason"].as_str() {
+                        assert_eq!(result.reason.unwrap().to_string(), reason, "{name}");
+                    }
+                    assert!(expected.get("errorCode").is_none(), "{name}");
+                }
+                Err(error) => assert_eq!(
+                    error.code.to_string(),
+                    expected["errorCode"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{name}: unexpected {error:?}")),
+                    "{name}"
+                ),
+            },
+            "string" => match provider.resolve_string_value(key, &context).await {
+                Ok(result) => {
+                    assert_eq!(result.value, expected["value"].as_str().unwrap(), "{name}");
+                    if let Some(reason) = expected["reason"].as_str() {
+                        assert_eq!(result.reason.unwrap().to_string(), reason, "{name}");
+                    }
+                    assert_eq!(
+                        result.variant.as_deref(),
+                        expected["variant"].as_str(),
+                        "{name}"
+                    );
+                    assert!(expected.get("errorCode").is_none(), "{name}");
+                }
+                Err(error) => assert_eq!(
+                    error.code.to_string(),
+                    expected["errorCode"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{name}: unexpected {error:?}")),
+                    "{name}"
+                ),
+            },
+            "object" => match provider.resolve_struct_value(key, &context).await {
+                Ok(result) => {
+                    assert!(
+                        expected.get("errorCode").is_none(),
+                        "{name}: unexpected success"
+                    );
+                    let actual = portable_value(&open_feature::Value::Struct(result.value));
+                    assert_eq!(actual, expected["value"], "{name}");
+                    if let Some(reason) = expected["reason"].as_str() {
+                        assert_eq!(result.reason.unwrap().to_string(), reason, "{name}");
+                    }
+                }
+                Err(error) => assert_eq!(
+                    error.code.to_string(),
+                    expected["errorCode"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{name}: unexpected {error:?}")),
+                    "{name}"
+                ),
+            },
+            other => panic!("unknown case type {other}"),
+        }
+        assert_eq!(case["context"], source, "{name} input mutated");
+        executed += 1;
+    }
+    assert_eq!(executed, cases.len());
+    for case in fixture["targetingCases"].as_array().unwrap() {
+        let source = case["context"].clone();
+        let result = provider
+            .resolve_bool_value("targetOnly", &context_for(&source))
+            .await;
+        assert_eq!(
+            result.map(|details| details.value).unwrap_or(false),
+            case["expectedValue"].as_bool().unwrap(),
+            "{}",
+            case["name"]
+        );
+        assert_eq!(case["context"], source);
+    }
+    let custom = make_provider("accountId");
+    let case = &fixture["customTargetingCase"];
+    assert_eq!(
+        custom
+            .resolve_bool_value(
+                case["flagKey"].as_str().unwrap(),
+                &context_for(&case["context"])
+            )
+            .await
+            .unwrap()
+            .value,
+        case["expectedValue"].as_bool().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn client_preserves_explicit_empty_targeting_key() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../conformance/openfeature-provider.json")).unwrap();
+    let make_provider = |field: &str| {
+        FeaturevisorProvider::new(FeaturevisorProviderOptions {
+            featurevisor_options: FeaturevisorOptions {
+                datafile: Some(DatafileInput::Json(fixture["datafile"].to_string())),
+                log_level: Some(LogLevel::Fatal),
+                ..Default::default()
+            },
+            targeting_key_field: field.to_string(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let mut api = OpenFeature::default();
+    api.set_provider(make_provider("userId")).await;
+    let client = api.create_client();
+    let source = EvaluationContext::default().with_custom_field("userId", "forced");
+    assert!(
+        client
+            .get_bool_details("targetOnly", Some(&source), None)
+            .await
+            .unwrap()
+            .value
+    );
+    let empty = source.clone().with_targeting_key("");
+    assert!(!client
+        .get_bool_details("targetOnly", Some(&empty), None)
+        .await
+        .map(|details| details.value)
+        .unwrap_or(false));
+    let other = source.clone().with_targeting_key("other");
+    assert!(!client
+        .get_bool_details("targetOnly", Some(&other), None)
+        .await
+        .map(|details| details.value)
+        .unwrap_or(false));
+    assert_eq!(
+        source.custom_fields.get("userId"),
+        EvaluationContext::default()
+            .with_custom_field("userId", "forced")
+            .custom_fields
+            .get("userId")
+    );
+    api.shutdown().await;
+
+    let mut custom_api = OpenFeature::default();
+    custom_api.set_provider(make_provider("accountId")).await;
+    let account = EvaluationContext::default()
+        .with_targeting_key("")
+        .with_custom_field("accountId", "old");
+    assert!(
+        custom_api
+            .create_client()
+            .get_bool_details("accountTargeted", Some(&account), None)
+            .await
+            .unwrap()
+            .value
+    );
+    custom_api.shutdown().await;
+}
+
 fn provider() -> FeaturevisorProvider {
     FeaturevisorProvider::new(FeaturevisorProviderOptions {
         featurevisor_options: FeaturevisorOptions {
@@ -157,6 +388,27 @@ async fn resolves_flags_variations_variables_and_global_variables() {
             .fields
             .get("source"),
         Some(&open_feature::Value::String("global".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn global_variable_name_can_equal_the_variation_selector() {
+    let provider = FeaturevisorProvider::new(FeaturevisorProviderOptions {
+        featurevisor_options: FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(DATAFILE.to_string())),
+            ..Default::default()
+        },
+        variation_key: "supportEmail".to_string(),
+        ..Default::default()
+    })
+    .expect("valid provider");
+    assert_eq!(
+        provider
+            .resolve_string_value("variable:supportEmail", &EvaluationContext::default())
+            .await
+            .unwrap()
+            .value,
+        "support@example.com"
     );
 }
 
@@ -321,6 +573,79 @@ async fn maps_targeting_split_and_disabled_reasons() {
 }
 
 #[tokio::test]
+async fn maps_feature_conditions_unmet_to_disabled() {
+    let provider = FeaturevisorProvider::new(FeaturevisorProviderOptions {
+        featurevisor_options: FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(
+                serde_json::json!({
+                    "schemaVersion": "2", "revision": "reason", "segments": {},
+                    "features": {
+                        "dependent": {
+                            "bucketBy": "userId", "requiredFeatures": ["missing"],
+                            "traffic": [{ "key": "all", "segments": "*", "percentage": 100000 }]
+                        }
+                    }
+                })
+                .to_string(),
+            )),
+            log_level: Some(LogLevel::Fatal),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .expect("provider");
+
+    let result = provider
+        .resolve_bool_value("dependent", &EvaluationContext::default())
+        .await
+        .expect("disabled value");
+    assert!(!result.value);
+    assert_eq!(result.reason, Some(EvaluationReason::Disabled));
+    assert_eq!(
+        result
+            .flag_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.values.get("featurevisorReason")),
+        Some(&FlagMetadataValue::String("conditions_unmet".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn maps_conditions_unmet_to_disabled() {
+    let datafile = r#"{
+      "schemaVersion":"2","revision":"required-variable-provider","segments":{},"features":{},
+      "variables":{
+        "gate":{"type":"boolean","defaultValue":false},
+        "subject":{"type":"string","defaultValue":"available","disabledValue":"blocked",
+          "conditions":[{"variable":"gate","operator":"equals","value":true}]}
+      }
+    }"#;
+    let provider = FeaturevisorProvider::new(FeaturevisorProviderOptions {
+        featurevisor_options: FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(datafile.to_string())),
+            log_level: Some(LogLevel::Fatal),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .expect("provider");
+
+    let result = provider
+        .resolve_string_value("variable:subject", &EvaluationContext::default())
+        .await
+        .expect("disabled value");
+    assert_eq!(result.value, "blocked");
+    assert_eq!(result.reason, Some(EvaluationReason::Disabled));
+    assert_eq!(
+        result
+            .flag_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.values.get("featurevisorReason")),
+        Some(&FlagMetadataValue::String("conditions_unmet".to_string()))
+    );
+}
+
+#[tokio::test]
 async fn exposes_metadata_and_works_through_openfeature_client() {
     let provider = provider();
     assert_eq!(provider.metadata().name, "Featurevisor");
@@ -359,6 +684,10 @@ async fn reports_parse_errors_and_recovers_after_valid_datafile() {
     .expect("provider configuration");
 
     assert_eq!(
+        provider.status(),
+        open_feature::provider::ProviderStatus::Error
+    );
+    assert_eq!(
         provider
             .resolve_bool_value("checkout", &EvaluationContext::default())
             .await
@@ -366,9 +695,13 @@ async fn reports_parse_errors_and_recovers_after_valid_datafile() {
             .code,
         EvaluationErrorCode::ParseError
     );
-    provider
+    assert!(provider
         .featurevisor()
-        .set_datafile(DatafileInput::Json(DATAFILE.to_string()), true);
+        .set_datafile(DatafileInput::Json(DATAFILE.to_string()), true));
+    assert_eq!(
+        provider.status(),
+        open_feature::provider::ProviderStatus::Ready
+    );
     assert!(
         provider
             .resolve_bool_value(
@@ -380,9 +713,13 @@ async fn reports_parse_errors_and_recovers_after_valid_datafile() {
             .value
     );
 
-    provider
+    assert!(!provider
         .featurevisor()
-        .set_datafile(DatafileInput::Json("{".to_string()), true);
+        .set_datafile(DatafileInput::Json("{".to_string()), true));
+    assert_eq!(
+        provider.status(),
+        open_feature::provider::ProviderStatus::Error
+    );
     assert_eq!(
         provider
             .resolve_bool_value("checkout", &EvaluationContext::default())
@@ -394,6 +731,93 @@ async fn reports_parse_errors_and_recovers_after_valid_datafile() {
 }
 
 struct CloseModule(Arc<AtomicUsize>);
+
+#[tokio::test]
+async fn client_updates_errors_recovery_and_shutdown_ownership() {
+    for borrowed in [false, true] {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let options = FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(
+                if borrowed { DATAFILE } else { "{" }.to_string(),
+            )),
+            log_level: Some(LogLevel::Fatal),
+            modules: vec![Arc::new(CloseModule(Arc::clone(&closed)))],
+            ..Default::default()
+        };
+        let provider = if borrowed {
+            FeaturevisorProvider::from_featurevisor(create_featurevisor(options)).unwrap()
+        } else {
+            FeaturevisorProvider::new(FeaturevisorProviderOptions {
+                featurevisor_options: options,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let instance = provider.featurevisor().clone();
+        let mut api = OpenFeature::default();
+        api.set_provider(provider).await;
+        let client = api.create_client();
+        let context = EvaluationContext::default().with_targeting_key("forced-user");
+        if !borrowed {
+            assert_eq!(
+                client
+                    .get_bool_value("checkout", Some(&context), None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                EvaluationErrorCode::ParseError
+            );
+        }
+        assert!(instance.set_datafile(DatafileInput::Json(DATAFILE.to_string()), true));
+        assert_eq!(
+            client
+                .get_bool_value("missing", Some(&context), None)
+                .await
+                .unwrap_err()
+                .code,
+            EvaluationErrorCode::FlagNotFound
+        );
+        assert_eq!(
+            client
+                .get_string_value("checkout:count", Some(&context), None)
+                .await
+                .unwrap_err()
+                .code,
+            EvaluationErrorCode::TypeMismatch
+        );
+        let updated = DATAFILE.replace("support@example.com", "updated@example.com");
+        assert!(instance.set_datafile(DatafileInput::Json(updated.clone()), true));
+        assert_eq!(
+            client
+                .get_string_value("variable:supportEmail", Some(&context), None)
+                .await
+                .unwrap(),
+            "updated@example.com"
+        );
+        assert!(!instance.set_datafile(DatafileInput::Json("{".to_string()), true));
+        assert_eq!(
+            client
+                .get_bool_value("checkout", Some(&context), None)
+                .await
+                .unwrap_err()
+                .code,
+            EvaluationErrorCode::ParseError
+        );
+        assert!(instance.set_datafile(DatafileInput::Json(updated), true));
+        assert!(client
+            .get_bool_value("checkout", Some(&context), None)
+            .await
+            .unwrap());
+        drop(client);
+        api.shutdown().await;
+        assert_eq!(closed.load(Ordering::SeqCst), usize::from(!borrowed));
+        if borrowed {
+            assert!(instance.is_enabled("checkout", None));
+        }
+        instance.close();
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+}
 
 impl FeaturevisorModule for CloseModule {
     fn close(&self) {

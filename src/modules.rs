@@ -34,11 +34,6 @@ pub trait FeaturevisorModule: Send + Sync {
     /// Sets up the module and optionally registers diagnostic subscriptions.
     fn setup(&self, _api: &ModuleApi) {}
 
-    /// Transforms evaluation options before the feature is evaluated.
-    fn before(&self, options: EvaluateOptions) -> EvaluateOptions {
-        options
-    }
-
     /// Transforms options before any feature or global variable evaluation.
     fn before_evaluation(&self, options: EvaluateOptions) -> EvaluateOptions {
         options
@@ -52,11 +47,6 @@ pub trait FeaturevisorModule: Send + Sync {
     /// Transforms the bucket value used for an evaluation.
     fn bucket_value(&self, options: ConfigureBucketValueOptions) -> u32 {
         options.bucket_value
-    }
-
-    /// Transforms an evaluation after defaults and evaluation details are applied.
-    fn after(&self, evaluation: Evaluation, _options: &EvaluateOptions) -> Evaluation {
-        evaluation
     }
 
     /// Transforms a result after any feature or global variable evaluation.

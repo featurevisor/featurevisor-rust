@@ -1,5 +1,5 @@
 use super::options::AssessDistributionOptions;
-use super::project::{build_datafile, input, list_targets, project_path, unique_targets};
+use super::project::{build_datafile_for_set, evaluation_selections, input, project_path};
 use crate::FeaturevisorOptions;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
@@ -11,37 +11,27 @@ fn print_count(label: &str, count: u64, total: u64) {
 }
 
 pub fn run(options: AssessDistributionOptions) -> Result<(), String> {
-    let project = project_path(&options.common.project_directory_path);
-    let targets: Vec<Option<String>> = if options.common.target.is_empty() {
-        vec![None]
-    } else {
-        let available = list_targets(&project)?;
-        for target in &options.common.target {
-            if !available.contains(target) {
-                return Err(format!("Unknown target \"{target}\""));
-            }
-        }
-        unique_targets(options.common.target.clone())
-            .into_iter()
-            .map(Some)
-            .collect()
-    };
+    let project = project_path(options.common.project_directory_path());
     let context_value: JsonValue =
         serde_json::from_str(&options.context).map_err(|error| error.to_string())?;
     let context = crate::helpers::json_to_context(&context_value)
         .ok_or_else(|| "Context must be a JSON object".to_string())?;
-    for target in targets {
-        let datafile = build_datafile(
+    let selections =
+        evaluation_selections(&project, &options.common, options.set.as_deref(), options.n)?;
+    for selection in selections {
+        let target = selection.target;
+        let datafile = build_datafile_for_set(
             &project,
             options.common.environment.as_deref(),
             target.as_deref(),
             options.common.inflate,
+            selection.set.as_deref(),
         )?;
         let f = crate::create_featurevisor(FeaturevisorOptions {
             datafile: Some(input(datafile)),
             ..Default::default()
         });
-        let iterations = options.n.max(1);
+        let iterations = options.n;
         let has_variations = f.has_variations(&options.feature);
         let mut flags = BTreeMap::<bool, u64>::new();
         let mut variations = BTreeMap::<String, u64>::new();
@@ -51,6 +41,12 @@ pub fn run(options: AssessDistributionOptions) -> Result<(), String> {
                 iteration_context.insert(
                     key.clone(),
                     crate::AttributeValue::String(Uuid::new_v4().to_string()),
+                );
+            }
+            if options.common.verbose {
+                println!(
+                    "Context: {}",
+                    serde_json::to_string(&iteration_context).map_err(|error| error.to_string())?
                 );
             }
             let enabled = f.is_enabled(&options.feature, Some(&iteration_context));
@@ -72,6 +68,9 @@ pub fn run(options: AssessDistributionOptions) -> Result<(), String> {
         );
         if let Some(target) = target {
             println!("  Target: {target}");
+        }
+        if let Some(set) = selection.set {
+            println!("  Set: {set}");
         }
         println!("  Iterations: {iterations}");
         println!("  Context: {}", options.context);

@@ -1,22 +1,32 @@
 use crate::emitter::Emitter;
-use crate::evaluate::{Evaluation, EvaluationType};
+use crate::evaluate::{Evaluation, EvaluationType, LiveState};
 use crate::events::{
     ContextSetDetails, EventDetails, EventHandler, EventName, StickyFeaturesSetDetails,
 };
-use crate::instance::{Featurevisor, OverrideOptions};
+use crate::instance::{ChildEvaluationState, Featurevisor, OverrideOptions};
 use crate::types::{
     Context, EvaluatedFeatures, EvaluatedVariables, StickyFeatures, StickyVariables, VariableValue,
 };
 use crate::Unsubscribe;
 use std::sync::{Arc, Mutex};
 
+fn unsubscribe_parent(shared: &Mutex<Option<Unsubscribe>>) {
+    let unsubscribe = shared.lock().ok().and_then(|mut slot| slot.take());
+    // Releasing a callback can run captured destructors. Keep both the child
+    // and subscription locks out of that call path.
+    if let Some(unsubscribe) = unsubscribe {
+        unsubscribe();
+    }
+}
+
 struct ChildInner {
     context: Context,
-    sticky_features: StickyFeatures,
-    sticky_variables: StickyVariables,
+    sticky_features: Arc<StickyFeatures>,
+    sticky_variables: Arc<StickyVariables>,
     emitter: Emitter,
-    parent_unsubscribers: Vec<Unsubscribe>,
+    parent_unsubscribers: Vec<Arc<Mutex<Option<Unsubscribe>>>>,
     closed: bool,
+    state_generation: u64,
 }
 
 #[derive(Clone)]
@@ -27,6 +37,21 @@ pub struct FeaturevisorChild {
 }
 
 impl FeaturevisorChild {
+    #[cfg(feature = "cli")]
+    pub(crate) fn segment_matches(
+        &self,
+        key: &str,
+        fallback: &std::collections::HashMap<String, crate::Segment>,
+        context: &Context,
+    ) -> Result<bool, String> {
+        let (_, features, variables) = self.options();
+        self.parent.segment_matches(
+            key,
+            fallback,
+            context,
+            Some(self.evaluation_state(features, variables, Some(context))),
+        )
+    }
     pub(crate) fn new(
         parent: Featurevisor,
         context: Context,
@@ -37,16 +62,17 @@ impl FeaturevisorChild {
             parent,
             inner: Arc::new(Mutex::new(ChildInner {
                 context,
-                sticky_features,
-                sticky_variables,
+                sticky_features: Arc::new(sticky_features),
+                sticky_variables: Arc::new(sticky_variables),
                 emitter: Emitter::default(),
                 parent_unsubscribers: Vec::new(),
                 closed: false,
+                state_generation: 0,
             })),
         }
     }
 
-    fn options(&self) -> (Context, StickyFeatures, StickyVariables) {
+    fn options(&self) -> (Context, Arc<StickyFeatures>, Arc<StickyVariables>) {
         self.inner
             .lock()
             .map(|inner| {
@@ -57,6 +83,37 @@ impl FeaturevisorChild {
                 )
             })
             .unwrap_or_default()
+    }
+
+    fn live_state(&self) -> LiveState {
+        let mut parent = self.parent.live_state();
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        parent.generation =
+            parent.generation.wrapping_mul(0x9e3779b97f4a7c15) ^ inner.state_generation;
+        parent.stored_context.extend(inner.context.clone());
+        parent.sticky_features = inner.sticky_features.clone();
+        parent.sticky_variables = inner.sticky_variables.clone();
+        parent
+    }
+
+    fn refresh_callback(&self) -> Arc<dyn Fn() -> LiveState + Send + Sync> {
+        let child = self.clone();
+        Arc::new(move || child.live_state())
+    }
+
+    fn evaluation_state(
+        &self,
+        sticky_features: Arc<StickyFeatures>,
+        sticky_variables: Arc<StickyVariables>,
+        context: Option<&Context>,
+    ) -> ChildEvaluationState {
+        ChildEvaluationState {
+            sticky_features,
+            sticky_variables,
+            live: self.refresh_callback(),
+            call_context: context.cloned().unwrap_or_default(),
+            plain_getter: false,
+        }
     }
 
     /// Updates the child context, either merging with or replacing its stored context.
@@ -74,6 +131,7 @@ impl FeaturevisorChild {
             } else {
                 inner.context.extend(context);
             }
+            inner.state_generation += 1;
             (inner.context.clone(), inner.emitter.clone())
         };
         emitter.emit(
@@ -104,10 +162,11 @@ impl FeaturevisorChild {
                 return;
             }
             if replace {
-                inner.sticky_features = sticky;
+                inner.sticky_features = Arc::new(sticky);
             } else {
-                inner.sticky_features.extend(sticky);
+                Arc::make_mut(&mut inner.sticky_features).extend(sticky);
             }
+            inner.state_generation += 1;
             (
                 inner.sticky_features.keys().cloned().collect(),
                 inner.emitter.clone(),
@@ -133,10 +192,11 @@ impl FeaturevisorChild {
                 return;
             }
             if replace {
-                inner.sticky_variables = sticky;
+                inner.sticky_variables = Arc::new(sticky);
             } else {
-                inner.sticky_variables.extend(sticky);
+                Arc::make_mut(&mut inner.sticky_variables).extend(sticky);
             }
+            inner.state_generation += 1;
             (
                 inner.sticky_variables.keys().cloned().collect(),
                 inner.emitter.clone(),
@@ -157,43 +217,45 @@ impl FeaturevisorChild {
             event,
             EventName::ContextSet | EventName::StickyFeaturesSet | EventName::StickyVariablesSet
         ) {
-            return self
-                .inner
-                .lock()
-                .map(|inner| inner.emitter.on(event, callback))
-                .unwrap_or_else(|_| Box::new(|| {}));
+            let inner = match self.inner.lock() {
+                Ok(inner) => inner,
+                Err(_) => return Box::new(|| {}),
+            };
+            if inner.closed {
+                drop(inner);
+                return Box::new(|| {});
+            }
+            return inner.emitter.on(event, callback);
         }
         let unsubscribe = self.parent.parent_on(event, callback);
         let shared = Arc::new(Mutex::new(Some(unsubscribe)));
-        let shared_for_child = Arc::clone(&shared);
-        let shared_for_user = Arc::clone(&shared);
-        let child_cleanup: Unsubscribe = Box::new(move || {
-            if let Ok(mut unsubscribe) = shared_for_child.lock() {
-                if let Some(unsubscribe) = unsubscribe.take() {
-                    unsubscribe();
-                }
-            }
-        });
         if let Ok(mut inner) = self.inner.lock() {
             if inner.closed {
                 drop(inner);
-                child_cleanup();
+                unsubscribe_parent(&shared);
                 return Box::new(|| {});
             }
-            inner.parent_unsubscribers.push(child_cleanup);
+            inner.parent_unsubscribers.push(Arc::clone(&shared));
+        } else {
+            unsubscribe_parent(&shared);
+            return Box::new(|| {});
         }
+        let child = Arc::downgrade(&self.inner);
         Box::new(move || {
-            if let Ok(mut unsubscribe) = shared_for_user.lock() {
-                if let Some(unsubscribe) = unsubscribe.take() {
-                    unsubscribe();
+            if let Some(child) = child.upgrade() {
+                if let Ok(mut inner) = child.lock() {
+                    inner
+                        .parent_unsubscribers
+                        .retain(|entry| !Arc::ptr_eq(entry, &shared));
                 }
             }
+            unsubscribe_parent(&shared);
         })
     }
 
     /// Closes the child and removes its event subscriptions.
     pub fn close(&self) {
-        let unsubscribers = {
+        let (unsubscribers, emitter) = {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
                 Err(_) => return,
@@ -202,11 +264,15 @@ impl FeaturevisorChild {
                 return;
             }
             inner.closed = true;
-            inner.emitter.clear();
-            std::mem::take(&mut inner.parent_unsubscribers)
+            inner.state_generation += 1;
+            (
+                std::mem::take(&mut inner.parent_unsubscribers),
+                inner.emitter.clone(),
+            )
         };
+        emitter.clear();
         for unsubscribe in unsubscribers {
-            unsubscribe();
+            unsubscribe_parent(&unsubscribe);
         }
     }
 
@@ -217,28 +283,40 @@ impl FeaturevisorChild {
         variable_key: Option<&str>,
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
+        plain_getter: bool,
     ) -> Evaluation {
-        let (stored, sticky, _) = self.options();
+        let (stored, sticky_features, sticky_variables) = self.options();
         let mut merged = stored;
         if let Some(context) = context {
             merged.extend(context.clone());
         }
+        let mut child = self.evaluation_state(sticky_features, sticky_variables, context);
+        child.plain_getter = plain_getter;
         self.parent.evaluate_child(
             evaluation_type,
             feature_key,
             variable_key,
             Some(&merged),
             options,
-            sticky,
+            child,
         )
     }
     /// Evaluates a feature as a flag and returns evaluation details.
     pub fn evaluate_flag(&self, feature_key: &str, context: Option<&Context>) -> Evaluation {
-        self.evaluate(EvaluationType::Flag, feature_key, None, context, None)
+        self.evaluate(
+            EvaluationType::Flag,
+            feature_key,
+            None,
+            context,
+            None,
+            false,
+        )
     }
     /// Returns whether a feature is enabled for the supplied context.
     pub fn is_enabled(&self, feature_key: &str, context: Option<&Context>) -> bool {
-        self.evaluate_flag(feature_key, context).enabled == Some(true)
+        self.evaluate(EvaluationType::Flag, feature_key, None, context, None, true)
+            .enabled
+            == Some(true)
     }
     /// Evaluates a feature variation and returns evaluation details.
     pub fn evaluate_variation(
@@ -253,6 +331,7 @@ impl FeaturevisorChild {
             None,
             context,
             options,
+            false,
         )
     }
     /// Returns the selected variation value, if one is available.
@@ -262,7 +341,14 @@ impl FeaturevisorChild {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Option<String> {
-        let evaluation = self.evaluate_variation(feature_key, context, options);
+        let evaluation = self.evaluate(
+            EvaluationType::Variation,
+            feature_key,
+            None,
+            context,
+            options,
+            true,
+        );
         evaluation
             .variation_value
             .or_else(|| evaluation.variation.map(|variation| variation.value))
@@ -281,6 +367,7 @@ impl FeaturevisorChild {
             Some(variable_key),
             context,
             options,
+            false,
         )
     }
     /// Returns a feature variable value, if one is available.
@@ -291,12 +378,13 @@ impl FeaturevisorChild {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Option<VariableValue> {
+        let (_, sticky_features, sticky_variables) = self.options();
         self.parent.get_variable_with_sticky(
             feature_key,
             variable_key,
             self.get_context(context),
             options,
-            self.options().1,
+            self.evaluation_state(sticky_features, sticky_variables, context),
         )
     }
     /// Returns a variable as a boolean when its value has that type.
@@ -398,7 +486,7 @@ impl FeaturevisorChild {
         feature_keys: &[String],
         options: Option<&OverrideOptions>,
     ) -> EvaluatedFeatures {
-        let (stored, sticky, _) = self.options();
+        let (stored, sticky_features, sticky_variables) = self.options();
         let mut merged = stored;
         if let Some(context) = context {
             merged.extend(context.clone());
@@ -407,7 +495,8 @@ impl FeaturevisorChild {
             Some(&merged),
             feature_keys,
             options,
-            sticky,
+            sticky_features,
+            sticky_variables,
         )
     }
 
@@ -427,8 +516,7 @@ impl FeaturevisorChild {
             variable_key,
             Some(&merged),
             options,
-            sticky_features,
-            sticky_variables,
+            self.evaluation_state(sticky_features, sticky_variables, context),
         )
     }
 
@@ -440,20 +528,7 @@ impl FeaturevisorChild {
         options: Option<&OverrideOptions>,
     ) -> Option<VariableValue> {
         let evaluation = self.evaluate_global_variable(variable_key, context, options);
-        let is_json = evaluation
-            .variable
-            .as_ref()
-            .map(|variable| variable.variable_type == "json")
-            .unwrap_or(false);
-        let value = evaluation.variable_value?;
-        if is_json {
-            if let VariableValue::String(string) = &value {
-                return serde_json::from_str::<serde_json::Value>(string)
-                    .ok()
-                    .map(VariableValue::from_json);
-            }
-        }
-        Some(value)
+        self.parent.normalized_getter_value(&evaluation)
     }
 
     /// Returns a global variable as a boolean when its value has that type.
@@ -560,5 +635,68 @@ impl FeaturevisorChild {
                     .map(|value| (key, value))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{create_featurevisor, FeaturevisorOptions, SpawnOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ReenterOnDrop(FeaturevisorChild, Arc<AtomicUsize>);
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            assert!(self.0.inner.try_lock().is_ok());
+            let _ = self.0.get_context(None);
+            self.0.close();
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn unsubscribed_parent_events_do_not_accumulate_child_bookkeeping() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        let child = f.spawn(Context::new(), SpawnOptions::default());
+        for _ in 0..1000 {
+            let cleanup = child.on(EventName::DatafileSet, Arc::new(|_| {}));
+            assert_eq!(child.inner.lock().unwrap().parent_unsubscribers.len(), 1);
+            cleanup();
+            assert!(child.inner.lock().unwrap().parent_unsubscribers.is_empty());
+        }
+        let cleanup = child.on(EventName::DatafileSet, Arc::new(|_| {}));
+        let weak = Arc::downgrade(&child.inner);
+        child.close();
+        drop(child);
+        assert!(weak.upgrade().is_none());
+        cleanup();
+    }
+
+    #[test]
+    fn child_callback_destruction_can_reenter_close_and_parent_unsubscribe() {
+        for event in [EventName::ContextSet, EventName::DatafileSet] {
+            for explicit_close in [false, true] {
+                let f = create_featurevisor(FeaturevisorOptions::default());
+                let child = f.spawn(Context::new(), SpawnOptions::default());
+                let drops = Arc::new(AtomicUsize::new(0));
+                let callback = || {
+                    let probe = ReenterOnDrop(child.clone(), Arc::clone(&drops));
+                    Arc::new(move |_: &EventDetails| {
+                        let _ = &probe;
+                    }) as EventHandler
+                };
+                let cleanup = child.on(event, callback());
+                if explicit_close {
+                    child.close();
+                    cleanup();
+                } else {
+                    cleanup();
+                }
+                assert_eq!(drops.load(Ordering::SeqCst), 1);
+                let _ = child.on(event, callback());
+                assert_eq!(drops.load(Ordering::SeqCst), 2);
+                assert!(child.inner.lock().unwrap().parent_unsubscribers.is_empty());
+            }
+        }
     }
 }

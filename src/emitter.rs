@@ -25,17 +25,23 @@ impl Emitter {
             .entry(event)
             .or_default()
             .push(Listener { id, callback });
-        let listeners = Arc::clone(&self.listeners);
+        let listeners = Arc::downgrade(&self.listeners);
         let active = Arc::new(AtomicBool::new(true));
         let active_for_closure = Arc::clone(&active);
         Box::new(move || {
             if !active_for_closure.swap(false, Ordering::AcqRel) {
                 return;
             }
-            if let Ok(mut listeners) = listeners.lock() {
-                for values in listeners.values_mut() {
-                    values.retain(|listener| listener.id != id);
-                }
+            if let Some(listeners) = listeners.upgrade() {
+                let removed = listeners.lock().ok().and_then(|mut listeners| {
+                    listeners.values_mut().find_map(|values| {
+                        values
+                            .iter()
+                            .position(|listener| listener.id == id)
+                            .map(|index| values.remove(index))
+                    })
+                });
+                drop(removed);
             }
         })
     }
@@ -60,8 +66,55 @@ impl Emitter {
     }
 
     pub fn clear(&self) {
-        if let Ok(mut listeners) = self.listeners.lock() {
-            listeners.clear();
+        let removed = self
+            .listeners
+            .lock()
+            .ok()
+            .map(|mut listeners| std::mem::take(&mut *listeners));
+        drop(removed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ReenterOnDrop(Emitter, Arc<AtomicU64>);
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            assert!(self.0.listeners.try_lock().is_ok());
+            self.0.clear();
+            self.1.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn unsubscribe_and_clear_release_callbacks_outside_the_listener_lock() {
+        for clear in [false, true] {
+            let emitter = Emitter::default();
+            let drops = Arc::new(AtomicU64::new(0));
+            let probe = ReenterOnDrop(emitter.clone(), Arc::clone(&drops));
+            let cleanup = emitter.on(
+                EventName::Error,
+                Arc::new(move |_| {
+                    let _ = &probe;
+                }),
+            );
+            if clear {
+                emitter.clear();
+            }
+            cleanup();
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a_retained_unsubscribe_function_does_not_keep_listeners_alive() {
+        let emitter = Emitter::default();
+        let weak = Arc::downgrade(&emitter.listeners);
+        let cleanup = emitter.on(EventName::Error, Arc::new(|_| {}));
+        drop(emitter);
+        assert!(weak.upgrade().is_none());
+        cleanup();
     }
 }

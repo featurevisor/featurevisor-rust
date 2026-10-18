@@ -192,12 +192,52 @@ fn equals_null_matches_a_null_context_attribute() {
 }
 
 #[test]
-fn semver_comparison_zero_pads_missing_segments_and_prerelease_parts() {
-    for (context_version, condition_version) in [
-        ("1", "1.0.0"),
-        ("1.2", "1.2.0"),
-        ("1.2.3-alpha.0", "1.2.3-alpha"),
+fn null_operators_distinguish_missing_and_numeric_equality_excludes_booleans() {
+    let present_null = context(&[("value", AttributeValue::Null)]);
+    let missing = Context::new();
+    for (operator, context, expected) in [
+        ("isNull", &present_null, true),
+        ("notNull", &present_null, false),
+        ("isNull", &missing, false),
+        ("notNull", &missing, false),
     ] {
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Content(condition_feature(
+                json!("segment"),
+                json!({ "attribute": "value", "operator": operator }),
+            ))),
+            ..Default::default()
+        });
+        assert_eq!(
+            f.is_enabled("feature", Some(context)),
+            expected,
+            "{operator}"
+        );
+    }
+
+    for (actual, expected) in [
+        (AttributeValue::Double(1.0), true),
+        (AttributeValue::Boolean(true), false),
+    ] {
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Content(condition_feature(
+                json!("segment"),
+                json!({ "attribute": "value", "operator": "equals", "value": 1 }),
+            ))),
+            ..Default::default()
+        });
+        assert_eq!(
+            f.is_enabled("feature", Some(&context(&[("value", actual)]))),
+            expected
+        );
+    }
+}
+
+#[test]
+fn semver_comparison_zero_pads_only_missing_core_segments() {
+    for (context_version, condition_version) in
+        [("1", "1.0.0"), ("1.2", "1.2.0"), ("1.2.3", "1.2.3.0")]
+    {
         let datafile = condition_feature(
             json!("segment"),
             json!({

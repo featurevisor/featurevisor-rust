@@ -1,19 +1,22 @@
 use crate::bucketer::{get_bucket_key, get_bucketed_number};
-use crate::conditions::{all_conditions_are_matched, all_segments_are_matched, RegexGetter};
+use crate::conditions::{condition_is_matched, normalize_portable_regex, ConditionCache};
 use crate::diagnostics::{Diagnostic, LogLevel};
 use crate::helpers::panic_message;
 use crate::modules::{ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule};
+use crate::mutations::apply_variable_operations;
 use crate::types::{
-    Allocation, Context, DatafileContent, EvaluatedFeature, Feature, Force, GlobalVariable,
-    Required, ResolvedVariableSchema, StickyFeatures, Traffic, VariableOverride, VariableValue,
-    Variation,
+    Allocation, AttributeValue, Context, DatafileContent, EvaluatedFeature, Feature, Force,
+    GlobalVariable, PlainCondition, ResolvedVariableSchema, Segment, StickyFeatures,
+    StickyVariables, Traffic, VariableCondition, VariableOverride, VariableOverrideStep,
+    VariableValue, Variation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 /// The kind of value requested from a feature evaluation.
@@ -35,10 +38,7 @@ pub enum EvaluationReason {
     FeatureNotFound,
     /// The feature or selected rule is disabled.
     Disabled,
-    /// A required feature or variation was not satisfied.
-    Required,
     /// The evaluation was outside the configured traffic range.
-    OutOfRange,
     /// The feature has no variations.
     NoVariations,
     /// The selected variation is disabled.
@@ -49,8 +49,10 @@ pub enum EvaluationReason {
     VariableDefault,
     /// The variable was disabled.
     VariableDisabled,
-    /// One or more required features for a global variable were not satisfied.
-    RequiredFeaturesUnmet,
+    /// The root conditions were not satisfied.
+    ConditionsUnmet,
+    /// The value was assembled from ordinary source getters.
+    VariableComposed,
     /// The value came from a variation override.
     VariableOverrideVariation,
     /// The value came from a rule override.
@@ -96,9 +98,9 @@ pub struct Evaluation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force: Option<Force>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub required_features: Option<Vec<Required>>,
+    pub conditions: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sticky: Option<EvaluatedFeature>,
+    pub sticky_feature: Option<EvaluatedFeature>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variation: Option<Variation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,7 +119,21 @@ pub struct Evaluation {
     pub variable_override_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variable_override_path: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable_override_paths: Option<Vec<Vec<String>>>,
+    #[serde(skip)]
+    pub(crate) requirement_cycle: bool,
+    #[serde(skip)]
+    pub(crate) requirement_input_error: bool,
+    #[serde(skip)]
+    pub(crate) deferred_traffic_index: Option<usize>,
+    #[serde(skip)]
+    pub(crate) deferred_variation_index: Option<usize>,
+    #[serde(skip)]
+    pub(crate) shared_composition_value: Option<Arc<VariableValue>>,
 }
+
+pub(crate) type SegmentSource = Arc<dyn Fn(&str) -> Option<Arc<Segment>> + Send + Sync>;
 
 #[derive(Clone)]
 /// Options passed through the module evaluation lifecycle.
@@ -126,19 +142,437 @@ pub struct EvaluateOptions {
     pub evaluation_type: EvaluationType,
     pub feature_key: String,
     pub variable_key: Option<String>,
+    pub dependency_of: Option<EvaluationDependency>,
+    pub dependency_purpose: Option<DependencyPurpose>,
     pub context: Context,
     pub default_variation_value: Option<String>,
     pub default_variable_value: Option<VariableValue>,
-    pub sticky: Option<StickyFeatures>,
+    pub(crate) global_variable: bool,
+    pub(crate) plain_getter: bool,
+    pub(crate) sticky_features: Arc<StickyFeatures>,
+    pub(crate) sticky_variables: Arc<StickyVariables>,
+    pub(crate) session: Arc<EvaluationSession>,
     pub(crate) data: Arc<EvaluationData>,
     pub(crate) modules: Arc<Vec<Arc<dyn FeaturevisorModule>>>,
+    pub(crate) module_source: Option<crate::instance::WeakFeaturevisor>,
     pub(crate) report: Arc<dyn Fn(Diagnostic) + Send + Sync>,
+    pub(crate) should_report: Arc<dyn Fn(LogLevel) -> bool + Send + Sync>,
+    pub(crate) live_state: Option<Arc<dyn Fn() -> LiveState + Send + Sync>>,
+    pub(crate) segment_source: Option<SegmentSource>,
+    pub(crate) seen_generation: u64,
+    pub(crate) stored_context_snapshot: Context,
+    pub(crate) call_context: Context,
+    pub(crate) synthetic_segment_gate: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveState {
+    pub generation: u64,
+    pub stored_context: Context,
+    pub sticky_features: Arc<StickyFeatures>,
+    pub sticky_variables: Arc<StickyVariables>,
+    pub data: Arc<EvaluationData>,
+    pub modules: Arc<Vec<Arc<dyn FeaturevisorModule>>>,
+}
+
+/// The immediate evaluation which requested an internal prerequisite read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvaluationDependency {
+    /// Kind of the immediate parent evaluation.
+    pub evaluation_type: EvaluationType,
+    /// Feature key, absent for a global variable parent.
+    pub feature_key: Option<String>,
+    /// Variable key, present for feature or global variable parents.
+    pub variable_key: Option<String>,
+}
+
+/// The reason for an internal getter read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DependencyPurpose {
+    /// A comparison used to select eligibility.
+    Condition,
+    /// A value consumed by a composition.
+    Composition,
+}
+
+#[derive(Clone)]
+struct DependencyKey {
+    dependency_of: Option<EvaluationDependency>,
+    dependency_purpose: Option<DependencyPurpose>,
+    evaluation_type: EvaluationType,
+    feature_key: String,
+    variable_key: Option<String>,
+    global_variable: bool,
+    context: Context,
+    sticky_features: Arc<StickyFeatures>,
+    sticky_variables: Arc<StickyVariables>,
+    datafile: usize,
+    modules: Vec<usize>,
+    generation: u64,
+}
+
+impl PartialEq for DependencyKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.dependency_of == other.dependency_of
+            && self.dependency_purpose == other.dependency_purpose
+            && self.evaluation_type == other.evaluation_type
+            && self.feature_key == other.feature_key
+            && self.variable_key == other.variable_key
+            && self.global_variable == other.global_variable
+            && self.context == other.context
+            && Arc::ptr_eq(&self.sticky_features, &other.sticky_features)
+            && Arc::ptr_eq(&self.sticky_variables, &other.sticky_variables)
+            && self.datafile == other.datafile
+            && self.modules == other.modules
+            && self.generation == other.generation
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct EvaluationSession {
+    // Ordinary roots need no heap allocated frame table. Dependency reads still
+    // check both root identities before entering the shared frame map.
+    roots: Mutex<[Option<EvaluationFrameIdentity>; 2]>,
+    frames: Mutex<HashMap<EvaluationFrameIdentity, usize>>,
+    memo: Mutex<Vec<(DependencyKey, Evaluation)>>,
+    segments: Mutex<HashSet<String>>,
+    depth: AtomicUsize,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct EvaluationFrameIdentity {
+    evaluation_type: EvaluationType,
+    feature_key: String,
+    variable_key: Option<String>,
+    global_variable: bool,
+}
+
+impl EvaluationFrameIdentity {
+    fn from_options(options: &EvaluateOptions) -> Self {
+        Self {
+            evaluation_type: options.evaluation_type,
+            feature_key: options.feature_key.clone(),
+            variable_key: options.variable_key.clone(),
+            global_variable: options.global_variable,
+        }
+    }
+}
+
+struct EvaluationFrameGuard {
+    session: Arc<EvaluationSession>,
+    identities: [Option<EvaluationFrameIdentity>; 2],
+    root: bool,
+    entered: bool,
+}
+
+impl EvaluationFrameGuard {
+    fn new(session: Arc<EvaluationSession>) -> Self {
+        Self {
+            session,
+            identities: [None, None],
+            root: false,
+            entered: false,
+        }
+    }
+
+    fn enter(&mut self, identity: EvaluationFrameIdentity) -> Result<(), &'static str> {
+        self.root = self.session.depth.load(Ordering::Relaxed) == 0;
+        if self.root {
+            self.session.roots.lock().unwrap_or_else(|e| e.into_inner())[0] = Some(identity);
+            self.session.depth.fetch_add(1, Ordering::Relaxed);
+            self.entered = true;
+            return Ok(());
+        }
+        let mut frames = self
+            .session
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if frames.contains_key(&identity)
+            || self
+                .session
+                .roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .flatten()
+                .any(|root| root == &identity)
+        {
+            return Err("Circular variable requirement");
+        }
+        if self.session.depth.load(Ordering::Relaxed)
+            + self
+                .session
+                .segments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+            > 256
+        {
+            return Err("Evaluation dependency depth exceeded");
+        }
+        frames.insert(identity.clone(), 1);
+        self.session.depth.fetch_add(1, Ordering::Relaxed);
+        self.identities[0] = Some(identity);
+        self.entered = true;
+        Ok(())
+    }
+
+    fn alias(&mut self, identity: EvaluationFrameIdentity) {
+        if self.root {
+            self.session.roots.lock().unwrap_or_else(|e| e.into_inner())[1] = Some(identity);
+            return;
+        }
+        let mut frames = self
+            .session
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *frames.entry(identity.clone()).or_default() += 1;
+        self.identities[1] = Some(identity);
+    }
+}
+
+impl Drop for EvaluationFrameGuard {
+    fn drop(&mut self) {
+        if self.entered {
+            self.session.depth.fetch_sub(1, Ordering::Relaxed);
+        }
+        if self.root {
+            *self.session.roots.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+            return;
+        }
+        let mut frames = self
+            .session
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for identity in self.identities.iter().flatten() {
+            if let Some(count) = frames.get_mut(identity) {
+                *count -= 1;
+                if *count == 0 {
+                    frames.remove(identity);
+                }
+            }
+        }
+    }
+}
+
+impl DependencyKey {
+    fn from_options(options: &EvaluateOptions) -> Self {
+        Self {
+            dependency_of: options.dependency_of.clone(),
+            dependency_purpose: options.dependency_purpose,
+            evaluation_type: options.evaluation_type,
+            feature_key: options.feature_key.clone(),
+            variable_key: options.variable_key.clone(),
+            global_variable: options.global_variable,
+            context: options.context.clone(),
+            sticky_features: Arc::clone(&options.sticky_features),
+            sticky_variables: Arc::clone(&options.sticky_variables),
+            datafile: Arc::as_ptr(&options.data.datafile) as usize,
+            modules: options
+                .modules
+                .iter()
+                .map(|module| Arc::as_ptr(module) as *const () as usize)
+                .collect(),
+            generation: options.seen_generation,
+        }
+    }
+}
+
+fn unsupported_attribute_for_memo(value: &AttributeValue) -> bool {
+    match value {
+        AttributeValue::Double(number) => {
+            !number.is_finite() || (*number == 0.0 && number.is_sign_negative())
+        }
+        AttributeValue::Array(values) => values.iter().any(unsupported_attribute_for_memo),
+        AttributeValue::Object(values) => values.values().any(unsupported_attribute_for_memo),
+        _ => false,
+    }
+}
+
+fn memo_inputs_supported(options: &EvaluateOptions) -> bool {
+    options
+        .context
+        .values()
+        .all(|value| !unsupported_attribute_for_memo(value))
+}
+
+#[cfg(test)]
+mod sticky_key_tests {
+    use super::*;
+
+    #[test]
+    fn root_frame_tables_allocate_only_on_dependency_handoffs() {
+        let session = Arc::new(EvaluationSession::default());
+        let identity = |key: &str| EvaluationFrameIdentity {
+            evaluation_type: EvaluationType::Flag,
+            feature_key: key.into(),
+            variable_key: None,
+            global_variable: false,
+        };
+        let mut root = EvaluationFrameGuard::new(Arc::clone(&session));
+        root.enter(identity("root")).unwrap();
+        root.alias(identity("transformed"));
+        assert_eq!(session.frames.lock().unwrap().capacity(), 0);
+        assert_eq!(session.memo.lock().unwrap().capacity(), 0);
+        assert_eq!(session.segments.lock().unwrap().capacity(), 0);
+        for key in ["root", "transformed"] {
+            let mut cycle = EvaluationFrameGuard::new(Arc::clone(&session));
+            assert!(cycle.enter(identity(key)).is_err());
+        }
+        assert_eq!(session.frames.lock().unwrap().capacity(), 0);
+        {
+            let mut child = EvaluationFrameGuard::new(Arc::clone(&session));
+            child.enter(identity("child")).unwrap();
+            assert!(session.frames.lock().unwrap().capacity() > 0);
+            assert_eq!(session.depth.load(Ordering::Relaxed), 2);
+        }
+        assert!(session.frames.lock().unwrap().is_empty());
+        assert_eq!(session.depth.load(Ordering::Relaxed), 1);
+        drop(root);
+        assert_eq!(session.depth.load(Ordering::Relaxed), 0);
+        assert!(session.roots.lock().unwrap().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn sticky_keys_share_readonly_maps_without_structural_comparison() {
+        for size in [0, 100, 1000, 5000] {
+            let features = Arc::new(
+                (0..size)
+                    .map(|index| {
+                        (
+                            format!("unrelated{index}"),
+                            crate::types::EvaluatedFeature {
+                                enabled: true,
+                                variation: None,
+                                variables: None,
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+            let variables = Arc::new(
+                (0..size)
+                    .map(|index| (format!("unrelated{index}"), VariableValue::Integer(index)))
+                    .collect(),
+            );
+            let key = DependencyKey {
+                dependency_of: None,
+                dependency_purpose: None,
+                evaluation_type: EvaluationType::Variable,
+                feature_key: String::new(),
+                variable_key: Some("leaf".into()),
+                global_variable: true,
+                context: Context::default(),
+                sticky_features: Arc::clone(&features),
+                sticky_variables: Arc::clone(&variables),
+                datafile: 1,
+                modules: vec![1],
+                generation: 0,
+            };
+            let same = key.clone();
+            assert!(key == same);
+            assert!(Arc::ptr_eq(&key.sticky_features, &features));
+            assert!(Arc::ptr_eq(&key.sticky_variables, &variables));
+            let mut new_owner = key.clone();
+            new_owner.sticky_variables = Arc::new((*variables).clone());
+            assert!(key != new_owner);
+            let mut new_generation = key.clone();
+            new_generation.generation += 1;
+            assert!(key != new_generation);
+            let mut new_context = key.clone();
+            new_context
+                .context
+                .insert("changed".into(), AttributeValue::Boolean(true));
+            assert!(key != new_context);
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct EvaluationData {
     pub datafile: Arc<DatafileContent>,
     pub regex_cache: Arc<RwLock<HashMap<String, regex::Regex>>>,
+    pub condition_cache: Arc<ConditionCache>,
+}
+
+#[derive(Debug)]
+enum EvaluationError {
+    Dependency(String),
+    Input(String),
+    Evaluation(String),
+    InvalidSelector,
+}
+
+type EvaluationResult<T> = Result<T, EvaluationError>;
+
+fn callback<T>(f: impl FnOnce() -> T) -> EvaluationResult<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|error| EvaluationError::Evaluation(panic_message(error.as_ref())))
+}
+
+fn dependency_result(evaluation: &Evaluation) -> EvaluationResult<()> {
+    if evaluation.requirement_cycle {
+        Err(EvaluationError::Dependency(
+            evaluation.error.clone().unwrap_or_default(),
+        ))
+    } else if evaluation.requirement_input_error {
+        Err(EvaluationError::Input(
+            evaluation.error.clone().unwrap_or_default(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn error_evaluation(options: &EvaluateOptions, error: EvaluationError) -> Evaluation {
+    let mut evaluation = basic(
+        options.evaluation_type,
+        options.feature_key.clone(),
+        EvaluationReason::Error,
+    );
+    evaluation.variable_key = options.variable_key.clone();
+    evaluation.requirement_cycle = matches!(error, EvaluationError::Dependency(_));
+    evaluation.requirement_input_error = matches!(error, EvaluationError::Input(_));
+    evaluation.error = Some(match error {
+        EvaluationError::Dependency(message)
+        | EvaluationError::Input(message)
+        | EvaluationError::Evaluation(message) => message,
+        EvaluationError::InvalidSelector => "Invalid selector".into(),
+    });
+    // A dependency failure fails the complete public call. Nested getters pass it
+    // upwards, so only the call that started the session reports it.
+    if options.dependency_of.is_some()
+        && (evaluation.requirement_cycle || evaluation.requirement_input_error)
+    {
+        return evaluation;
+    }
+    if options.global_variable {
+        let mut diagnostic = Diagnostic::new(
+            LogLevel::Error,
+            "evaluation_error",
+            "Global variable evaluation failed",
+        );
+        diagnostic.original_error = evaluation.error.clone();
+        diagnostic.details = serde_json::to_value(&evaluation)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .map(|value| value.into_iter().collect())
+            .unwrap_or_default();
+        (options.report)(diagnostic);
+    } else {
+        apply_diagnostic(
+            options,
+            &evaluation,
+            LogLevel::Error,
+            "evaluation_error",
+            "Error during evaluation",
+        );
+    }
+    evaluation
 }
 
 impl EvaluationData {
@@ -162,9 +596,9 @@ impl EvaluationData {
             }
         }
         let source = if prefix.is_empty() {
-            pattern.to_string()
+            normalize_portable_regex(pattern)
         } else {
-            format!("(?{prefix}){pattern}")
+            format!("(?{prefix}){}", normalize_portable_regex(pattern))
         };
         let regex = regex::Regex::new(&source).map_err(|error| error.to_string())?;
         if let Ok(mut cache) = self.regex_cache.write() {
@@ -173,78 +607,51 @@ impl EvaluationData {
         Ok(regex)
     }
 
-    fn get_feature(&self, key: &str) -> Option<Feature> {
-        self.datafile.features.get(key).cloned()
+    fn get_feature(&self, key: &str, report: &dyn Fn(Diagnostic)) -> Option<Arc<Feature>> {
+        crate::normalize::features(&self.condition_cache.entities, &self.datafile, key, report)
     }
 
-    pub(crate) fn all_conditions(
+    fn matched_traffic<'a>(
         &self,
-        value: &JsonValue,
-        context: &Context,
-        report: &dyn Fn(Diagnostic),
-    ) -> bool {
-        let get_regex: &RegexGetter<'_> = &|pattern, flags| self.regex(pattern, flags);
-        all_conditions_are_matched(value, context, get_regex, report)
-    }
-
-    pub(crate) fn all_segments(
-        &self,
-        value: &JsonValue,
-        context: &Context,
-        report: &dyn Fn(Diagnostic),
-    ) -> bool {
-        let get_regex: &RegexGetter<'_> = &|pattern, flags| self.regex(pattern, flags);
-        let get_segment = |key: &str| self.datafile.segments.get(key).cloned();
-        all_segments_are_matched(value, context, &get_segment, get_regex, report)
-    }
-
-    fn matched_traffic(
-        &self,
-        feature: &Feature,
-        context: &Context,
-        report: &dyn Fn(Diagnostic),
-    ) -> Option<Traffic> {
-        feature
-            .traffic
-            .iter()
-            .find(|traffic| self.all_segments(&traffic.segments, context, report))
-            .cloned()
-    }
-
-    fn matched_allocation(&self, traffic: &Traffic, bucket_value: u32) -> Option<Allocation> {
-        traffic
-            .allocation
-            .as_ref()?
-            .iter()
-            .find(|allocation| {
-                allocation.range[0] <= bucket_value as f64
-                    && allocation.range[1] >= bucket_value as f64
-            })
-            .cloned()
-    }
-
-    fn matched_force(
-        &self,
-        feature: &Feature,
-        context: &Context,
-        report: &dyn Fn(Diagnostic),
-    ) -> (Option<Force>, Option<usize>) {
-        let Some(forces) = feature.force.as_ref() else {
-            return (None, None);
-        };
-        for (index, force) in forces.iter().enumerate() {
-            if let Some(conditions) = &force.conditions {
-                if self.all_conditions(conditions, context, report) {
-                    return (Some(force.clone()), Some(index));
-                }
-            }
-            if let Some(segments) = &force.segments {
-                if self.all_segments(segments, context, report) {
-                    return (Some(force.clone()), Some(index));
+        feature: &'a Feature,
+        options: &EvaluateOptions,
+    ) -> EvaluationResult<Option<(usize, &'a Traffic)>> {
+        for (index, traffic) in feature.traffic.iter().enumerate() {
+            if let Some(conditions) = &traffic.conditions {
+                if selector_matches(conditions, options)? {
+                    return Ok(Some((index, traffic)));
                 }
             }
         }
-        (None, None)
+        Ok(None)
+    }
+
+    fn matched_allocation<'a>(
+        &self,
+        traffic: &'a Traffic,
+        bucket_value: u32,
+    ) -> Option<&'a Allocation> {
+        traffic.allocation.as_ref()?.iter().find(|allocation| {
+            allocation.range[0] <= bucket_value as f64 && allocation.range[1] >= bucket_value as f64
+        })
+    }
+
+    fn matched_force<'a>(
+        &self,
+        feature: &'a Feature,
+        options: &EvaluateOptions,
+    ) -> EvaluationResult<(Option<&'a Force>, Option<usize>)> {
+        let Some(forces) = feature.force.as_ref() else {
+            return Ok((None, None));
+        };
+        for (index, force) in forces.iter().enumerate() {
+            if let Some(conditions) = &force.conditions {
+                if selector_matches(conditions, options)? {
+                    return Ok((Some(force), Some(index)));
+                }
+            }
+        }
+        Ok((None, None))
     }
 }
 
@@ -275,27 +682,213 @@ fn diag_for(evaluation: &Evaluation, level: LogLevel, code: &str, message: &str)
 }
 
 fn apply_diagnostic(
-    report: &dyn Fn(Diagnostic),
+    options: &EvaluateOptions,
     evaluation: &Evaluation,
     level: LogLevel,
     code: &str,
     message: &str,
 ) {
-    report(diag_for(evaluation, level, code, message));
+    if (options.should_report)(level) {
+        if evaluation.deferred_traffic_index.is_some()
+            || evaluation.deferred_variation_index.is_some()
+        {
+            let mut detailed = evaluation.clone();
+            materialize_details(&mut detailed, options);
+            (options.report)(diag_for(&detailed, level, code, message));
+        } else {
+            (options.report)(diag_for(evaluation, level, code, message));
+        }
+    }
 }
 
-pub(crate) fn evaluate_with_modules(mut options: EvaluateOptions) -> Evaluation {
-    let original = options.clone();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+fn materialize_details(evaluation: &mut Evaluation, options: &EvaluateOptions) {
+    if options.global_variable && evaluation.variable.is_none() {
+        evaluation.variable = evaluation.variable_key.as_deref().and_then(|key| {
+            crate::normalize::variables(
+                &options.data.condition_cache.entities,
+                &options.data.datafile,
+                key,
+                options.report.as_ref(),
+            )
+            .map(|variable| crate::normalize::public_variable(&variable))
+        });
+    }
+    if let Some(index) = evaluation.deferred_traffic_index.take() {
+        evaluation.traffic = options
+            .data
+            .get_feature(&evaluation.feature_key, options.report.as_ref())
+            .and_then(|feature| feature.traffic.get(index).cloned());
+    }
+    if let Some(index) = evaluation.deferred_variation_index.take() {
+        evaluation.variation = options
+            .data
+            .get_feature(&evaluation.feature_key, options.report.as_ref())
+            .and_then(|feature| {
+                feature
+                    .variations
+                    .as_ref()
+                    .and_then(|variations| variations.get(index))
+                    .cloned()
+            });
+        evaluation.variation_value = None;
+    }
+}
+
+fn set_traffic(
+    evaluation: &mut Evaluation,
+    options: &EvaluateOptions,
+    index: Option<usize>,
+    traffic: &Traffic,
+) {
+    if options.plain_getter && options.modules.is_empty() {
+        evaluation.deferred_traffic_index = index;
+    } else {
+        evaluation.traffic = Some(traffic.clone());
+    }
+}
+
+fn set_variation(
+    evaluation: &mut Evaluation,
+    options: &EvaluateOptions,
+    index: usize,
+    variation: &Variation,
+) {
+    if options.plain_getter && options.modules.is_empty() {
+        evaluation.variation_value = Some(variation.value.clone());
+        evaluation.deferred_variation_index = Some(index);
+    } else {
+        evaluation.variation = Some(variation.clone());
+    }
+}
+
+fn refresh_live_state(options: &mut EvaluateOptions) {
+    let Some(refresh) = &options.live_state else {
+        return;
+    };
+    let live = refresh();
+    if live.generation == options.seen_generation {
+        return;
+    }
+    // State setters invalidate memo entries without replacing effective context.
+    options.stored_context_snapshot = live.stored_context;
+    options.sticky_features = live.sticky_features;
+    options.sticky_variables = live.sticky_variables;
+    options.data = live.data;
+    options.modules = live.modules;
+    options.seen_generation = live.generation;
+}
+
+fn module_options(options: &EvaluateOptions) -> EvaluateOptions {
+    let mut public = options.clone();
+    public.session = Arc::new(EvaluationSession::default());
+    public.live_state = None;
+    public.segment_source = None;
+    public.modules = Arc::new(Vec::new());
+    public.module_source = None;
+    public.report = Arc::new(|_| {});
+    public.should_report = Arc::new(|_| false);
+    public
+}
+
+fn restore_internal_options(options: &mut EvaluateOptions, previous: &EvaluateOptions) {
+    options.dependency_of = previous.dependency_of.clone();
+    options.dependency_purpose = previous.dependency_purpose;
+    options.global_variable = previous.global_variable;
+    options.plain_getter = previous.plain_getter;
+    options.sticky_features = previous.sticky_features.clone();
+    options.sticky_variables = previous.sticky_variables.clone();
+    options.session = Arc::clone(&previous.session);
+    options.data = Arc::clone(&previous.data);
+    options.modules = Arc::clone(&previous.modules);
+    options.module_source = previous.module_source.clone();
+    options.report = Arc::clone(&previous.report);
+    options.should_report = Arc::clone(&previous.should_report);
+    options.live_state = previous.live_state.clone();
+    options.segment_source = previous.segment_source.clone();
+    options.seen_generation = previous.seen_generation;
+    options.stored_context_snapshot = previous.stored_context_snapshot.clone();
+    options.call_context = previous.call_context.clone();
+}
+
+pub(crate) fn evaluate_with_modules(options: EvaluateOptions) -> Evaluation {
+    // Grow only when needed, without moving callbacks off the calling thread.
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        evaluate_with_modules_on_stack(options)
+    })
+}
+
+fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
+    if options.dependency_of.is_some() {
+        refresh_live_state(&mut options);
+    }
+    let mut frames = EvaluationFrameGuard::new(Arc::clone(&options.session));
+    let original_frame = EvaluationFrameIdentity::from_options(&options);
+    let module_frame = (!options.modules.is_empty()).then(|| original_frame.clone());
+    if let Err(message) = frames.enter(original_frame) {
+        let mut cycle = basic(
+            options.evaluation_type,
+            options.feature_key.clone(),
+            EvaluationReason::Error,
+        );
+        cycle.variable_key = options.variable_key.clone();
+        cycle.error = Some(message.to_string());
+        cycle.requirement_cycle = true;
+        return cycle;
+    }
+    let start_generation = options.seen_generation;
+    let dependency_key = options
+        .dependency_of
+        .as_ref()
+        .filter(|_| memo_inputs_supported(&options))
+        .map(|_| DependencyKey::from_options(&options));
+    if let Some(key) = &dependency_key {
+        if let Some(cached) = options
+            .session
+            .memo
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, evaluation)| evaluation.clone())
+        {
+            return cached;
+        }
+    }
+    let original = (!options.modules.is_empty()).then(|| options.clone());
+    let result = (|| -> EvaluationResult<Evaluation> {
         let modules = Arc::clone(&options.modules);
         for module in modules.iter() {
-            options = module.before(options.clone());
+            let previous = options.clone();
+            options = callback(|| module.before_evaluation(module_options(&options)))?;
+            restore_internal_options(&mut options, &previous);
         }
-        let modules = Arc::clone(&options.modules);
-        for module in modules.iter() {
-            options = module.before_evaluation(options.clone());
+        if let Some(original_frame) = &module_frame {
+            let transformed_frame = EvaluationFrameIdentity::from_options(&options);
+            if &transformed_frame != original_frame {
+                frames.alias(transformed_frame);
+            }
         }
-        let mut evaluation = evaluate(&options);
+        if !modules.is_empty() {
+            if options.dependency_of.is_some() {
+                refresh_live_state(&mut options);
+            } else {
+                if let Some(refresh) = &options.live_state {
+                    let current = refresh();
+                    options.sticky_features = current.sticky_features;
+                    options.sticky_variables = current.sticky_variables;
+                    options.data = current.data;
+                }
+            }
+        }
+        let mut evaluation = evaluate(&options)?;
+        let after_modules = options
+            .module_source
+            .as_ref()
+            .map(|source| source.modules())
+            .unwrap_or_else(|| Arc::clone(&options.modules));
+        if !after_modules.is_empty() {
+            materialize_details(&mut evaluation, &options);
+        }
         if let Some(default) = options.default_variation_value.clone() {
             if evaluation.evaluation_type == EvaluationType::Variation
                 && evaluation.variation_value.is_none()
@@ -311,773 +904,816 @@ pub(crate) fn evaluate_with_modules(mut options: EvaluateOptions) -> Evaluation 
                 evaluation.variable_value = Some(default);
             }
         }
-        for module in options.modules.iter() {
-            evaluation = module.after_evaluation(evaluation, &options);
+        for module in after_modules.iter() {
+            evaluation =
+                callback(|| module.after_evaluation(evaluation, &module_options(&options)))?;
         }
-        for module in options.modules.iter() {
-            evaluation = module.after(evaluation, &options);
+        if options.global_variable {
+            if evaluation.reason != EvaluationReason::Sticky
+                && evaluation
+                    .variable
+                    .as_ref()
+                    .is_some_and(|variable| variable.deprecated == Some(true))
+            {
+                let variable_key = evaluation.variable_key.clone().unwrap_or_default();
+                let mut diagnostic = Diagnostic::new(
+                    LogLevel::Warn,
+                    "deprecated_variable",
+                    format!("Variable \"{variable_key}\" is deprecated"),
+                );
+                diagnostic
+                    .details
+                    .insert("variableKey".to_string(), JsonValue::String(variable_key));
+                diagnostic.details.insert(
+                    "evaluation".to_string(),
+                    serde_json::to_value(&evaluation).unwrap_or(JsonValue::Null),
+                );
+                options.report.as_ref()(diagnostic);
+            }
+            if (options.should_report)(LogLevel::Debug) {
+                let mut diagnostic = Diagnostic::new(
+                    LogLevel::Debug,
+                    format_reason(&evaluation.reason),
+                    "Global variable evaluated",
+                );
+                let missing_variable = if evaluation.variable.is_none()
+                    && options.plain_getter
+                    && options.modules.is_empty()
+                {
+                    evaluation
+                        .variable_key
+                        .as_ref()
+                        .and_then(|key| options.data.datafile.variables.get(key))
+                } else {
+                    None
+                };
+                let enriched = missing_variable.map(|variable| {
+                    let mut detailed = evaluation.clone();
+                    detailed.variable = Some(variable.clone());
+                    detailed
+                });
+                let diagnostic_evaluation = enriched.as_ref().unwrap_or(&evaluation);
+                diagnostic.details = serde_json::to_value(diagnostic_evaluation)
+                    .ok()
+                    .and_then(|value| value.as_object().cloned())
+                    .map(|value| value.into_iter().collect())
+                    .unwrap_or_default();
+                options.report.as_ref()(diagnostic);
+            }
         }
-        evaluation
-    }));
-    match result {
+        if !options.plain_getter {
+            materialize_details(&mut evaluation, &options);
+        }
+        Ok(evaluation)
+    })();
+    let mut outcome = match result {
         Ok(evaluation) => evaluation,
-        Err(_) => {
-            let evaluation = Evaluation {
-                evaluation_type: original.evaluation_type,
-                feature_key: original.feature_key.clone(),
-                reason: EvaluationReason::Error,
+        Err(error) => error_evaluation(original.as_ref().unwrap_or(&options), error),
+    };
+    if options.dependency_of.is_some() && options.evaluation_type == EvaluationType::Variable {
+        // Memoize ordinary getter values, including failed JSON reads, rather
+        // than decoding the raw evaluation again on every dependency hit.
+        let value = outcome
+            .variable_value
+            .take()
+            .and_then(|value| normalize_owned_variable(value, &outcome, options.report.as_ref()));
+        if options.dependency_purpose == Some(DependencyPurpose::Composition) {
+            // Composition borrows the getter value; condition snapshots remain owned.
+            outcome.shared_composition_value = value.map(Arc::new);
+        } else {
+            outcome.variable_value = value;
+        }
+        outcome.variable = None;
+        outcome.variable_schema = None;
+    }
+    if let Some(key) = dependency_key {
+        let stable = original
+            .as_ref()
+            .unwrap_or(&options)
+            .live_state
+            .as_ref()
+            .map_or(true, |refresh| refresh().generation == start_generation);
+        if stable && !outcome.requirement_cycle && !outcome.requirement_input_error {
+            options
+                .session
+                .memo
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push((key, minimal_dependency_evaluation(&outcome)));
+        }
+    }
+    outcome
+}
+
+fn minimal_dependency_evaluation(evaluation: &Evaluation) -> Evaluation {
+    let mut result = basic(
+        evaluation.evaluation_type,
+        evaluation.feature_key.clone(),
+        evaluation.reason.clone(),
+    );
+    result.variable_key = evaluation.variable_key.clone();
+    result.enabled = evaluation.enabled;
+    result.variation_value = evaluation.variation_value.clone().or_else(|| {
+        evaluation
+            .variation
+            .as_ref()
+            .map(|variation| variation.value.clone())
+    });
+    result.variable_value = evaluation.variable_value.clone();
+    result.variable_schema = evaluation.variable_schema.clone();
+    result.variable = evaluation.variable.clone();
+    result.shared_composition_value = evaluation.shared_composition_value.clone();
+    result.error = evaluation.error.clone();
+    result.requirement_cycle = evaluation.requirement_cycle;
+    result.requirement_input_error = evaluation.requirement_input_error;
+    result
+}
+
+fn evaluate(options: &EvaluateOptions) -> EvaluationResult<Evaluation> {
+    if options.global_variable {
+        return evaluate_global_variable(options);
+    }
+    evaluate_feature(options, false)
+}
+
+fn evaluate_feature(options: &EvaluateOptions, flag_only: bool) -> EvaluationResult<Evaluation> {
+    let type_ = if flag_only {
+        EvaluationType::Flag
+    } else {
+        options.evaluation_type
+    };
+    let key = options.feature_key.clone();
+    let variable_key = options.variable_key.clone();
+    let data = &options.data;
+    let report = options.report.as_ref();
+
+    if type_ != EvaluationType::Flag {
+        // Preserve the outer getter identity for all dependency callbacks.
+        let flag = evaluate_feature(options, true)?;
+        if flag.enabled == Some(false) {
+            let mut evaluation = Evaluation {
+                evaluation_type: type_,
+                feature_key: key.clone(),
+                reason: EvaluationReason::Disabled,
                 bucket_key: None,
                 bucket_value: None,
                 rule_key: None,
-                error: Some("module callback panicked".to_string()),
-                enabled: None,
+                error: None,
+                enabled: Some(false),
                 traffic: None,
                 force_index: None,
                 force: None,
-                required_features: None,
-                sticky: None,
+                conditions: None,
+                sticky_feature: None,
                 variation: None,
                 variation_value: None,
-                variable_key: original.variable_key.clone(),
+                variable_key: variable_key.clone(),
                 variable_value: None,
                 variable_schema: None,
                 variable: None,
                 variable_override_index: None,
                 variable_override_key: None,
                 variable_override_path: None,
+                variable_override_paths: None,
+                requirement_cycle: false,
+                requirement_input_error: false,
+                deferred_traffic_index: None,
+                deferred_variation_index: None,
+                shared_composition_value: None,
+            };
+            if let (EvaluationType::Variable, Some(variable_key)) = (type_, variable_key.as_ref()) {
+                if let Some(feature) = data.get_feature(&key, report) {
+                    if let Some(schema) = feature
+                        .variables_schema
+                        .as_ref()
+                        .and_then(|schemas| schemas.get(variable_key))
+                    {
+                        if let Some(value) = &schema.disabled_value {
+                            evaluation.reason = EvaluationReason::VariableDisabled;
+                            evaluation.variable_value = Some(value.clone());
+                            evaluation.variable_schema = Some(schema.clone());
+                        } else if schema.use_default_when_disabled == Some(true) {
+                            evaluation.reason = EvaluationReason::VariableDefault;
+                            evaluation.variable_value = Some(schema.default_value.clone());
+                            evaluation.variable_schema = Some(schema.clone());
+                        }
+                    }
+                }
+            }
+            if type_ == EvaluationType::Variation {
+                if let Some(value) = data
+                    .get_feature(&key, report)
+                    .and_then(|feature| feature.disabled_variation_value.clone())
+                {
+                    evaluation.reason = EvaluationReason::VariationDisabled;
+                    evaluation.variation_value = Some(value);
+                }
+            }
+            apply_diagnostic(
+                options,
+                &evaluation,
+                LogLevel::Debug,
+                &format_reason(&evaluation.reason),
+                "feature is disabled",
+            );
+            return Ok(evaluation);
+        }
+    }
+
+    if let Some(sticky_feature) = options.sticky_features.get(&key) {
+        if type_ == EvaluationType::Flag {
+            let evaluation = Evaluation {
+                evaluation_type: type_,
+                feature_key: key.clone(),
+                reason: EvaluationReason::Sticky,
+                bucket_key: None,
+                bucket_value: None,
+                rule_key: None,
+                error: None,
+                enabled: Some(sticky_feature.enabled),
+                traffic: None,
+                force_index: None,
+                force: None,
+                conditions: None,
+                sticky_feature: Some(sticky_feature.clone()),
+                variation: None,
+                variation_value: None,
+                variable_key: None,
+                variable_value: None,
+                variable_schema: None,
+                variable: None,
+                variable_override_index: None,
+                variable_override_key: None,
+                variable_override_path: None,
+                variable_override_paths: None,
+                requirement_cycle: false,
+                requirement_input_error: false,
+                deferred_traffic_index: None,
+                deferred_variation_index: None,
+                shared_composition_value: None,
             };
             apply_diagnostic(
-                original.report.as_ref(),
+                options,
+                &evaluation,
+                LogLevel::Debug,
+                "sticky",
+                "using sticky enabled",
+            );
+            return Ok(evaluation);
+        }
+        if type_ == EvaluationType::Variation {
+            if let Some(value) = &sticky_feature.variation {
+                let evaluation =
+                    basic_variation(key.clone(), EvaluationReason::Sticky, Some(value.clone()));
+                apply_diagnostic(
+                    options,
+                    &evaluation,
+                    LogLevel::Debug,
+                    "sticky",
+                    "using sticky variation",
+                );
+                return Ok(evaluation);
+            }
+        }
+        if let (EvaluationType::Variable, Some(variable_key)) = (type_, variable_key.as_ref()) {
+            if let Some(value) = sticky_feature
+                .variables
+                .as_ref()
+                .and_then(|values| values.get(variable_key))
+            {
+                let evaluation = variable_evaluation(
+                    key.clone(),
+                    EvaluationReason::Sticky,
+                    variable_key.clone(),
+                    value.clone(),
+                    None,
+                );
+                apply_diagnostic(
+                    options,
+                    &evaluation,
+                    LogLevel::Debug,
+                    "sticky",
+                    "using sticky variable",
+                );
+                return Ok(evaluation);
+            }
+        }
+    }
+
+    let Some(feature) = data.get_feature(&key, report) else {
+        let evaluation = basic(type_, key.clone(), EvaluationReason::FeatureNotFound);
+        apply_diagnostic(
+            options,
+            &evaluation,
+            LogLevel::Warn,
+            "feature_not_found",
+            "Feature not found",
+        );
+        return Ok(evaluation);
+    };
+
+    if type_ == EvaluationType::Flag && feature.deprecated == Some(true) {
+        let mut diagnostic = Diagnostic::new(
+            LogLevel::Warn,
+            "deprecated_feature",
+            "Feature is deprecated",
+        );
+        diagnostic
+            .details
+            .insert("featureKey".to_string(), JsonValue::String(key.clone()));
+        report(diagnostic);
+    }
+    let schema = variable_key.as_ref().and_then(|variable_key| {
+        feature
+            .variables_schema
+            .as_ref()
+            .and_then(|schemas| schemas.get(variable_key).cloned())
+    });
+    if let Some(variable_key) = &variable_key {
+        if schema.is_none() {
+            let evaluation = variable_evaluation(
+                key.clone(),
+                EvaluationReason::VariableNotFound,
+                variable_key.clone(),
+                VariableValue::Null,
+                None,
+            );
+            let mut evaluation = evaluation;
+            evaluation.variable_value = None;
+            apply_diagnostic(
+                options,
+                &evaluation,
+                LogLevel::Warn,
+                "variable_not_found",
+                "Variable schema not found",
+            );
+            return Ok(evaluation);
+        }
+        if schema
+            .as_ref()
+            .and_then(|schema| schema.deprecated)
+            .unwrap_or(false)
+        {
+            let mut diagnostic = Diagnostic::new(
+                LogLevel::Warn,
+                "deprecated_variable",
+                "Variable is deprecated",
+            );
+            diagnostic
+                .details
+                .insert("featureKey".to_string(), JsonValue::String(key.clone()));
+            diagnostic.details.insert(
+                "variableKey".to_string(),
+                JsonValue::String(variable_key.clone()),
+            );
+            report(diagnostic);
+        }
+    }
+    if type_ == EvaluationType::Variation
+        && feature
+            .variations
+            .as_ref()
+            .map(Vec::is_empty)
+            .unwrap_or(true)
+    {
+        let evaluation = basic(type_, key.clone(), EvaluationReason::NoVariations);
+        apply_diagnostic(
+            options,
+            &evaluation,
+            LogLevel::Warn,
+            "no_variations",
+            "No variations",
+        );
+        return Ok(evaluation);
+    }
+
+    let (force, force_index) = data.matched_force(&feature, options)?;
+    if let Some(force_value) = force {
+        if type_ == EvaluationType::Flag {
+            if let Some(enabled) = force_value.enabled {
+                let mut evaluation = basic(type_, key.clone(), EvaluationReason::Forced);
+                evaluation.enabled = Some(enabled);
+                evaluation.force = Some(force_value.clone());
+                evaluation.force_index = force_index;
+                apply_diagnostic(
+                    options,
+                    &evaluation,
+                    LogLevel::Debug,
+                    "forced",
+                    "forced enabled found",
+                );
+                return Ok(evaluation);
+            }
+        }
+        if type_ == EvaluationType::Variation {
+            if let (Some(value), Some(variations)) = (&force_value.variation, &feature.variations) {
+                if let Some(variation) = variations
+                    .iter()
+                    .enumerate()
+                    .find(|(_, variation)| &variation.value == value)
+                {
+                    let mut evaluation = basic(type_, key.clone(), EvaluationReason::Forced);
+                    evaluation.force = Some(force_value.clone());
+                    evaluation.force_index = force_index;
+                    set_variation(&mut evaluation, options, variation.0, variation.1);
+                    apply_diagnostic(
+                        options,
+                        &evaluation,
+                        LogLevel::Debug,
+                        "forced",
+                        "forced variation found",
+                    );
+                    return Ok(evaluation);
+                }
+            }
+        }
+        if let (Some(variable_key), Some(variables)) = (&variable_key, &force_value.variables) {
+            if let Some(value) = variables.get(variable_key) {
+                let mut evaluation = variable_evaluation(
+                    key.clone(),
+                    EvaluationReason::Forced,
+                    variable_key.clone(),
+                    value.clone(),
+                    schema.clone(),
+                );
+                evaluation.force = Some(force_value.clone());
+                evaluation.force_index = force_index;
+                apply_diagnostic(
+                    options,
+                    &evaluation,
+                    LogLevel::Debug,
+                    "forced",
+                    "forced variable",
+                );
+                return Ok(evaluation);
+            }
+        }
+    }
+
+    if type_ == EvaluationType::Flag
+        && !variable_selector_matches(feature.conditions.as_ref(), options)?
+    {
+        let mut evaluation = basic(type_, key.clone(), EvaluationReason::ConditionsUnmet);
+        evaluation.conditions = feature
+            .conditions
+            .as_ref()
+            .map(crate::normalize::public_conditions);
+        evaluation.enabled = Some(false);
+        apply_diagnostic(
+            options,
+            &evaluation,
+            LogLevel::Debug,
+            "conditions_unmet",
+            "Root conditions did not match",
+        );
+        return Ok(evaluation);
+    }
+
+    let mut bucket_key = match get_bucket_key(&key, &feature.bucket_by, &options.context, report) {
+        Ok(bucket_key) => bucket_key,
+        Err(error) => {
+            let mut evaluation = basic(type_, key.clone(), EvaluationReason::Error);
+            evaluation.error = Some(error);
+            apply_diagnostic(
+                options,
                 &evaluation,
                 LogLevel::Error,
                 "evaluation_error",
                 "Error during evaluation",
             );
-            evaluation
+            return Ok(evaluation);
         }
-    }
-}
-
-fn evaluate(options: &EvaluateOptions) -> Evaluation {
-    let type_ = options.evaluation_type;
-    let key = options.feature_key.clone();
-    let variable_key = options.variable_key.clone();
-    let data = &options.data;
-    let report = options.report.as_ref();
-
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if type_ != EvaluationType::Flag {
-            let flag = evaluate(&EvaluateOptions {
-                evaluation_type: EvaluationType::Flag,
-                ..options.clone()
-            });
-            if flag.enabled == Some(false) {
-                let mut evaluation = Evaluation {
-                    evaluation_type: type_,
-                    feature_key: key.clone(),
-                    reason: EvaluationReason::Disabled,
-                    bucket_key: None,
-                    bucket_value: None,
-                    rule_key: None,
-                    error: None,
-                    enabled: Some(false),
-                    traffic: None,
-                    force_index: None,
-                    force: None,
-                    required_features: None,
-                    sticky: None,
-                    variation: None,
-                    variation_value: None,
-                    variable_key: variable_key.clone(),
-                    variable_value: None,
-                    variable_schema: None,
-                    variable: None,
-                    variable_override_index: None,
-                    variable_override_key: None,
-                    variable_override_path: None,
-                };
-                if let (EvaluationType::Variable, Some(variable_key)) =
-                    (type_, variable_key.as_ref())
-                {
-                    if let Some(feature) = data.get_feature(&key) {
-                        if let Some(schema) = feature
-                            .variables_schema
-                            .as_ref()
-                            .and_then(|schemas| schemas.get(variable_key))
-                        {
-                            if let Some(value) = &schema.disabled_value {
-                                evaluation.reason = EvaluationReason::VariableDisabled;
-                                evaluation.variable_value = Some(value.clone());
-                                evaluation.variable_schema = Some(schema.clone());
-                            } else if schema.use_default_when_disabled == Some(true) {
-                                evaluation.reason = EvaluationReason::VariableDefault;
-                                evaluation.variable_value = Some(schema.default_value.clone());
-                                evaluation.variable_schema = Some(schema.clone());
-                            }
-                        }
-                    }
-                }
-                if type_ == EvaluationType::Variation {
-                    if let Some(value) = data
-                        .get_feature(&key)
-                        .and_then(|feature| feature.disabled_variation_value)
-                    {
-                        evaluation.reason = EvaluationReason::VariationDisabled;
-                        evaluation.variation_value = Some(value);
-                    }
-                }
-                apply_diagnostic(
-                    report,
-                    &evaluation,
-                    LogLevel::Debug,
-                    &format_reason(&evaluation.reason),
-                    "feature is disabled",
-                );
-                return evaluation;
-            }
-        }
-
-        if let Some(sticky) = &options.sticky {
-            if let Some(sticky_feature) = sticky.get(&key) {
-                if type_ == EvaluationType::Flag {
-                    let evaluation = Evaluation {
-                        evaluation_type: type_,
-                        feature_key: key.clone(),
-                        reason: EvaluationReason::Sticky,
-                        bucket_key: None,
-                        bucket_value: None,
-                        rule_key: None,
-                        error: None,
-                        enabled: Some(sticky_feature.enabled),
-                        traffic: None,
-                        force_index: None,
-                        force: None,
-                        required_features: None,
-                        sticky: Some(sticky_feature.clone()),
-                        variation: None,
-                        variation_value: None,
-                        variable_key: None,
-                        variable_value: None,
-                        variable_schema: None,
-                        variable: None,
-                        variable_override_index: None,
-                        variable_override_key: None,
-                        variable_override_path: None,
-                    };
-                    apply_diagnostic(
-                        report,
-                        &evaluation,
-                        LogLevel::Debug,
-                        "sticky",
-                        "using sticky enabled",
-                    );
-                    return evaluation;
-                }
-                if type_ == EvaluationType::Variation {
-                    if let Some(value) = &sticky_feature.variation {
-                        let evaluation = basic_variation(
-                            key.clone(),
-                            EvaluationReason::Sticky,
-                            Some(value.clone()),
-                        );
-                        apply_diagnostic(
-                            report,
-                            &evaluation,
-                            LogLevel::Debug,
-                            "sticky",
-                            "using sticky variation",
-                        );
-                        return evaluation;
-                    }
-                }
-                if let (EvaluationType::Variable, Some(variable_key)) =
-                    (type_, variable_key.as_ref())
-                {
-                    if let Some(value) = sticky_feature
-                        .variables
-                        .as_ref()
-                        .and_then(|values| values.get(variable_key))
-                    {
-                        let evaluation = variable_evaluation(
-                            key.clone(),
-                            EvaluationReason::Sticky,
-                            variable_key.clone(),
-                            value.clone(),
-                            None,
-                        );
-                        apply_diagnostic(
-                            report,
-                            &evaluation,
-                            LogLevel::Debug,
-                            "sticky",
-                            "using sticky variable",
-                        );
-                        return evaluation;
-                    }
-                }
-            }
-        }
-
-        let Some(feature) = data.get_feature(&key) else {
-            let evaluation = basic(type_, key.clone(), EvaluationReason::FeatureNotFound);
-            apply_diagnostic(
-                report,
-                &evaluation,
-                LogLevel::Warn,
-                "feature_not_found",
-                "Feature not found",
-            );
-            return evaluation;
-        };
-
-        if type_ == EvaluationType::Flag && feature.deprecated == Some(true) {
-            let mut diagnostic = Diagnostic::new(
-                LogLevel::Warn,
-                "deprecated_feature",
-                "Feature is deprecated",
-            );
-            diagnostic
-                .details
-                .insert("featureKey".to_string(), JsonValue::String(key.clone()));
-            report(diagnostic);
-        }
-        let schema = variable_key.as_ref().and_then(|variable_key| {
-            feature
-                .variables_schema
-                .as_ref()
-                .and_then(|schemas| schemas.get(variable_key).cloned())
-        });
-        if let Some(variable_key) = &variable_key {
-            if schema.is_none() {
-                let evaluation = variable_evaluation(
-                    key.clone(),
-                    EvaluationReason::VariableNotFound,
-                    variable_key.clone(),
-                    VariableValue::Null,
-                    None,
-                );
-                let mut evaluation = evaluation;
-                evaluation.variable_value = None;
-                apply_diagnostic(
-                    report,
-                    &evaluation,
-                    LogLevel::Warn,
-                    "variable_not_found",
-                    "Variable schema not found",
-                );
-                return evaluation;
-            }
-            if schema
-                .as_ref()
-                .and_then(|schema| schema.deprecated)
-                .unwrap_or(false)
-            {
-                let mut diagnostic = Diagnostic::new(
-                    LogLevel::Warn,
-                    "deprecated_variable",
-                    "Variable is deprecated",
-                );
-                diagnostic
-                    .details
-                    .insert("featureKey".to_string(), JsonValue::String(key.clone()));
-                diagnostic.details.insert(
-                    "variableKey".to_string(),
-                    JsonValue::String(variable_key.clone()),
-                );
-                report(diagnostic);
-            }
-        }
-        if type_ == EvaluationType::Variation
-            && feature
-                .variations
-                .as_ref()
-                .map(Vec::is_empty)
-                .unwrap_or(true)
-        {
-            let evaluation = basic(type_, key.clone(), EvaluationReason::NoVariations);
-            apply_diagnostic(
-                report,
-                &evaluation,
-                LogLevel::Warn,
-                "no_variations",
-                "No variations",
-            );
-            return evaluation;
-        }
-
-        let (force, force_index) = data.matched_force(&feature, &options.context, report);
-        if let Some(force_value) = &force {
-            if type_ == EvaluationType::Flag {
-                if let Some(enabled) = force_value.enabled {
-                    let mut evaluation = basic(type_, key.clone(), EvaluationReason::Forced);
-                    evaluation.enabled = Some(enabled);
-                    evaluation.force = Some(force_value.clone());
-                    evaluation.force_index = force_index;
-                    apply_diagnostic(
-                        report,
-                        &evaluation,
-                        LogLevel::Debug,
-                        "forced",
-                        "forced enabled found",
-                    );
-                    return evaluation;
-                }
-            }
-            if type_ == EvaluationType::Variation {
-                if let (Some(value), Some(variations)) =
-                    (&force_value.variation, &feature.variations)
-                {
-                    if let Some(variation) = variations
-                        .iter()
-                        .find(|variation| &variation.value == value)
-                    {
-                        let mut evaluation = basic(type_, key.clone(), EvaluationReason::Forced);
-                        evaluation.force = Some(force_value.clone());
-                        evaluation.force_index = force_index;
-                        evaluation.variation = Some(variation.clone());
-                        apply_diagnostic(
-                            report,
-                            &evaluation,
-                            LogLevel::Debug,
-                            "forced",
-                            "forced variation found",
-                        );
-                        return evaluation;
-                    }
-                }
-            }
-            if let (Some(variable_key), Some(variables)) = (&variable_key, &force_value.variables) {
-                if let Some(value) = variables.get(variable_key) {
-                    let mut evaluation = variable_evaluation(
-                        key.clone(),
-                        EvaluationReason::Forced,
-                        variable_key.clone(),
-                        value.clone(),
-                        schema.clone(),
-                    );
-                    evaluation.force = Some(force_value.clone());
-                    evaluation.force_index = force_index;
-                    apply_diagnostic(
-                        report,
-                        &evaluation,
-                        LogLevel::Debug,
-                        "forced",
-                        "forced variable",
-                    );
-                    return evaluation;
-                }
-            }
-        }
-
-        if type_ == EvaluationType::Flag {
-            if let Some(required) = feature
-                .required_features
-                .as_ref()
-                .or(feature.required.as_ref())
-            {
-                if !required.is_empty()
-                    && !required
-                        .iter()
-                        .all(|required| required_is_met(required, options))
-                {
-                    let mut evaluation = basic(type_, key.clone(), EvaluationReason::Required);
-                    evaluation.required_features = Some(required.clone());
-                    evaluation.enabled = Some(false);
-                    apply_diagnostic(
-                        report,
-                        &evaluation,
-                        LogLevel::Debug,
-                        "required",
-                        "required features not enabled",
-                    );
-                    return evaluation;
-                }
-            }
-        }
-
-        let mut bucket_key =
-            match get_bucket_key(&key, &feature.bucket_by, &options.context, report) {
-                Ok(bucket_key) => bucket_key,
-                Err(error) => {
-                    let mut evaluation = basic(type_, key.clone(), EvaluationReason::Error);
-                    evaluation.error = Some(error);
-                    apply_diagnostic(
-                        report,
-                        &evaluation,
-                        LogLevel::Error,
-                        "evaluation_error",
-                        "Error during evaluation",
-                    );
-                    return evaluation;
-                }
-            };
-        for module in options.modules.iter() {
-            bucket_key = module.bucket_key(ConfigureBucketKeyOptions {
+    };
+    let bucket_key_modules = options
+        .module_source
+        .as_ref()
+        .map(|source| source.modules())
+        .unwrap_or_else(|| Arc::clone(&options.modules));
+    for module in bucket_key_modules.iter() {
+        bucket_key = callback(|| {
+            module.bucket_key(ConfigureBucketKeyOptions {
                 feature_key: key.clone(),
                 context: options.context.clone(),
                 bucket_by: feature.bucket_by.clone(),
                 bucket_key,
-            });
-        }
-        let mut bucket_value = get_bucketed_number(&bucket_key);
-        for module in options.modules.iter() {
-            bucket_value = module.bucket_value(ConfigureBucketValueOptions {
+            })
+        })?;
+    }
+    let mut bucket_value = get_bucketed_number(&bucket_key);
+    let bucket_value_modules = options
+        .module_source
+        .as_ref()
+        .map(|source| source.modules())
+        .unwrap_or_else(|| Arc::clone(&options.modules));
+    for module in bucket_value_modules.iter() {
+        bucket_value = callback(|| {
+            module.bucket_value(ConfigureBucketValueOptions {
                 feature_key: key.clone(),
                 bucket_key: bucket_key.clone(),
                 context: options.context.clone(),
                 bucket_value,
-            });
-        }
-        let matched_traffic = data.matched_traffic(&feature, &options.context, report);
-        let matched_allocation = matched_traffic
-            .as_ref()
-            .and_then(|traffic| data.matched_allocation(traffic, bucket_value));
+            })
+        })?;
+    }
+    let matched = data.matched_traffic(&feature, options)?;
+    let traffic_index = matched.map(|(index, _)| index);
+    let matched_traffic = matched.map(|(_, traffic)| traffic);
+    let matched_allocation = matched_traffic
+        .as_ref()
+        .and_then(|traffic| data.matched_allocation(traffic, bucket_value));
 
-        if let Some(traffic) = &matched_traffic {
-            if traffic.percentage == 0.0 {
+    if let Some(traffic) = matched_traffic {
+        if traffic.percentage == 0.0 {
+            let mut evaluation = basic(type_, key.clone(), EvaluationReason::Rule);
+            evaluation.bucket_key = Some(bucket_key);
+            evaluation.bucket_value = Some(bucket_value);
+            evaluation.rule_key = Some(traffic.key.clone());
+            set_traffic(&mut evaluation, options, traffic_index, traffic);
+            evaluation.enabled = Some(false);
+            apply_diagnostic(
+                options,
+                &evaluation,
+                LogLevel::Debug,
+                "rule",
+                "matched rule with 0 percentage",
+            );
+            return Ok(evaluation);
+        }
+        if type_ == EvaluationType::Flag {
+            if let Some(enabled) = traffic.enabled {
                 let mut evaluation = basic(type_, key.clone(), EvaluationReason::Rule);
                 evaluation.bucket_key = Some(bucket_key);
                 evaluation.bucket_value = Some(bucket_value);
                 evaluation.rule_key = Some(traffic.key.clone());
-                evaluation.traffic = Some(traffic.clone());
-                evaluation.enabled = Some(false);
+                set_traffic(&mut evaluation, options, traffic_index, traffic);
+                evaluation.enabled = Some(enabled);
                 apply_diagnostic(
-                    report,
+                    options,
                     &evaluation,
                     LogLevel::Debug,
                     "rule",
-                    "matched rule with 0 percentage",
+                    "override from rule",
                 );
-                return evaluation;
+                return Ok(evaluation);
             }
-            if type_ == EvaluationType::Flag {
-                if let Some(ranges) = &feature.ranges {
-                    if !ranges.is_empty() {
-                        if ranges.iter().any(|range| {
-                            bucket_value as f64 >= range[0] && (bucket_value as f64) < range[1]
-                        }) {
-                            let mut evaluation =
-                                basic(type_, key.clone(), EvaluationReason::Allocated);
-                            evaluation.bucket_key = Some(bucket_key);
-                            evaluation.bucket_value = Some(bucket_value);
-                            evaluation.rule_key = Some(traffic.key.clone());
-                            evaluation.traffic = Some(traffic.clone());
-                            evaluation.enabled = Some(traffic.enabled.unwrap_or(true));
-                            apply_diagnostic(
-                                report,
-                                &evaluation,
-                                LogLevel::Debug,
-                                "allocated",
-                                "matched",
-                            );
-                            return evaluation;
-                        }
-                        let mut evaluation =
-                            basic(type_, key.clone(), EvaluationReason::OutOfRange);
-                        evaluation.bucket_key = Some(bucket_key);
-                        evaluation.bucket_value = Some(bucket_value);
-                        evaluation.enabled = Some(false);
-                        apply_diagnostic(
-                            report,
-                            &evaluation,
-                            LogLevel::Debug,
-                            "out_of_range",
-                            "not matched",
-                        );
-                        return evaluation;
-                    }
-                }
-                if let Some(enabled) = traffic.enabled {
+            if bucket_value as f64 <= traffic.percentage {
+                let mut evaluation = basic(type_, key.clone(), EvaluationReason::Rule);
+                evaluation.bucket_key = Some(bucket_key);
+                evaluation.bucket_value = Some(bucket_value);
+                evaluation.rule_key = Some(traffic.key.clone());
+                set_traffic(&mut evaluation, options, traffic_index, traffic);
+                evaluation.enabled = Some(true);
+                apply_diagnostic(
+                    options,
+                    &evaluation,
+                    LogLevel::Debug,
+                    "rule",
+                    "matched traffic",
+                );
+                return Ok(evaluation);
+            }
+        }
+        if type_ == EvaluationType::Variation {
+            if let (Some(value), Some(variations)) = (&traffic.variation, &feature.variations) {
+                if let Some(variation) = variations
+                    .iter()
+                    .enumerate()
+                    .find(|(_, variation)| &variation.value == value)
+                {
                     let mut evaluation = basic(type_, key.clone(), EvaluationReason::Rule);
                     evaluation.bucket_key = Some(bucket_key);
                     evaluation.bucket_value = Some(bucket_value);
                     evaluation.rule_key = Some(traffic.key.clone());
-                    evaluation.traffic = Some(traffic.clone());
-                    evaluation.enabled = Some(enabled);
+                    set_traffic(&mut evaluation, options, traffic_index, traffic);
+                    set_variation(&mut evaluation, options, variation.0, variation.1);
                     apply_diagnostic(
-                        report,
+                        options,
                         &evaluation,
                         LogLevel::Debug,
                         "rule",
                         "override from rule",
                     );
-                    return evaluation;
+                    return Ok(evaluation);
                 }
-                if bucket_value as f64 <= traffic.percentage {
-                    let mut evaluation = basic(type_, key.clone(), EvaluationReason::Rule);
+            }
+            if let (Some(allocation), Some(variations)) =
+                (matched_allocation.as_ref(), &feature.variations)
+            {
+                if let Some(variation) = variations
+                    .iter()
+                    .enumerate()
+                    .find(|(_, variation)| variation.value == allocation.variation)
+                {
+                    let mut evaluation = basic(type_, key.clone(), EvaluationReason::Allocated);
                     evaluation.bucket_key = Some(bucket_key);
                     evaluation.bucket_value = Some(bucket_value);
                     evaluation.rule_key = Some(traffic.key.clone());
-                    evaluation.traffic = Some(traffic.clone());
-                    evaluation.enabled = Some(true);
+                    set_traffic(&mut evaluation, options, traffic_index, traffic);
+                    set_variation(&mut evaluation, options, variation.0, variation.1);
                     apply_diagnostic(
-                        report,
+                        options,
                         &evaluation,
                         LogLevel::Debug,
-                        "rule",
-                        "matched traffic",
+                        "allocated",
+                        "allocated variation",
                     );
-                    return evaluation;
-                }
-            }
-            if type_ == EvaluationType::Variation {
-                if let (Some(value), Some(variations)) = (&traffic.variation, &feature.variations) {
-                    if let Some(variation) = variations
-                        .iter()
-                        .find(|variation| &variation.value == value)
-                    {
-                        let mut evaluation = basic(type_, key.clone(), EvaluationReason::Rule);
-                        evaluation.bucket_key = Some(bucket_key);
-                        evaluation.bucket_value = Some(bucket_value);
-                        evaluation.rule_key = Some(traffic.key.clone());
-                        evaluation.traffic = Some(traffic.clone());
-                        evaluation.variation = Some(variation.clone());
-                        apply_diagnostic(
-                            report,
-                            &evaluation,
-                            LogLevel::Debug,
-                            "rule",
-                            "override from rule",
-                        );
-                        return evaluation;
-                    }
-                }
-                if let (Some(allocation), Some(variations)) =
-                    (matched_allocation.as_ref(), &feature.variations)
-                {
-                    if let Some(variation) = variations
-                        .iter()
-                        .find(|variation| variation.value == allocation.variation)
-                    {
-                        let mut evaluation = basic(type_, key.clone(), EvaluationReason::Allocated);
-                        evaluation.bucket_key = Some(bucket_key);
-                        evaluation.bucket_value = Some(bucket_value);
-                        evaluation.rule_key = Some(traffic.key.clone());
-                        evaluation.traffic = Some(traffic.clone());
-                        evaluation.variation = Some(variation.clone());
-                        apply_diagnostic(
-                            report,
-                            &evaluation,
-                            LogLevel::Debug,
-                            "allocated",
-                            "allocated variation",
-                        );
-                        return evaluation;
-                    }
+                    return Ok(evaluation);
                 }
             }
         }
+    }
 
-        if type_ == EvaluationType::Variable {
-            if let Some(variable_key) = &variable_key {
-                if let Some(traffic) = &matched_traffic {
-                    if let Some(overrides) = traffic
+    if type_ == EvaluationType::Variable {
+        if let Some(variable_key) = &variable_key {
+            if let Some(traffic) = matched_traffic {
+                if let Some(overrides) = traffic
+                    .variable_overrides
+                    .as_ref()
+                    .and_then(|values| values.get(variable_key))
+                {
+                    if let Some((index, override_value)) = matched_override(overrides, options)? {
+                        let mut evaluation = variable_evaluation(
+                            key.clone(),
+                            EvaluationReason::VariableOverrideRule,
+                            variable_key.clone(),
+                            override_value.value.clone(),
+                            schema.clone(),
+                        );
+                        evaluation.bucket_key = Some(bucket_key.clone());
+                        evaluation.bucket_value = Some(bucket_value);
+                        evaluation.rule_key = Some(traffic.key.clone());
+                        set_traffic(&mut evaluation, options, traffic_index, traffic);
+                        evaluation.variable_override_index = Some(index);
+                        evaluation.variable_override_key = override_value.key.clone();
+                        evaluation.variable_override_path = override_value.key_path.clone();
+                        apply_diagnostic(
+                            options,
+                            &evaluation,
+                            LogLevel::Debug,
+                            "variable_override_rule",
+                            "variable override from rule",
+                        );
+                        return Ok(evaluation);
+                    }
+                }
+                if let Some(value) = traffic
+                    .variables
+                    .as_ref()
+                    .and_then(|values| values.get(variable_key))
+                {
+                    let mut evaluation = variable_evaluation(
+                        key.clone(),
+                        EvaluationReason::Rule,
+                        variable_key.clone(),
+                        value.clone(),
+                        schema.clone(),
+                    );
+                    evaluation.bucket_key = Some(bucket_key.clone());
+                    evaluation.bucket_value = Some(bucket_value);
+                    evaluation.rule_key = Some(traffic.key.clone());
+                    set_traffic(&mut evaluation, options, traffic_index, traffic);
+                    apply_diagnostic(
+                        options,
+                        &evaluation,
+                        LogLevel::Debug,
+                        "rule",
+                        "override from rule",
+                    );
+                    return Ok(evaluation);
+                }
+            }
+            let variation_value = force
+                .as_ref()
+                .and_then(|force| force.variation.clone())
+                .or_else(|| {
+                    matched_traffic
+                        .as_ref()
+                        .and_then(|traffic| traffic.variation.clone())
+                })
+                .or_else(|| {
+                    matched_allocation
+                        .as_ref()
+                        .map(|allocation| allocation.variation.clone())
+                });
+            if let (Some(variation_value), Some(variations)) =
+                (variation_value, &feature.variations)
+            {
+                if let Some(variation) = variations
+                    .iter()
+                    .find(|variation| variation.value == variation_value)
+                {
+                    if let Some(overrides) = variation
                         .variable_overrides
                         .as_ref()
                         .and_then(|values| values.get(variable_key))
                     {
-                        if let Some((index, override_value)) = overrides
-                            .iter()
-                            .enumerate()
-                            .find(|(_, item)| override_matches(item, options, data, report))
+                        if let Some((index, override_value)) = matched_override(overrides, options)?
                         {
                             let mut evaluation = variable_evaluation(
                                 key.clone(),
-                                EvaluationReason::VariableOverrideRule,
+                                EvaluationReason::VariableOverrideVariation,
                                 variable_key.clone(),
                                 override_value.value.clone(),
                                 schema.clone(),
                             );
                             evaluation.bucket_key = Some(bucket_key.clone());
                             evaluation.bucket_value = Some(bucket_value);
-                            evaluation.rule_key = Some(traffic.key.clone());
-                            evaluation.traffic = Some(traffic.clone());
+                            evaluation.rule_key =
+                                matched_traffic.as_ref().map(|traffic| traffic.key.clone());
+                            if let Some(traffic) = matched_traffic {
+                                set_traffic(&mut evaluation, options, traffic_index, traffic);
+                            }
                             evaluation.variable_override_index = Some(index);
                             evaluation.variable_override_key = override_value.key.clone();
                             evaluation.variable_override_path = override_value.key_path.clone();
                             apply_diagnostic(
-                                report,
+                                options,
                                 &evaluation,
                                 LogLevel::Debug,
-                                "variable_override_rule",
-                                "variable override from rule",
+                                "variable_override_variation",
+                                "variable override from variation",
                             );
-                            return evaluation;
+                            return Ok(evaluation);
                         }
                     }
-                    if let Some(value) = traffic
+                    if let Some(value) = variation
                         .variables
                         .as_ref()
                         .and_then(|values| values.get(variable_key))
                     {
                         let mut evaluation = variable_evaluation(
                             key.clone(),
-                            EvaluationReason::Rule,
+                            EvaluationReason::Allocated,
                             variable_key.clone(),
                             value.clone(),
                             schema.clone(),
                         );
                         evaluation.bucket_key = Some(bucket_key.clone());
                         evaluation.bucket_value = Some(bucket_value);
-                        evaluation.rule_key = Some(traffic.key.clone());
-                        evaluation.traffic = Some(traffic.clone());
+                        evaluation.rule_key =
+                            matched_traffic.as_ref().map(|traffic| traffic.key.clone());
+                        if let Some(traffic) = matched_traffic {
+                            set_traffic(&mut evaluation, options, traffic_index, traffic);
+                        }
                         apply_diagnostic(
-                            report,
+                            options,
                             &evaluation,
                             LogLevel::Debug,
-                            "rule",
-                            "override from rule",
+                            "allocated",
+                            "allocated variable",
                         );
-                        return evaluation;
-                    }
-                }
-                let variation_value = force
-                    .as_ref()
-                    .and_then(|force| force.variation.clone())
-                    .or_else(|| {
-                        matched_traffic
-                            .as_ref()
-                            .and_then(|traffic| traffic.variation.clone())
-                    })
-                    .or_else(|| {
-                        matched_allocation
-                            .as_ref()
-                            .map(|allocation| allocation.variation.clone())
-                    });
-                if let (Some(variation_value), Some(variations)) =
-                    (variation_value, &feature.variations)
-                {
-                    if let Some(variation) = variations
-                        .iter()
-                        .find(|variation| variation.value == variation_value)
-                    {
-                        if let Some(overrides) = variation
-                            .variable_overrides
-                            .as_ref()
-                            .and_then(|values| values.get(variable_key))
-                        {
-                            if let Some((index, override_value)) = overrides
-                                .iter()
-                                .enumerate()
-                                .find(|(_, item)| override_matches(item, options, data, report))
-                            {
-                                let mut evaluation = variable_evaluation(
-                                    key.clone(),
-                                    EvaluationReason::VariableOverrideVariation,
-                                    variable_key.clone(),
-                                    override_value.value.clone(),
-                                    schema.clone(),
-                                );
-                                evaluation.bucket_key = Some(bucket_key.clone());
-                                evaluation.bucket_value = Some(bucket_value);
-                                evaluation.rule_key =
-                                    matched_traffic.as_ref().map(|traffic| traffic.key.clone());
-                                evaluation.traffic = matched_traffic.clone();
-                                evaluation.variable_override_index = Some(index);
-                                evaluation.variable_override_key = override_value.key.clone();
-                                evaluation.variable_override_path = override_value.key_path.clone();
-                                apply_diagnostic(
-                                    report,
-                                    &evaluation,
-                                    LogLevel::Debug,
-                                    "variable_override_variation",
-                                    "variable override from variation",
-                                );
-                                return evaluation;
-                            }
-                        }
-                        if let Some(value) = variation
-                            .variables
-                            .as_ref()
-                            .and_then(|values| values.get(variable_key))
-                        {
-                            let mut evaluation = variable_evaluation(
-                                key.clone(),
-                                EvaluationReason::Allocated,
-                                variable_key.clone(),
-                                value.clone(),
-                                schema.clone(),
-                            );
-                            evaluation.bucket_key = Some(bucket_key.clone());
-                            evaluation.bucket_value = Some(bucket_value);
-                            evaluation.rule_key =
-                                matched_traffic.as_ref().map(|traffic| traffic.key.clone());
-                            evaluation.traffic = matched_traffic.clone();
-                            apply_diagnostic(
-                                report,
-                                &evaluation,
-                                LogLevel::Debug,
-                                "allocated",
-                                "allocated variable",
-                            );
-                            return evaluation;
-                        }
+                        return Ok(evaluation);
                     }
                 }
             }
         }
-        if type_ == EvaluationType::Variation {
-            let mut evaluation = basic(type_, key.clone(), EvaluationReason::NoMatch);
-            evaluation.bucket_key = Some(bucket_key);
-            evaluation.bucket_value = Some(bucket_value);
-            apply_diagnostic(
-                report,
-                &evaluation,
-                LogLevel::Debug,
-                "no_match",
-                "no matched variation",
-            );
-            return evaluation;
-        }
-        if type_ == EvaluationType::Variable {
-            if let (Some(variable_key), Some(schema)) = (variable_key, schema) {
-                let mut evaluation = variable_evaluation(
-                    key.clone(),
-                    EvaluationReason::VariableDefault,
-                    variable_key,
-                    schema.default_value.clone(),
-                    Some(schema),
-                );
-                evaluation.bucket_key = Some(bucket_key);
-                evaluation.bucket_value = Some(bucket_value);
-                apply_diagnostic(
-                    report,
-                    &evaluation,
-                    LogLevel::Debug,
-                    "variable_default",
-                    "using default value",
-                );
-                return evaluation;
-            }
-        }
+    }
+    if type_ == EvaluationType::Variation {
         let mut evaluation = basic(type_, key.clone(), EvaluationReason::NoMatch);
         evaluation.bucket_key = Some(bucket_key);
         evaluation.bucket_value = Some(bucket_value);
-        evaluation.enabled = Some(false);
         apply_diagnostic(
-            report,
+            options,
             &evaluation,
             LogLevel::Debug,
             "no_match",
-            "nothing matched",
+            "no matched variation",
         );
-        evaluation
-    }));
-    match run {
-        Ok(evaluation) => evaluation,
-        Err(error) => {
-            let mut evaluation = basic(type_, key.clone(), EvaluationReason::Error);
-            evaluation.error = Some(panic_message(error.as_ref()));
-            apply_diagnostic(
-                report,
-                &evaluation,
-                LogLevel::Error,
-                "evaluation_error",
-                "Error during evaluation",
+        return Ok(evaluation);
+    }
+    if type_ == EvaluationType::Variable {
+        if let (Some(variable_key), Some(schema)) = (variable_key, schema) {
+            let mut evaluation = variable_evaluation(
+                key.clone(),
+                EvaluationReason::VariableDefault,
+                variable_key,
+                schema.default_value.clone(),
+                Some(schema),
             );
-            evaluation
+            evaluation.bucket_key = Some(bucket_key);
+            evaluation.bucket_value = Some(bucket_value);
+            apply_diagnostic(
+                options,
+                &evaluation,
+                LogLevel::Debug,
+                "variable_default",
+                "using default value",
+            );
+            return Ok(evaluation);
         }
     }
+    let mut evaluation = basic(type_, key.clone(), EvaluationReason::NoMatch);
+    evaluation.bucket_key = Some(bucket_key);
+    evaluation.bucket_value = Some(bucket_value);
+    evaluation.enabled = Some(false);
+    apply_diagnostic(
+        options,
+        &evaluation,
+        LogLevel::Debug,
+        "no_match",
+        "nothing matched",
+    );
+    Ok(evaluation)
 }
 
 fn basic(
@@ -1097,8 +1733,8 @@ fn basic(
         traffic: None,
         force_index: None,
         force: None,
-        required_features: None,
-        sticky: None,
+        conditions: None,
+        sticky_feature: None,
         variation: None,
         variation_value: None,
         variable_key: None,
@@ -1108,6 +1744,12 @@ fn basic(
         variable_override_index: None,
         variable_override_key: None,
         variable_override_path: None,
+        variable_override_paths: None,
+        requirement_cycle: false,
+        requirement_input_error: false,
+        deferred_traffic_index: None,
+        deferred_variation_index: None,
+        shared_composition_value: None,
     }
 }
 fn basic_variation(
@@ -1139,67 +1781,615 @@ fn format_reason(reason: &EvaluationReason) -> String {
         .to_string()
 }
 
-fn required_is_met(required: &Required, options: &EvaluateOptions) -> bool {
-    let (key, expected_enabled, expected) = match required {
-        Required::Feature(key) => (key, true, None),
-        Required::Details {
-            feature,
-            enabled,
-            variation,
-        } => (feature, enabled.unwrap_or(true), variation.as_deref()),
-        Required::LegacyVariation { key, variation } => (key, true, Some(variation.as_str())),
-    };
-    let flag = evaluate_with_modules(EvaluateOptions {
-        evaluation_type: EvaluationType::Flag,
-        feature_key: key.clone(),
-        variable_key: None,
-        ..options.clone()
-    });
-    if (flag.enabled == Some(true)) != expected_enabled {
-        return false;
-    }
-    if let Some(expected) = expected {
-        let variation = evaluate_with_modules(EvaluateOptions {
-            evaluation_type: EvaluationType::Variation,
-            feature_key: key.clone(),
-            variable_key: None,
-            ..options.clone()
-        });
-        variation.variation_value.as_deref().or_else(|| {
-            variation
-                .variation
-                .as_ref()
-                .map(|value| value.value.as_str())
-        }) == Some(expected)
-    } else {
-        true
+fn variable_selector_matches(
+    conditions: Option<&JsonValue>,
+    options: &EvaluateOptions,
+) -> EvaluationResult<bool> {
+    match conditions {
+        Some(conditions) => selector_matches(conditions, options),
+        None => Ok(true),
     }
 }
 
-fn override_matches(
-    item: &VariableOverride,
-    options: &EvaluateOptions,
-    data: &EvaluationData,
-    report: &dyn Fn(Diagnostic),
-) -> bool {
-    if item.required_features.as_ref().is_some_and(|requirements| {
-        !requirements
-            .iter()
-            .all(|required| required_is_met(required, options))
-    }) {
-        return false;
+fn selector_matches(value: &JsonValue, options: &EvaluateOptions) -> EvaluationResult<bool> {
+    match unified_conditions(value, options) {
+        Err(EvaluationError::InvalidSelector) => Ok(false),
+        result => result,
     }
-    let conditions_match = item.conditions.as_ref().map_or(true, |conditions| {
-        data.all_conditions(conditions, &options.context, report)
+}
+
+fn condition_children(
+    values: &[JsonValue],
+    options: &EvaluateOptions,
+    any: bool,
+) -> EvaluationResult<bool> {
+    if values.is_empty() {
+        return Ok(false);
+    }
+    for value in values {
+        let matches = unified_conditions(value, options)?;
+        if matches == any {
+            return Ok(any);
+        }
+    }
+    Ok(!any)
+}
+
+fn attribute_only(value: &JsonValue) -> bool {
+    if let Some(values) = value.as_array() {
+        return values.iter().all(attribute_only);
+    }
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.contains_key("attribute") {
+        return true;
+    }
+    ["and", "or", "not"].iter().any(|key| {
+        object
+            .get(*key)
+            .and_then(JsonValue::as_array)
+            .is_some_and(|values| values.iter().all(attribute_only))
+    })
+}
+
+fn unified_conditions(value: &JsonValue, options: &EvaluateOptions) -> EvaluationResult<bool> {
+    if crate::normalize::invalid(value) {
+        return Err(EvaluationError::InvalidSelector);
+    }
+    if let Some(key) = value.as_str() {
+        if key == "*" {
+            return Ok(true);
+        }
+        let segment = if let Some(read) = &options.segment_source {
+            read(key)
+        } else {
+            crate::normalize::segments(
+                &options.data.condition_cache.entities,
+                &options.data.datafile,
+                key,
+                options.report.as_ref(),
+            )
+        };
+        let Some(segment) = segment else {
+            return Ok(false);
+        };
+        if attribute_only(&segment.conditions) {
+            return unified_conditions(&segment.conditions, options);
+        }
+        {
+            let mut segments = options
+                .session
+                .segments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !segments.insert(key.to_string()) {
+                return Err(EvaluationError::Dependency(
+                    "Circular variable requirement".into(),
+                ));
+            }
+            if segments.len() + options.session.depth.load(Ordering::Relaxed) > 257 {
+                segments.remove(key);
+                return Err(EvaluationError::Dependency(
+                    "Evaluation dependency depth exceeded".into(),
+                ));
+            }
+        }
+        struct SegmentGuard(Arc<EvaluationSession>, String);
+        impl Drop for SegmentGuard {
+            fn drop(&mut self) {
+                self.0
+                    .segments
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.1);
+            }
+        }
+        let _guard = SegmentGuard(Arc::clone(&options.session), key.to_string());
+        return stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            unified_conditions(&segment.conditions, options)
+        });
+    }
+    if let Some(values) = value.as_array() {
+        return condition_children(values, options, false);
+    }
+    let Some(object) = value.as_object() else {
+        return Ok(false);
+    };
+    for group in ["and", "or", "not"] {
+        if let Some(values) = object.get(group) {
+            let Some(values) = values.as_array().filter(|v| !v.is_empty()) else {
+                return Ok(false);
+            };
+            let result = condition_children(values, options, group == "or")?;
+            return Ok(if group == "not" { !result } else { result });
+        }
+    }
+    // Feature variable leaves must be dispatched before feature flag leaves.
+    if object.contains_key("variable") {
+        let required = serde_json::from_value::<VariableCondition>(value.clone())
+            .map_err(|error| EvaluationError::Input(error.to_string()))?;
+        return required_variable_is_matched(&required, options);
+    }
+    if let Some(feature) = object.get("feature").and_then(JsonValue::as_str) {
+        return required_feature_leaf(
+            feature,
+            object
+                .get("enabled")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true),
+            object.get("variation").and_then(JsonValue::as_str),
+            options,
+        );
+    }
+    let Ok(condition) = PlainCondition::deserialize(value) else {
+        return Ok(false);
+    };
+    Ok(
+        condition_is_matched(&condition, &options.context, &|pattern, flags| {
+            options.data.regex(pattern, flags)
+        })
+        .unwrap_or_else(|error| {
+            let mut diagnostic =
+                Diagnostic::new(LogLevel::Warn, "condition_match_error", error.clone());
+            diagnostic.original_error = Some(error);
+            (options.report)(diagnostic);
+            false
+        }),
+    )
+}
+
+fn composed_value(
+    compose: &JsonValue,
+    options: &EvaluateOptions,
+) -> EvaluationResult<VariableValue> {
+    if let Some(key) = compose.as_str().filter(|s| !s.is_empty()) {
+        return composition_source(None, Some(key), false, options);
+    }
+    let values = compose
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| EvaluationError::Dependency("Invalid compose definition".into()))?;
+    let mut result = HashMap::new();
+    for value in values {
+        let key = value
+            .get("key")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty() && !["__proto__", "constructor", "prototype"].contains(s))
+            .ok_or_else(|| EvaluationError::Dependency("Invalid composition property".into()))?;
+        let feature = value.get("feature").and_then(JsonValue::as_str);
+        let variable = value.get("variable").and_then(JsonValue::as_str);
+        let variation = value
+            .get("variation")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if feature.is_none() && variable.is_none() {
+            return Err(EvaluationError::Dependency(
+                "Invalid composition source".into(),
+            ));
+        }
+        result.insert(
+            key.to_string(),
+            composition_source(feature, variable, variation, options)?,
+        );
+    }
+    Ok(VariableValue::Object(result))
+}
+
+fn composition_source(
+    feature: Option<&str>,
+    variable: Option<&str>,
+    variation: bool,
+    options: &EvaluateOptions,
+) -> EvaluationResult<VariableValue> {
+    let mut clean = clean_requirement_options(options);
+    clean.dependency_purpose = Some(DependencyPurpose::Composition);
+    let evaluation_type = if variable.is_some() {
+        EvaluationType::Variable
+    } else if variation {
+        EvaluationType::Variation
+    } else {
+        EvaluationType::Flag
+    };
+    let evaluation = evaluate_with_modules(EvaluateOptions {
+        evaluation_type,
+        global_variable: feature.is_none(),
+        feature_key: feature.unwrap_or_default().to_string(),
+        variable_key: variable.map(str::to_string),
+        ..clean
     });
-    let segments_match = item.segments.as_ref().map_or(true, |segments| {
-        data.all_segments(segments, &options.context, report)
+    dependency_result(&evaluation)?;
+    Ok(match evaluation_type {
+        EvaluationType::Flag => VariableValue::Boolean(evaluation.enabled.unwrap_or(false)),
+        EvaluationType::Variation => evaluation
+            .variation_value
+            .or_else(|| evaluation.variation.map(|v| v.value))
+            .map(VariableValue::String)
+            .unwrap_or(VariableValue::Null),
+        EvaluationType::Variable => normalized_variable_value(&evaluation, options.report.as_ref())
+            .unwrap_or(VariableValue::Null),
+    })
+}
+
+fn evaluate_global_variable(options: &EvaluateOptions) -> EvaluationResult<Evaluation> {
+    let variable_key = options.variable_key.clone().unwrap_or_default();
+    let mut evaluation = basic(
+        EvaluationType::Variable,
+        String::new(),
+        EvaluationReason::VariableNotFound,
+    );
+    evaluation.variable_key = Some(variable_key.clone());
+    let variable = crate::normalize::variables(
+        &options.data.condition_cache.entities,
+        &options.data.datafile,
+        &variable_key,
+        options.report.as_ref(),
+    );
+    if let Some(value) = options.sticky_variables.get(&variable_key) {
+        evaluation.reason = EvaluationReason::Sticky;
+        evaluation.variable_value = Some(value.clone());
+        if !options.plain_getter
+            || !options.modules.is_empty()
+            || (options.should_report)(LogLevel::Debug)
+            || options
+                .data
+                .datafile
+                .variables
+                .get(&variable_key)
+                .is_some_and(|variable| variable.variable_type == "json")
+        {
+            evaluation.variable = variable
+                .as_ref()
+                .map(|v| crate::normalize::public_variable(v));
+        }
+        return Ok(evaluation);
+    }
+    let Some(variable) = variable else {
+        return Ok(evaluation);
+    };
+    if !options.plain_getter
+        || !options.modules.is_empty()
+        || variable.deprecated == Some(true)
+        || variable.variable_type == "json"
+        || (options.should_report)(LogLevel::Debug)
+    {
+        evaluation.variable = Some(crate::normalize::public_variable(&variable));
+    }
+    if !variable_selector_matches(variable.conditions.as_ref(), options)? {
+        evaluation.reason = EvaluationReason::ConditionsUnmet;
+        evaluation.conditions = variable
+            .conditions
+            .as_ref()
+            .map(crate::normalize::public_conditions);
+        evaluation.variable_value = if variable.compose.is_some() {
+            Some(
+                variable
+                    .disabled_value
+                    .clone()
+                    .unwrap_or(VariableValue::Null),
+            )
+        } else if variable.use_default_when_disabled == Some(true) {
+            variable.default_value.clone()
+        } else {
+            variable.disabled_value.clone()
+        };
+        return Ok(evaluation);
+    }
+    let initial = if let Some(compose) = &variable.compose {
+        Some(composed_value(compose, options)?)
+    } else {
+        variable.default_value.clone()
+    };
+    if let Some(program) = &variable.override_program {
+        let mut value = initial.clone();
+        let mut index = 0usize;
+        let mut paths = Vec::new();
+        let mut last_match = None;
+        while index < program.len() {
+            let step = &program[index];
+            let matched = program_step_matches(step, options)?;
+            if matched {
+                value = Some(
+                    apply_variable_operations(
+                        value.as_ref().unwrap_or(&VariableValue::Null),
+                        &step.operations,
+                    )
+                    .map_err(EvaluationError::Evaluation)?,
+                );
+                let path = if step.key_path.is_empty() {
+                    vec![step.key.clone()]
+                } else {
+                    step.key_path.clone()
+                };
+                paths.push(path);
+                last_match = Some(index);
+            }
+            let next = mutation_index(if matched {
+                &step.on_match
+            } else {
+                &step.on_miss
+            })
+            .filter(|next| *next > index && *next <= program.len())
+            .ok_or_else(|| {
+                EvaluationError::Evaluation("Invalid variable override program jump".into())
+            })?;
+            index = next;
+        }
+        if let Some(index) = last_match {
+            let step = &program[index];
+            evaluation.reason = EvaluationReason::VariableOverrideRule;
+            evaluation.variable_value = value;
+            evaluation.variable_override_index = Some(index);
+            evaluation.variable_override_key = Some(step.key.clone());
+            evaluation.variable_override_path =
+                (!step.key_path.is_empty()).then(|| step.key_path.clone());
+            evaluation.variable_override_paths = Some(paths);
+            return Ok(evaluation);
+        }
+    } else if variable.compose.is_none() {
+        for (index, item) in variable.overrides.iter().enumerate() {
+            if variable_selector_matches(item.conditions.as_ref(), options)? {
+                evaluation.reason = EvaluationReason::VariableOverrideRule;
+                evaluation.variable_value = Some(item.value.clone());
+                evaluation.variable_override_index = Some(index);
+                evaluation.variable_override_key = item.key.clone();
+                evaluation.variable_override_path = item.key_path.clone();
+                return Ok(evaluation);
+            }
+        }
+    }
+    evaluation.reason = if variable.compose.is_some() {
+        EvaluationReason::VariableComposed
+    } else {
+        EvaluationReason::VariableDefault
+    };
+    evaluation.variable_value = initial;
+    Ok(evaluation)
+}
+
+fn program_step_matches(
+    step: &VariableOverrideStep,
+    options: &EvaluateOptions,
+) -> EvaluationResult<bool> {
+    variable_selector_matches(step.conditions.as_ref(), options)
+}
+
+fn clean_requirement_options(options: &EvaluateOptions) -> EvaluateOptions {
+    let mut clean = options.clone();
+    refresh_live_state(&mut clean);
+    clean.default_variation_value = None;
+    clean.default_variable_value = None;
+    clean.synthetic_segment_gate = false;
+    clean.dependency_of = Some(EvaluationDependency {
+        evaluation_type: options.evaluation_type,
+        feature_key: (!options.feature_key.is_empty()).then(|| options.feature_key.clone()),
+        variable_key: options.variable_key.clone(),
     });
-    conditions_match
-        && segments_match
-        && (item.conditions.is_some()
-            || item.segments.is_some()
-            || item.required_features.is_some())
+    clean.dependency_purpose = Some(DependencyPurpose::Condition);
+    clean
+}
+
+fn required_feature_leaf(
+    key: &str,
+    expected_enabled: bool,
+    expected_variation: Option<&str>,
+    options: &EvaluateOptions,
+) -> EvaluationResult<bool> {
+    let clean = clean_requirement_options(options);
+    let flag = evaluate_with_modules(EvaluateOptions {
+        global_variable: false,
+        evaluation_type: EvaluationType::Flag,
+        feature_key: key.to_string(),
+        variable_key: None,
+        ..clean.clone()
+    });
+    dependency_result(&flag)?;
+    if (flag.enabled == Some(true)) != expected_enabled {
+        return Ok(false);
+    }
+    let Some(expected) = expected_variation else {
+        return Ok(true);
+    };
+    let variation = evaluate_with_modules(EvaluateOptions {
+        global_variable: false,
+        evaluation_type: EvaluationType::Variation,
+        feature_key: key.to_string(),
+        variable_key: None,
+        ..clean
+    });
+    dependency_result(&variation)?;
+    Ok(variation.variation_value.as_deref().or_else(|| {
+        variation
+            .variation
+            .as_ref()
+            .map(|value| value.value.as_str())
+    }) == Some(expected))
+}
+
+fn required_variable_value(
+    required: &VariableCondition,
+    options: &EvaluateOptions,
+) -> EvaluationResult<VariableValue> {
+    let clean = clean_requirement_options(options);
+    let evaluation = evaluate_with_modules(EvaluateOptions {
+        global_variable: required.feature.is_none(),
+        evaluation_type: EvaluationType::Variable,
+        feature_key: required.feature.clone().unwrap_or_default(),
+        variable_key: Some(required.variable.clone()),
+        ..clean
+    });
+    dependency_result(&evaluation)?;
+    Ok(
+        normalized_variable_value(&evaluation, options.report.as_ref())
+            .unwrap_or(VariableValue::Null),
+    )
+}
+
+pub(crate) fn normalized_variable_value(
+    evaluation: &Evaluation,
+    report: &dyn Fn(Diagnostic),
+) -> Option<VariableValue> {
+    if let Some(value) = &evaluation.shared_composition_value {
+        return Some((**value).clone());
+    }
+    let value = evaluation.variable_value.clone()?;
+    normalize_owned_variable(value, evaluation, report)
+}
+
+fn normalize_owned_variable(
+    value: VariableValue,
+    evaluation: &Evaluation,
+    report: &dyn Fn(Diagnostic),
+) -> Option<VariableValue> {
+    let variable_type = evaluation
+        .variable
+        .as_ref()
+        .map(|variable| variable.variable_type.as_str())
+        .or_else(|| {
+            evaluation
+                .variable_schema
+                .as_ref()
+                .map(|schema| schema.variable_type.as_str())
+        });
+    if variable_type == Some("json")
+        && !evaluation
+            .variable
+            .as_ref()
+            .is_some_and(|v| v.compose.is_some())
+    {
+        if let VariableValue::String(raw) = value {
+            return match serde_json::from_str::<JsonValue>(&raw) {
+                Ok(value) => Some(VariableValue::from_json(value)),
+                Err(error) => {
+                    let mut diagnostic =
+                        Diagnostic::new(LogLevel::Error, "evaluation_error", "getVariable failed");
+                    diagnostic.original_error = Some(error.to_string());
+                    if !evaluation.feature_key.is_empty() {
+                        diagnostic.details.insert(
+                            "featureKey".to_string(),
+                            JsonValue::String(evaluation.feature_key.clone()),
+                        );
+                    }
+                    if let Some(variable_key) = &evaluation.variable_key {
+                        diagnostic.details.insert(
+                            "variableKey".to_string(),
+                            JsonValue::String(variable_key.clone()),
+                        );
+                    }
+                    report(diagnostic);
+                    None
+                }
+            };
+        }
+    }
+    Some(value)
+}
+
+fn required_path_value(
+    mut value: VariableValue,
+    path: Option<&JsonValue>,
+) -> EvaluationResult<(bool, VariableValue)> {
+    let Some(path) = path else {
+        return Ok((true, value));
+    };
+    let values = path.as_array().ok_or_else(|| {
+        EvaluationError::Input("Variable requirement path must be compiled".into())
+    })?;
+    for part in values {
+        if let Some(key) = part.as_str() {
+            if ["__proto__", "prototype", "constructor"].contains(&key) {
+                return Err(EvaluationError::Input(
+                    "Unsafe variable requirement path".into(),
+                ));
+            }
+            match value {
+                VariableValue::Object(mut object) => {
+                    let Some(next) = object.remove(key) else {
+                        return Ok((false, VariableValue::Null));
+                    };
+                    value = next;
+                }
+                VariableValue::Array(values) if key == "length" => {
+                    value = VariableValue::Integer(values.len() as i64);
+                }
+                VariableValue::Array(mut values) => {
+                    let Ok(index) = key.parse::<usize>() else {
+                        return Ok((false, VariableValue::Null));
+                    };
+                    if index.to_string() != key || index >= values.len() {
+                        return Ok((false, VariableValue::Null));
+                    }
+                    value = values.remove(index);
+                }
+                _ => return Ok((false, VariableValue::Null)),
+            }
+            continue;
+        }
+        let Some(index) = mutation_index(part) else {
+            return Err(EvaluationError::Input(
+                "Variable requirement path must be compiled".into(),
+            ));
+        };
+        let VariableValue::Array(mut values) = value else {
+            return Ok((false, VariableValue::Null));
+        };
+        if index >= values.len() {
+            return Ok((false, VariableValue::Null));
+        }
+        value = values.remove(index);
+    }
+    Ok((true, value))
+}
+
+fn mutation_index(value: &JsonValue) -> Option<usize> {
+    let JsonValue::Number(number) = value else {
+        return None;
+    };
+    if let Some(value) = number.as_u64() {
+        return usize::try_from(value).ok();
+    }
+    let value = number.as_f64()?;
+    (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value as usize)
+}
+
+fn required_variable_is_matched(
+    required: &VariableCondition,
+    options: &EvaluateOptions,
+) -> EvaluationResult<bool> {
+    let value = required_variable_value(required, options)?;
+    let (exists, value) = required_path_value(value, required.path.as_ref())?;
+    let mut context = Context::new();
+    if exists {
+        context.insert(
+            "value".to_string(),
+            AttributeValue::from_json(value.to_json()),
+        );
+    }
+    condition_is_matched(
+        &PlainCondition {
+            attribute: "value".to_string(),
+            operator: required.operator.clone(),
+            value: required.value.clone(),
+            regex_flags: required.regex_flags.clone(),
+        },
+        &context,
+        &|pattern, flags| options.data.regex(pattern, flags),
+    )
+    .map_err(EvaluationError::Input)
+}
+
+fn matched_override<'a>(
+    overrides: &'a [VariableOverride],
+    options: &EvaluateOptions,
+) -> EvaluationResult<Option<(usize, &'a VariableOverride)>> {
+    for (index, item) in overrides.iter().enumerate() {
+        if let Some(conditions) = &item.conditions {
+            if selector_matches(conditions, options)? {
+                return Ok(Some((index, item)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn evaluate_all(

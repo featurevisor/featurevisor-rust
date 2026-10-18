@@ -31,6 +31,13 @@ where
     Ok(Some(JsonValue::deserialize(deserializer)?))
 }
 
+fn deserialize_variable_value<'de, D>(deserializer: D) -> Result<Option<VariableValue>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(VariableValue::deserialize(deserializer)?))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 /// An operator used to compare a context attribute.
@@ -61,6 +68,12 @@ pub enum Operator {
     NotExists,
     Includes,
     NotIncludes,
+    IncludesAny,
+    NotIncludesAny,
+    IsNull,
+    NotNull,
+    Empty,
+    NotEmpty,
     Unknown(String),
 }
 
@@ -96,6 +109,12 @@ impl Serialize for Operator {
             Self::NotExists => "notExists",
             Self::Includes => "includes",
             Self::NotIncludes => "notIncludes",
+            Self::IncludesAny => "includesAny",
+            Self::NotIncludesAny => "notIncludesAny",
+            Self::IsNull => "isNull",
+            Self::NotNull => "notNull",
+            Self::Empty => "empty",
+            Self::NotEmpty => "notEmpty",
             Self::Unknown(value) => value,
         };
         serializer.serialize_str(value)
@@ -135,6 +154,12 @@ impl<'de> Deserialize<'de> for Operator {
             "notExists" => Self::NotExists,
             "includes" => Self::Includes,
             "notIncludes" => Self::NotIncludes,
+            "includesAny" => Self::IncludesAny,
+            "notIncludesAny" => Self::NotIncludesAny,
+            "isNull" => Self::IsNull,
+            "notNull" => Self::NotNull,
+            "empty" => Self::Empty,
+            "notEmpty" => Self::NotEmpty,
             _ => Self::Unknown(value),
         })
     }
@@ -177,12 +202,24 @@ pub struct NotCondition {
 #[serde(untagged)]
 /// A condition expression accepted by Featurevisor datafiles.
 pub enum Condition {
+    Variable(VariableCondition),
+    Feature(FeatureCondition),
     Plain(PlainCondition),
     And(AndCondition),
     Or(OrCondition),
     Not(NotCondition),
     List(Vec<Condition>),
     String(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// An ordinary feature getter condition.
+pub struct FeatureCondition {
+    pub feature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -425,7 +462,7 @@ impl From<f64> for VariableValue {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-/// The v2 datafile consumed by the SDK.
+/// A schema 4 or compatible legacy datafile consumed by the SDK.
 pub struct DatafileContent {
     #[serde(rename = "schemaVersion")]
     pub schema_version: String,
@@ -479,8 +516,8 @@ impl Default for BucketBy {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-/// A feature dependency requirement.
-pub enum Required {
+/// A canonical feature dependency leaf or recursive group.
+pub enum RequiredFeature {
     Feature(String),
     Details {
         feature: String,
@@ -489,10 +526,34 @@ pub enum Required {
         #[serde(skip_serializing_if = "Option::is_none")]
         variation: Option<String>,
     },
-    LegacyVariation {
-        key: String,
-        variation: String,
+    And {
+        and: Vec<RequiredFeature>,
     },
+    Or {
+        or: Vec<RequiredFeature>,
+    },
+    Not {
+        not: Vec<RequiredFeature>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// An ordinary variable getter comparison.
+pub struct VariableCondition {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
+    pub variable: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<JsonValue>,
+    pub operator: Operator,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value: Option<JsonValue>,
+    #[serde(rename = "regexFlags", skip_serializing_if = "Option::is_none")]
+    pub regex_flags: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -511,7 +572,12 @@ pub struct ResolvedVariableSchema {
         rename = "useDefaultWhenDisabled"
     )]
     pub use_default_when_disabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "disabledValue")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_variable_value",
+        skip_serializing_if = "Option::is_none",
+        rename = "disabledValue"
+    )]
     pub disabled_value: Option<VariableValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -539,24 +605,83 @@ pub struct VariableOverride {
     pub key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "keyPath")]
     pub key_path: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub conditions: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segments: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "requiredFeatures")]
-    pub required_features: Option<Vec<Required>>,
+    pub required_features: Option<Vec<RequiredFeature>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One compiled immutable variable mutation.
+pub struct VariableMutationOperation {
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<JsonValue>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_variable_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value: Option<VariableValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One forward only step in a compiled global variable override program.
+pub struct VariableOverrideStep {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "keyPath")]
+    pub key_path: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conditions: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "requiredFeatures")]
+    pub required_features: Option<Vec<RequiredFeature>>,
+    pub operations: Vec<VariableMutationOperation>,
+    #[serde(rename = "onMatch")]
+    pub on_match: JsonValue,
+    #[serde(rename = "onMiss")]
+    pub on_miss: JsonValue,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 /// A global variable definition from a datafile.
 pub struct GlobalVariable {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conditions: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     #[serde(rename = "type")]
     pub variable_type: String,
-    #[serde(rename = "defaultValue", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_variable_value",
+        rename = "defaultValue",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_value: Option<VariableValue>,
-    #[serde(rename = "disabledValue", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_variable_value",
+        rename = "disabledValue",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub disabled_value: Option<VariableValue>,
     #[serde(
         rename = "useDefaultWhenDisabled",
@@ -564,9 +689,11 @@ pub struct GlobalVariable {
     )]
     pub use_default_when_disabled: Option<bool>,
     #[serde(rename = "requiredFeatures", skip_serializing_if = "Option::is_none")]
-    pub required_features: Option<Vec<Required>>,
+    pub required_features: Option<Vec<RequiredFeature>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<VariableOverride>,
+    #[serde(rename = "overrideProgram", skip_serializing_if = "Option::is_none")]
+    pub override_program: Option<Vec<VariableOverrideStep>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<bool>,
 }
@@ -592,6 +719,13 @@ pub struct Allocation {
 /// A feature traffic rule.
 pub struct Traffic {
     pub key: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conditions: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "JsonValue::is_null")]
     pub segments: JsonValue,
     pub percentage: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -611,7 +745,11 @@ pub struct Traffic {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 /// A force rule that overrides normal traffic evaluation.
 pub struct Force {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub conditions: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segments: Option<JsonValue>,
@@ -626,16 +764,20 @@ pub struct Force {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 /// A feature definition from a datafile.
 pub struct Feature {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conditions: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub required: Option<Vec<Required>>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "requiredFeatures")]
-    pub required_features: Option<Vec<Required>>,
+    pub required_features: Option<Vec<RequiredFeature>>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "variablesSchema")]
     pub variables_schema: Option<HashMap<String, ResolvedVariableSchema>>,
     #[serde(
@@ -647,11 +789,10 @@ pub struct Feature {
     pub variations: Option<Vec<Variation>>,
     #[serde(rename = "bucketBy")]
     pub bucket_by: BucketBy,
+    #[serde(default)]
     pub traffic: Vec<Traffic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force: Option<Vec<Force>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ranges: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

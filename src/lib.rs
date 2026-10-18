@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
-//! Feature flag evaluation for Featurevisor v3 datafiles.
+//! Feature flag and remote configuration evaluation for Featurevisor datafiles.
 //!
 //! Create a [`Featurevisor`] instance with [`create_featurevisor`], provide a
-//! v2 datafile, and evaluate flags, variations, and variables:
+//! schema 4 datafile, and evaluate flags, variations, and variables:
 //!
 //! ```
 //! use featurevisor::{context, create_featurevisor, DatafileInput, FeaturevisorOptions};
 //! use serde_json::json;
 //!
 //! let datafile = serde_json::from_value(json!({
-//!     "schemaVersion": "2",
+//!     "schemaVersion": "4",
 //!     "revision": "example",
 //!     "segments": {},
 //!     "features": {
@@ -18,7 +18,7 @@
 //!             "bucketBy": "userId",
 //!             "traffic": [{
 //!                 "key": "everyone",
-//!                 "segments": "*",
+//!                 "conditions": "*",
 //!                 "percentage": 100000,
 //!                 "enabled": true
 //!             }]
@@ -44,6 +44,8 @@ mod helpers;
 mod instance;
 mod modules;
 mod murmurhash;
+mod mutations;
+mod normalize;
 mod types;
 
 #[cfg(feature = "cli")]
@@ -54,7 +56,10 @@ pub use bucketer::MAX_BUCKETED_NUMBER;
 pub use child::FeaturevisorChild;
 pub use chrono;
 pub use diagnostics::{Diagnostic, DiagnosticHandler, LogLevel};
-pub use evaluate::{EvaluateOptions, Evaluation, EvaluationReason, EvaluationType};
+pub use evaluate::{
+    DependencyPurpose, EvaluateOptions, Evaluation, EvaluationDependency, EvaluationReason,
+    EvaluationType,
+};
 pub use events::{
     ContextSetDetails, DatafileSetDetails, EventDetails, EventHandler, EventName,
     StickyFeaturesSetDetails, StickyVariablesSetDetails,
@@ -65,12 +70,14 @@ pub use instance::{
 pub use modules::{
     ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule, ModuleApi,
 };
+pub use mutations::apply_variable_operations;
 pub use types::{
     Allocation, AndCondition, AndGroupSegment, AttributeValue, BucketBy, Condition, Context,
     DatafileContent, DatafileInput, EvaluatedFeature, EvaluatedFeatures, EvaluatedVariables,
-    Feature, FeatureKey, Force, GlobalVariable, GroupSegment, NotCondition, NotGroupSegment,
-    Operator, OrCondition, OrGroupSegment, PlainCondition, Required, ResolvedVariableSchema,
-    RuleKey, Segment, SegmentKey, StickyFeatures, StickyVariables, Traffic, VariableOverride,
+    Feature, FeatureCondition, FeatureKey, Force, GlobalVariable, GroupSegment, NotCondition,
+    NotGroupSegment, Operator, OrCondition, OrGroupSegment, PlainCondition, RequiredFeature,
+    ResolvedVariableSchema, RuleKey, Segment, SegmentKey, StickyFeatures, StickyVariables, Traffic,
+    VariableCondition, VariableMutationOperation, VariableOverride, VariableOverrideStep,
     VariableValue, Variation, VariationValue,
 };
 

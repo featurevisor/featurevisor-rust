@@ -1,0 +1,8 @@
+[package]
+name = "featurevisor-stacker-consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+stacker = "0.1.25"
+psm = "0.1.32"
