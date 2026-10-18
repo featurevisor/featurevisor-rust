@@ -6,13 +6,16 @@ This crate adapts the Featurevisor Rust SDK to the official OpenFeature Rust SDK
 
 ```toml
 [dependencies]
-featurevisor = "1.2"
-featurevisor-openfeature = "1.2"
-open-feature = "0.3"
+featurevisor = "2.0"
+featurevisor-openfeature = "2.0"
+open-feature = "0.3.0"
 ```
 
 The provider is a separate crate, so applications that only use `featurevisor`
 do not compile or link OpenFeature.
+
+The provider supports OpenFeature Rust SDK 0.3.0 and requires Rust 1.80.1 or
+newer. The base Featurevisor crate continues to support Rust 1.74 or newer.
 
 ## Usage
 

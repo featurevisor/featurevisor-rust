@@ -1,5 +1,5 @@
 use super::options::BenchmarkOptions;
-use super::project::{build_datafile, input, list_targets, project_path, unique_targets};
+use super::project::{build_datafile_for_set, evaluation_selections, input, project_path};
 use crate::FeaturevisorOptions;
 use serde_json::Value as JsonValue;
 use std::path::Path;
@@ -15,19 +15,25 @@ fn duration_ms(nanoseconds: u128) -> String {
     format!("{:.6}ms", nanoseconds as f64 / 1_000_000.0)
 }
 
-fn one(options: &BenchmarkOptions, project: &Path, target: Option<&str>) -> Result<(), String> {
-    let datafile = build_datafile(
+fn one(
+    options: &BenchmarkOptions,
+    project: &Path,
+    target: Option<&str>,
+    set: Option<&str>,
+) -> Result<(), String> {
+    let datafile = build_datafile_for_set(
         project,
         options.common.environment.as_deref(),
         target,
         options.common.inflate,
+        set,
     )?;
     let context = context(&options.context)?;
     let f = crate::create_featurevisor(FeaturevisorOptions {
         datafile: Some(input(datafile)),
         ..Default::default()
     });
-    let n = options.n.max(1);
+    let n = options.n;
     let mut durations = Vec::with_capacity(n as usize);
     for _ in 0..n {
         let start = Instant::now();
@@ -86,6 +92,9 @@ fn one(options: &BenchmarkOptions, project: &Path, target: Option<&str>) -> Resu
     if let Some(target) = target {
         println!("  Target: {target}");
     }
+    if let Some(set) = set {
+        println!("  Set: {set}");
+    }
     println!("  Iterations: {n}");
     println!("  Context: {}", options.context);
     println!("  Evaluation: {evaluation}");
@@ -97,23 +106,17 @@ fn one(options: &BenchmarkOptions, project: &Path, target: Option<&str>) -> Resu
 }
 
 pub fn run(options: BenchmarkOptions) -> Result<(), String> {
-    let project = project_path(&options.common.project_directory_path);
-    let targets: Vec<Option<String>> = if options.common.target.is_empty() {
-        vec![None]
-    } else {
-        let available = list_targets(&project)?;
-        for target in &options.common.target {
-            if !available.contains(target) {
-                return Err(format!("Unknown target \"{target}\""));
-            }
-        }
-        unique_targets(options.common.target.clone())
-            .into_iter()
-            .map(Some)
-            .collect()
-    };
-    for target in targets {
-        one(&options, &project, target.as_deref())?;
+    let project = project_path(options.common.project_directory_path());
+    context(&options.context)?;
+    let selections =
+        evaluation_selections(&project, &options.common, options.set.as_deref(), options.n)?;
+    for selection in selections {
+        one(
+            &options,
+            &project,
+            selection.target.as_deref(),
+            selection.set.as_deref(),
+        )?;
     }
     Ok(())
 }

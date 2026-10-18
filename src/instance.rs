@@ -1,9 +1,10 @@
 use crate::child::FeaturevisorChild;
+use crate::conditions::ConditionCache;
 use crate::diagnostics::{Diagnostic, DiagnosticHandler, LogLevel};
 use crate::emitter::Emitter;
 use crate::evaluate::{
-    evaluate_all, evaluate_with_modules, EvaluateOptions, Evaluation, EvaluationData,
-    EvaluationReason, EvaluationType,
+    evaluate_all, evaluate_with_modules, normalized_variable_value, EvaluateOptions, Evaluation,
+    EvaluationData, EvaluationType, LiveState,
 };
 use crate::events::{
     ContextSetDetails, DatafileSetDetails, EventDetails, EventHandler, EventName,
@@ -13,13 +14,14 @@ use crate::helpers::panic_message;
 use crate::modules::{FeaturevisorModule, ModuleApi, ModuleSubscription};
 use crate::types::{
     Context, DatafileContent, DatafileInput, EvaluatedFeatures, EvaluatedVariables, Feature,
-    Segment, StickyFeatures, StickyVariables, VariableValue,
+    GlobalVariable, RequiredFeature, Segment, StickyFeatures, StickyVariables, VariableOverride,
+    VariableValue,
 };
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 const EMPTY_REVISION: &str = "unknown";
 
@@ -29,6 +31,14 @@ const EMPTY_REVISION: &str = "unknown";
 pub struct OverrideOptions {
     pub default_variation_value: Option<String>,
     pub default_variable_value: Option<VariableValue>,
+}
+
+pub(crate) struct ChildEvaluationState {
+    pub sticky_features: Arc<StickyFeatures>,
+    pub sticky_variables: Arc<StickyVariables>,
+    pub live: Arc<dyn Fn() -> LiveState + Send + Sync>,
+    pub call_context: Context,
+    pub plain_getter: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -60,17 +70,22 @@ struct ModuleRecord {
 
 struct Inner {
     datafile: Arc<DatafileContent>,
+    dependency_index: Option<DatafileDependencyIndex>,
     context: Context,
-    sticky_features: StickyFeatures,
-    sticky_variables: StickyVariables,
+    sticky_features: Arc<StickyFeatures>,
+    sticky_variables: Arc<StickyVariables>,
     log_level: LogLevel,
     on_diagnostic: Option<DiagnosticHandler>,
     modules: Vec<ModuleRecord>,
+    // Phases share membership without allocating another callback list.
+    module_snapshot: Arc<Vec<Arc<dyn FeaturevisorModule>>>,
     subscriptions: Vec<ModuleSubscription>,
     emitter: Emitter,
     regex_cache: Arc<RwLock<HashMap<String, regex::Regex>>>,
+    condition_cache: Arc<ConditionCache>,
     closed: bool,
     next_module_id: u64,
+    state_generation: u64,
 }
 
 type Snapshot = (
@@ -81,13 +96,45 @@ type Snapshot = (
     LogLevel,
     Vec<Arc<dyn FeaturevisorModule>>,
     Arc<RwLock<HashMap<String, regex::Regex>>>,
+    Arc<ConditionCache>,
 );
 
 #[derive(Clone)]
-/// A thread safe Featurevisor v3 datafile evaluator.
+/// A thread safe Featurevisor datafile evaluator.
 pub struct Featurevisor {
     inner: Arc<Mutex<Inner>>,
     next_subscription_id: Arc<AtomicU64>,
+}
+
+// Lifecycle helpers must not keep the instance alive through a module's
+// stored subscription token or callback API.
+#[derive(Clone)]
+pub(crate) struct WeakFeaturevisor {
+    inner: Weak<Mutex<Inner>>,
+    next_subscription_id: Weak<AtomicU64>,
+}
+
+impl WeakFeaturevisor {
+    pub(crate) fn modules(&self) -> Arc<Vec<Arc<dyn FeaturevisorModule>>> {
+        self.inner
+            .upgrade()
+            .map(|inner| {
+                Arc::clone(
+                    &inner
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .module_snapshot,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn upgrade(&self) -> Option<Featurevisor> {
+        Some(Featurevisor {
+            inner: self.inner.upgrade()?,
+            next_subscription_id: self.next_subscription_id.upgrade()?,
+        })
+    }
 }
 
 /// Creates a Featurevisor evaluator from the supplied options.
@@ -96,16 +143,20 @@ pub fn create_featurevisor(options: FeaturevisorOptions) -> Featurevisor {
         inner: Arc::new(Mutex::new(Inner {
             datafile: Arc::new(DatafileContent::default()),
             context: options.context.unwrap_or_default(),
-            sticky_features: options.sticky_features.unwrap_or_default(),
-            sticky_variables: options.sticky_variables.unwrap_or_default(),
+            sticky_features: Arc::new(options.sticky_features.unwrap_or_default()),
+            sticky_variables: Arc::new(options.sticky_variables.unwrap_or_default()),
             log_level: options.log_level.unwrap_or_default(),
             on_diagnostic: options.on_diagnostic,
+            dependency_index: None,
             modules: Vec::new(),
+            module_snapshot: Arc::new(Vec::new()),
             subscriptions: Vec::new(),
             emitter: Emitter::default(),
             regex_cache: Arc::new(RwLock::new(HashMap::new())),
+            condition_cache: Arc::new(ConditionCache::default()),
             closed: false,
             next_module_id: 1,
+            state_generation: 0,
         })),
         next_subscription_id: Arc::new(AtomicU64::new(1)),
     };
@@ -123,13 +174,20 @@ pub fn create_featurevisor(options: FeaturevisorOptions) -> Featurevisor {
 }
 
 impl Featurevisor {
+    fn downgrade(&self) -> WeakFeaturevisor {
+        WeakFeaturevisor {
+            inner: Arc::downgrade(&self.inner),
+            next_subscription_id: Arc::downgrade(&self.next_subscription_id),
+        }
+    }
+
     fn snapshot(&self) -> Snapshot {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         (
             Arc::clone(&inner.datafile),
             inner.context.clone(),
-            inner.sticky_features.clone(),
-            inner.sticky_variables.clone(),
+            (*inner.sticky_features).clone(),
+            (*inner.sticky_variables).clone(),
             inner.log_level,
             inner
                 .modules
@@ -137,22 +195,49 @@ impl Featurevisor {
                 .map(|record| Arc::clone(&record.module))
                 .collect(),
             Arc::clone(&inner.regex_cache),
+            Arc::clone(&inner.condition_cache),
         )
     }
 
+    pub(crate) fn live_state(&self) -> LiveState {
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        LiveState {
+            generation: inner.state_generation,
+            stored_context: inner.context.clone(),
+            sticky_features: Arc::clone(&inner.sticky_features),
+            sticky_variables: Arc::clone(&inner.sticky_variables),
+            data: Arc::new(EvaluationData {
+                datafile: Arc::clone(&inner.datafile),
+                regex_cache: Arc::clone(&inner.regex_cache),
+                condition_cache: Arc::clone(&inner.condition_cache),
+            }),
+            modules: Arc::clone(&inner.module_snapshot),
+        }
+    }
+
     fn module_api(&self, id: u64, name: Option<String>) -> ModuleApi {
-        let instance_for_revision = self.clone();
-        let instance_for_subscribe = self.clone();
-        let instance_for_report = self.clone();
+        let instance_for_revision = self.downgrade();
+        let instance_for_subscribe = self.downgrade();
+        let instance_for_report = self.downgrade();
         let module_name = name.clone();
         ModuleApi {
-            get_revision: Arc::new(move || instance_for_revision.get_revision()),
+            get_revision: Arc::new(move || {
+                instance_for_revision
+                    .upgrade()
+                    .map(|instance| instance.get_revision())
+                    .unwrap_or_else(|| EMPTY_REVISION.into())
+            }),
             on_diagnostic: Arc::new(move |handler, log_level| {
-                instance_for_subscribe.subscribe_module(id, handler, log_level)
+                match instance_for_subscribe.upgrade() {
+                    Some(instance) => instance.subscribe_module(id, handler, log_level),
+                    None => Box::new(|| {}),
+                }
             }),
             report_diagnostic: Arc::new(move |mut diagnostic| {
                 diagnostic.module = module_name.clone();
-                instance_for_report.report_diagnostic(diagnostic, Some(id));
+                if let Some(instance) = instance_for_report.upgrade() {
+                    instance.report_diagnostic(diagnostic, Some(id));
+                }
             }),
         }
     }
@@ -174,27 +259,33 @@ impl Featurevisor {
                 });
             }
         }
-        let instance = self.clone();
+        let instance = self.downgrade();
         let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let active_for_closure = Arc::clone(&active);
         Box::new(move || {
             if !active_for_closure.swap(false, Ordering::AcqRel) {
                 return;
             }
-            if let Ok(mut inner) = instance.inner.lock() {
-                inner
-                    .subscriptions
-                    .retain(|subscription| subscription.id != subscription_id);
+            if let Some(instance) = instance.upgrade() {
+                instance.remove_subscriptions(|s| s.id == subscription_id);
             }
         })
     }
 
     fn clear_module_subscriptions(&self, module_id: u64) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner
-                .subscriptions
-                .retain(|subscription| subscription.module_id != module_id);
-        }
+        self.remove_subscriptions(|s| s.module_id == module_id);
+    }
+
+    fn remove_subscriptions(&self, matches: impl Fn(&ModuleSubscription) -> bool) {
+        let removed = self.inner.lock().ok().map(|mut inner| {
+            let (removed, retained): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.subscriptions)
+                .into_iter()
+                .partition(matches);
+            inner.subscriptions = retained;
+            removed
+        });
+        // Dropping a captured value can execute user code too.
+        drop(removed);
     }
 
     fn report_diagnostic(&self, diagnostic: Diagnostic, source_module: Option<u64>) {
@@ -233,6 +324,26 @@ impl Featurevisor {
         }
     }
 
+    fn should_report_diagnostic(&self, level: LogLevel) -> bool {
+        // Errors also feed the error event, independently of diagnostic levels.
+        // Check current subscriptions, since callbacks can change them during
+        // an evaluation. No lock is held while constructing or delivering it.
+        level == LogLevel::Error
+            || self.inner.lock().is_ok_and(|inner| {
+                (inner.on_diagnostic.is_some() && inner.log_level.allows(level))
+                    || inner
+                        .subscriptions
+                        .iter()
+                        .any(|s| s.log_level.allows(level))
+            })
+    }
+
+    pub(crate) fn normalized_getter_value(&self, evaluation: &Evaluation) -> Option<VariableValue> {
+        normalized_variable_value(evaluation, &|diagnostic| {
+            self.report_diagnostic(diagnostic, None)
+        })
+    }
+
     /// Sets the minimum diagnostic level delivered to the instance handler.
     pub fn set_log_level(&self, level: LogLevel) {
         if let Ok(mut inner) = self.inner.lock() {
@@ -243,7 +354,8 @@ impl Featurevisor {
     }
 
     /// Merges a datafile into the current one, or replaces it when `replace` is true.
-    pub fn set_datafile(&self, input: DatafileInput, replace: bool) {
+    /// Returns true when accepted, including unchanged input, or false when rejected or closed.
+    pub fn set_datafile(&self, input: DatafileInput, replace: bool) -> bool {
         let parsed = match input {
             DatafileInput::Content(content) => Some(content),
             DatafileInput::Json(json) => match serde_json::from_str::<DatafileContent>(&json) {
@@ -256,40 +368,64 @@ impl Featurevisor {
                     );
                     diagnostic.original_error = Some(error.to_string());
                     self.report_diagnostic(diagnostic, None);
-                    return;
+                    return false;
                 }
             },
         };
-        let Some(incoming) = parsed.filter(|datafile| !datafile.revision.is_empty()) else {
+        let Some(mut incoming) = parsed.filter(|datafile| !datafile.revision.is_empty()) else {
             let diagnostic = Diagnostic::new(
                 LogLevel::Error,
                 "invalid_datafile",
                 "Could not parse datafile",
             );
             self.report_diagnostic(diagnostic, None);
-            return;
+            return false;
         };
-        let (previous, next, emitter) = {
+        let errors = if incoming.schema_version == "2" {
+            crate::normalize::datafile(&mut incoming)
+        } else {
+            Vec::new()
+        };
+        let (details, emitter) = {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
-                Err(_) => return,
+                Err(_) => return false,
             };
             if inner.closed {
-                return;
+                return false;
             }
             let previous = Arc::clone(&inner.datafile);
+            let cache = if replace {
+                ConditionCache::default()
+            } else {
+                inner.condition_cache.partial(&incoming, &previous)
+            };
+            let touched = incoming_entities(&incoming);
             let next = if replace {
                 incoming
             } else {
                 merge_datafile(&previous, incoming)
             };
-            inner.datafile = Arc::new(next.clone());
+            let details = datafile_details(
+                &previous,
+                &next,
+                replace,
+                &touched,
+                &mut inner.dependency_index,
+            );
+            inner.datafile = Arc::new(next);
+            inner.state_generation += 1;
+            // Old evaluations retain their own cache and immutable snapshot.
+            // New definitions cannot repopulate a previous generation's cache.
+            inner.condition_cache = Arc::new(cache);
             if let Ok(mut cache) = inner.regex_cache.write() {
                 cache.clear();
             }
-            (previous, next, inner.emitter.clone())
+            (details, inner.emitter.clone())
         };
-        let details = datafile_details(&previous, &next, replace);
+        for error in errors {
+            self.report_diagnostic(error, None);
+        }
         let mut diagnostic = Diagnostic::new(LogLevel::Info, "datafile_set", "Datafile set");
         diagnostic.details = serde_json::to_value(&details)
             .ok()
@@ -298,6 +434,7 @@ impl Featurevisor {
             .unwrap_or_default();
         self.report_diagnostic(diagnostic, None);
         emitter.emit(EventName::DatafileSet, EventDetails::DatafileSet(details));
+        true
     }
 
     /// Returns the current datafile revision.
@@ -316,26 +453,35 @@ impl Featurevisor {
     }
     /// Returns a feature definition by key.
     pub fn get_feature(&self, feature_key: &str) -> Option<Feature> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.datafile.features.get(feature_key).cloned())
+        let state = self.live_state();
+        crate::normalize::features(
+            &state.data.condition_cache.entities,
+            &state.data.datafile,
+            feature_key,
+            &|error| self.report_diagnostic(error, None),
+        )
+        .map(|value| crate::normalize::public_feature(&value))
     }
     /// Returns a segment definition by key.
     pub fn get_segment(&self, segment_key: &str) -> Option<Segment> {
-        let mut segment = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.datafile.segments.get(segment_key).cloned())?;
-        if let JsonValue::String(value) = &segment.conditions {
-            if value == "*" {
-                segment.conditions = JsonValue::String(value.clone());
-            } else if let Ok(parsed) = serde_json::from_str(value) {
-                segment.conditions = parsed;
-            }
-        }
-        Some(segment)
+        self.read_segment(segment_key).map(|value| {
+            let mut value = (*value).clone();
+            value.conditions = crate::normalize::public_conditions(&value.conditions);
+            value
+        })
+    }
+
+    fn read_segment(&self, segment_key: &str) -> Option<Arc<Segment>> {
+        let (datafile, cache) = {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            (
+                Arc::clone(&inner.datafile),
+                Arc::clone(&inner.condition_cache),
+            )
+        };
+        crate::normalize::segments(&cache.entities, &datafile, segment_key, &|error| {
+            self.report_diagnostic(error, None)
+        })
     }
     /// Returns the keys of all features in the current datafile.
     pub fn get_feature_keys(&self) -> Vec<String> {
@@ -369,18 +515,56 @@ impl Featurevisor {
     }
 
     #[cfg(feature = "cli")]
-    pub(crate) fn segment_matches(&self, segment_key: &str, context: &Context) -> bool {
-        let (datafile, _, _, _, _, _, regex_cache) = self.snapshot();
-        let data = EvaluationData {
-            datafile,
-            regex_cache,
-        };
-        let report = |_diagnostic: Diagnostic| {};
-        data.all_segments(
-            &JsonValue::String(segment_key.to_string()),
-            context,
-            &report,
-        )
+    pub(crate) fn segment_matches(
+        &self,
+        segment_key: &str,
+        fallback: &HashMap<String, Segment>,
+        context: &Context,
+        child: Option<ChildEvaluationState>,
+    ) -> Result<bool, String> {
+        let mut options = self.evaluate_options(EvaluationType::Flag, "", Some(context), None);
+        if let Some(child) = child {
+            self.apply_child_state(&mut options, child);
+        }
+        let mut datafile = (*options.data.datafile).clone();
+        for (key, segment) in fallback {
+            datafile
+                .segments
+                .entry(key.clone())
+                .or_insert_with(|| segment.clone());
+        }
+        if !datafile.segments.contains_key(segment_key) {
+            return Err(format!("Segment {segment_key:?} is missing"));
+        }
+        let mut key = format!("__featurevisor_segment_test__{segment_key}");
+        while datafile.features.contains_key(&key) {
+            key.push('_');
+        }
+        datafile.features.insert(
+            key.clone(),
+            serde_json::from_value(serde_json::json!({
+                "bucketBy":"__segment_test__", "conditions":segment_key,
+                "traffic":[{"key":"segment","conditions":"*","percentage":100000}]
+            }))
+            .expect("segment gate"),
+        );
+        options.feature_key = key;
+        options.synthetic_segment_gate = true;
+        options.data = Arc::new(EvaluationData {
+            datafile: Arc::new(datafile),
+            regex_cache: Arc::clone(&options.data.regex_cache),
+            condition_cache: Arc::new(ConditionCache::default()),
+        });
+        // The temporary snapshot must not be replaced by a live refresh during dependencies.
+        options.live_state = None;
+        options.segment_source = None;
+        let evaluation = evaluate_with_modules(options);
+        if evaluation.reason == crate::EvaluationReason::Error {
+            return Err(evaluation
+                .error
+                .unwrap_or_else(|| "Segment evaluation failed".into()));
+        }
+        Ok(evaluation.enabled.unwrap_or(false))
     }
 
     /// Updates the stored context, either merging with or replacing it.
@@ -398,6 +582,7 @@ impl Featurevisor {
             } else {
                 inner.context.extend(context);
             }
+            inner.state_generation += 1;
             (inner.context.clone(), inner.emitter.clone())
         };
         emitter.emit(
@@ -428,7 +613,7 @@ impl Featurevisor {
 
     /// Returns the stored context merged with an optional per evaluation context.
     pub fn get_context(&self, context: Option<&Context>) -> Context {
-        let (_, stored, _, _, _, _, _) = self.snapshot();
+        let (_, stored, _, _, _, _, _, _) = self.snapshot();
         let mut result = stored;
         if let Some(context) = context {
             result.extend(context.clone());
@@ -447,10 +632,11 @@ impl Featurevisor {
             }
             let mut features: Vec<String> = inner.sticky_features.keys().cloned().collect();
             if replace {
-                inner.sticky_features = sticky;
+                inner.sticky_features = Arc::new(sticky);
             } else {
-                inner.sticky_features.extend(sticky);
+                Arc::make_mut(&mut inner.sticky_features).extend(sticky);
             }
+            inner.state_generation += 1;
             for key in inner.sticky_features.keys() {
                 if !features.contains(key) {
                     features.push(key.clone());
@@ -488,10 +674,11 @@ impl Featurevisor {
             }
             let mut variables: Vec<String> = inner.sticky_variables.keys().cloned().collect();
             if replace {
-                inner.sticky_variables = sticky;
+                inner.sticky_variables = Arc::new(sticky);
             } else {
-                inner.sticky_variables.extend(sticky);
+                Arc::make_mut(&mut inner.sticky_variables).extend(sticky);
             }
+            inner.state_generation += 1;
             for key in inner.sticky_variables.keys() {
                 if !variables.contains(key) {
                     variables.push(key.clone());
@@ -522,12 +709,12 @@ impl Featurevisor {
 
     /// Registers a module and returns an idempotent cleanup function.
     pub fn add_module(&self, module: Arc<dyn FeaturevisorModule>) -> Option<crate::Unsubscribe> {
+        let name = module.name().map(str::to_string);
         let (id, name) = {
             let mut inner = self.inner.lock().ok()?;
             if inner.closed {
                 return None;
             }
-            let name = module.name().map(str::to_string);
             if name.as_ref().is_some_and(|name| {
                 inner
                     .modules
@@ -569,15 +756,19 @@ impl Featurevisor {
                 name,
                 module: Arc::clone(&module),
             });
+            Arc::make_mut(&mut inner.module_snapshot).push(Arc::clone(&module));
+            inner.state_generation += 1;
         }
-        let instance = self.clone();
+        let instance = self.downgrade();
         let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let active_for_closure = Arc::clone(&active);
         Some(Box::new(move || {
             if !active_for_closure.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 return;
             }
-            instance.remove_module_by_id(id);
+            if let Some(instance) = instance.upgrade() {
+                instance.remove_module_by_id(id);
+            }
         }))
     }
 
@@ -585,6 +776,8 @@ impl Featurevisor {
         let module = self.inner.lock().ok().and_then(|mut inner| {
             let index = inner.modules.iter().position(|module| module.id == id)?;
             let record = inner.modules.remove(index);
+            Arc::make_mut(&mut inner.module_snapshot).remove(index);
+            inner.state_generation += 1;
             Some((record.module, record.name))
         });
         self.clear_module_subscriptions(id);
@@ -609,6 +802,16 @@ impl Featurevisor {
                     }
                 }
                 inner.modules = remaining;
+                if !removed.is_empty() {
+                    inner.module_snapshot = Arc::new(
+                        inner
+                            .modules
+                            .iter()
+                            .map(|record| Arc::clone(&record.module))
+                            .collect(),
+                    );
+                    inner.state_generation += 1;
+                }
                 removed
             })
             .unwrap_or_default();
@@ -629,10 +832,15 @@ impl Featurevisor {
 
     /// Subscribes to an instance event and returns an idempotent cleanup function.
     pub fn on(&self, event: EventName, callback: EventHandler) -> crate::Unsubscribe {
-        self.inner
-            .lock()
-            .map(|inner| inner.emitter.on(event, callback))
-            .unwrap_or_else(|_| Box::new(|| {}))
+        let inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return Box::new(|| {}),
+        };
+        if inner.closed {
+            drop(inner);
+            return Box::new(|| {});
+        }
+        inner.emitter.on(event, callback)
     }
 
     fn evaluate_options(
@@ -642,8 +850,8 @@ impl Featurevisor {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> EvaluateOptions {
-        let (datafile, stored_context, sticky, _, _, modules, regex_cache) = self.snapshot();
-        let mut evaluation_context = stored_context;
+        let live = self.live_state();
+        let mut evaluation_context = live.stored_context.clone();
         if let Some(context) = context {
             evaluation_context.extend(context.clone());
         }
@@ -655,16 +863,36 @@ impl Featurevisor {
             context: evaluation_context,
             default_variation_value: options.default_variation_value,
             default_variable_value: options.default_variable_value,
-            sticky: Some(sticky),
-            data: Arc::new(EvaluationData {
-                datafile,
-                regex_cache,
-            }),
-            modules: Arc::new(modules),
+            global_variable: false,
+            plain_getter: false,
+            sticky_features: live.sticky_features,
+            sticky_variables: live.sticky_variables,
+            dependency_of: None,
+            dependency_purpose: None,
+            synthetic_segment_gate: false,
+            session: Arc::new(crate::evaluate::EvaluationSession::default()),
+            data: live.data,
+            modules: live.modules,
+            module_source: Some(self.downgrade()),
             report: Arc::new({
                 let instance = self.clone();
                 move |diagnostic| instance.report_diagnostic(diagnostic, None)
             }),
+            should_report: Arc::new({
+                let instance = self.clone();
+                move |level| instance.should_report_diagnostic(level)
+            }),
+            live_state: Some(Arc::new({
+                let instance = self.clone();
+                move || instance.live_state()
+            })),
+            segment_source: Some(Arc::new({
+                let instance = self.clone();
+                move |key| instance.read_segment(key)
+            })),
+            seen_generation: live.generation,
+            stored_context_snapshot: live.stored_context,
+            call_context: context.cloned().unwrap_or_default(),
         }
     }
     fn evaluate_options_variable(
@@ -690,7 +918,9 @@ impl Featurevisor {
     }
     /// Returns whether a feature is enabled for the supplied context.
     pub fn is_enabled(&self, feature_key: &str, context: Option<&Context>) -> bool {
-        self.evaluate_flag(feature_key, context).enabled == Some(true)
+        let mut options = self.evaluate_options(EvaluationType::Flag, feature_key, context, None);
+        options.plain_getter = true;
+        evaluate_with_modules(options).enabled == Some(true)
     }
     /// Evaluates a feature variation and returns evaluation details.
     pub fn evaluate_variation(
@@ -713,7 +943,10 @@ impl Featurevisor {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Option<String> {
-        let evaluation = self.evaluate_variation(feature_key, context, options);
+        let mut evaluate_options =
+            self.evaluate_options(EvaluationType::Variation, feature_key, context, options);
+        evaluate_options.plain_getter = true;
+        let evaluation = evaluate_with_modules(evaluate_options);
         evaluation
             .variation_value
             .or_else(|| evaluation.variation.map(|variation| variation.value))
@@ -741,21 +974,11 @@ impl Featurevisor {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Option<VariableValue> {
-        let evaluation = self.evaluate_variable(feature_key, variable_key, context, options);
-        let value = evaluation.variable_value?;
-        if evaluation
-            .variable_schema
-            .as_ref()
-            .map(|schema| schema.variable_type == "json")
-            .unwrap_or(false)
-        {
-            if let VariableValue::String(value) = value {
-                return serde_json::from_str::<JsonValue>(&value)
-                    .ok()
-                    .map(VariableValue::from_json);
-            }
-        }
-        Some(value)
+        let mut evaluate_options =
+            self.evaluate_options_variable(feature_key, variable_key, context, options);
+        evaluate_options.plain_getter = true;
+        let evaluation = evaluate_with_modules(evaluate_options);
+        self.normalized_getter_value(&evaluation)
     }
     /// Returns a variable as a boolean when its value has that type.
     pub fn get_variable_boolean(
@@ -856,23 +1079,11 @@ impl Featurevisor {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Evaluation {
-        let (sticky_features, sticky_variables) = self
-            .inner
-            .lock()
-            .map(|inner| {
-                (
-                    inner.sticky_features.clone(),
-                    inner.sticky_variables.clone(),
-                )
-            })
-            .unwrap_or_default();
-        self.evaluate_global_variable_with_sticky(
-            variable_key,
-            context,
-            options,
-            sticky_features,
-            sticky_variables,
-        )
+        let mut evaluate_options =
+            self.evaluate_options(EvaluationType::Variable, "", context, options);
+        evaluate_options.global_variable = true;
+        evaluate_options.variable_key = Some(variable_key.to_string());
+        evaluate_with_modules(evaluate_options)
     }
 
     pub(crate) fn evaluate_global_variable_with_sticky(
@@ -880,246 +1091,14 @@ impl Featurevisor {
         variable_key: &str,
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
-        sticky_features: StickyFeatures,
-        sticky_variables: StickyVariables,
+        child: ChildEvaluationState,
     ) -> Evaluation {
-        match catch_unwind(AssertUnwindSafe(|| {
-            self.evaluate_global_variable_inner(
-                variable_key,
-                context,
-                options,
-                sticky_features,
-                sticky_variables,
-            )
-        })) {
-            Ok(evaluation) => evaluation,
-            Err(error) => {
-                let mut evaluation = self.empty_global_variable_evaluation(variable_key);
-                evaluation.reason = EvaluationReason::Error;
-                evaluation.error = Some(panic_message(error.as_ref()));
-                let mut diagnostic = Diagnostic::new(
-                    LogLevel::Error,
-                    "evaluation_error",
-                    "Global variable evaluation failed",
-                );
-                diagnostic.original_error = evaluation.error.clone();
-                diagnostic.details.insert(
-                    "evaluation".to_string(),
-                    serde_json::to_value(&evaluation).unwrap_or(JsonValue::Null),
-                );
-                self.report_diagnostic(diagnostic, None);
-                evaluation
-            }
-        }
-    }
-
-    fn empty_global_variable_evaluation(&self, variable_key: &str) -> Evaluation {
-        Evaluation {
-            evaluation_type: EvaluationType::Variable,
-            feature_key: String::new(),
-            reason: EvaluationReason::VariableNotFound,
-            bucket_key: None,
-            bucket_value: None,
-            rule_key: None,
-            error: None,
-            enabled: None,
-            traffic: None,
-            force_index: None,
-            force: None,
-            required_features: None,
-            sticky: None,
-            variation: None,
-            variation_value: None,
-            variable_key: Some(variable_key.to_string()),
-            variable_value: None,
-            variable_schema: None,
-            variable: None,
-            variable_override_index: None,
-            variable_override_key: None,
-            variable_override_path: None,
-        }
-    }
-
-    fn evaluate_global_variable_inner(
-        &self,
-        variable_key: &str,
-        context: Option<&Context>,
-        options: Option<&OverrideOptions>,
-        sticky_features: StickyFeatures,
-        sticky_variables: StickyVariables,
-    ) -> Evaluation {
-        let (datafile, stored_context, _, _, _, modules, regex_cache) = self.snapshot();
-        let mut resolved_context = stored_context;
-        if let Some(context) = context {
-            resolved_context.extend(context.clone());
-        }
-        let defaults = options.cloned().unwrap_or_default();
-        let report: Arc<dyn Fn(Diagnostic) + Send + Sync> = Arc::new({
-            let instance = self.clone();
-            move |diagnostic| instance.report_diagnostic(diagnostic, None)
-        });
-        let data = Arc::new(EvaluationData {
-            datafile: Arc::clone(&datafile),
-            regex_cache,
-        });
-        let mut evaluation_options = EvaluateOptions {
-            evaluation_type: EvaluationType::Variable,
-            feature_key: String::new(),
-            variable_key: Some(variable_key.to_string()),
-            context: resolved_context,
-            default_variation_value: defaults.default_variation_value,
-            default_variable_value: defaults.default_variable_value.clone(),
-            sticky: None,
-            data: Arc::clone(&data),
-            modules: Arc::new(modules.clone()),
-            report: Arc::clone(&report),
-        };
-        for module in &modules {
-            evaluation_options = module.before_evaluation(evaluation_options);
-        }
-        let resolved_key = evaluation_options
-            .variable_key
-            .clone()
-            .unwrap_or_else(|| variable_key.to_string());
-        let mut evaluation = self.empty_global_variable_evaluation(&resolved_key);
-        if let Some(value) = sticky_variables.get(&resolved_key) {
-            evaluation.reason = EvaluationReason::Sticky;
-            evaluation.variable_value = Some(value.clone());
-        } else if let Some(variable) = datafile.variables.get(&resolved_key) {
-            evaluation.variable = Some(variable.clone());
-            let requirements_match = self.required_features_match(
-                variable.required_features.as_deref(),
-                &evaluation_options.context,
-                options,
-                &sticky_features,
-            );
-            if !requirements_match {
-                evaluation.reason = EvaluationReason::RequiredFeaturesUnmet;
-                evaluation.variable_value = if variable.use_default_when_disabled == Some(true) {
-                    variable.default_value.clone()
-                } else {
-                    variable.disabled_value.clone()
-                };
-            } else {
-                for (index, item) in variable.overrides.iter().enumerate() {
-                    if !self.required_features_match(
-                        item.required_features.as_deref(),
-                        &evaluation_options.context,
-                        options,
-                        &sticky_features,
-                    ) {
-                        continue;
-                    }
-                    let conditions_match = item.conditions.as_ref().map_or(true, |conditions| {
-                        data.all_conditions(
-                            conditions,
-                            &evaluation_options.context,
-                            report.as_ref(),
-                        )
-                    });
-                    let segments_match = item.segments.as_ref().map_or(true, |segments| {
-                        data.all_segments(segments, &evaluation_options.context, report.as_ref())
-                    });
-                    if conditions_match && segments_match {
-                        evaluation.reason = EvaluationReason::VariableOverrideRule;
-                        evaluation.variable_value = Some(item.value.clone());
-                        evaluation.variable_override_index = Some(index);
-                        evaluation.variable_override_key = item.key.clone();
-                        evaluation.variable_override_path = item.key_path.clone();
-                        break;
-                    }
-                }
-                if evaluation.reason == EvaluationReason::VariableNotFound {
-                    evaluation.reason = EvaluationReason::VariableDefault;
-                    evaluation.variable_value = variable.default_value.clone();
-                }
-            }
-        }
-        if evaluation.variable_value.is_none() {
-            evaluation.variable_value = defaults.default_variable_value;
-        }
-        for module in &modules {
-            evaluation = module.after_evaluation(evaluation, &evaluation_options);
-        }
-        if evaluation
-            .variable
-            .as_ref()
-            .is_some_and(|variable| variable.deprecated == Some(true))
-        {
-            let mut diagnostic = Diagnostic::new(
-                LogLevel::Warn,
-                "variable_deprecated",
-                "Global variable is deprecated",
-            );
-            diagnostic
-                .details
-                .insert("variableKey".to_string(), JsonValue::String(resolved_key));
-            self.report_diagnostic(diagnostic, None);
-        }
-        let reason = serde_json::to_string(&evaluation.reason)
-            .unwrap_or_else(|_| "evaluation".to_string())
-            .trim_matches('"')
-            .to_string();
-        let mut diagnostic = Diagnostic::new(LogLevel::Debug, reason, "Global variable evaluated");
-        diagnostic.details = serde_json::to_value(&evaluation)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .map(|value| value.into_iter().collect())
-            .unwrap_or_default();
-        self.report_diagnostic(diagnostic, None);
-        evaluation
-    }
-
-    fn required_features_match(
-        &self,
-        requirements: Option<&[crate::types::Required]>,
-        context: &Context,
-        options: Option<&OverrideOptions>,
-        sticky_features: &StickyFeatures,
-    ) -> bool {
-        requirements.unwrap_or_default().iter().all(|required| {
-            let (key, enabled, variation) = match required {
-                crate::types::Required::Feature(key) => (key.as_str(), true, None),
-                crate::types::Required::Details {
-                    feature,
-                    enabled,
-                    variation,
-                } => (
-                    feature.as_str(),
-                    enabled.unwrap_or(true),
-                    variation.as_deref(),
-                ),
-                crate::types::Required::LegacyVariation { key, variation } => {
-                    (key.as_str(), true, Some(variation.as_str()))
-                }
-            };
-            let enabled_evaluation = self.evaluate_child(
-                EvaluationType::Flag,
-                key,
-                None,
-                Some(context),
-                options,
-                sticky_features.clone(),
-            );
-            if (enabled_evaluation.enabled == Some(true)) != enabled {
-                return false;
-            }
-            variation.map_or(true, |expected| {
-                let evaluation = self.evaluate_child(
-                    EvaluationType::Variation,
-                    key,
-                    None,
-                    Some(context),
-                    options,
-                    sticky_features.clone(),
-                );
-                evaluation
-                    .variation_value
-                    .or_else(|| evaluation.variation.map(|value| value.value))
-                    .as_deref()
-                    == Some(expected)
-            })
-        })
+        let mut evaluate_options =
+            self.evaluate_options(EvaluationType::Variable, "", context, options);
+        evaluate_options.global_variable = true;
+        evaluate_options.variable_key = Some(variable_key.to_string());
+        self.apply_child_state(&mut evaluate_options, child);
+        evaluate_with_modules(evaluate_options)
     }
 
     /// Returns a global variable value, if one is available.
@@ -1129,21 +1108,13 @@ impl Featurevisor {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Option<VariableValue> {
-        let evaluation = self.evaluate_global_variable(variable_key, context, options);
-        let is_json = evaluation
-            .variable
-            .as_ref()
-            .map(|variable| variable.variable_type == "json")
-            .unwrap_or(false);
-        let value = evaluation.variable_value?;
-        if is_json {
-            if let VariableValue::String(value) = value {
-                return serde_json::from_str::<JsonValue>(&value)
-                    .ok()
-                    .map(VariableValue::from_json);
-            }
-        }
-        Some(value)
+        let mut evaluate_options =
+            self.evaluate_options(EvaluationType::Variable, "", context, options);
+        evaluate_options.global_variable = true;
+        evaluate_options.variable_key = Some(variable_key.to_string());
+        evaluate_options.plain_getter = true;
+        let evaluation = evaluate_with_modules(evaluate_options);
+        self.normalized_getter_value(&evaluation)
     }
     /// Returns a global variable as a boolean when its value has that type.
     pub fn get_global_variable_boolean(
@@ -1276,7 +1247,7 @@ impl Featurevisor {
     }
     /// Closes the instance, modules, subscriptions, and event listeners.
     pub fn close(&self) {
-        let modules = {
+        let (modules, subscriptions, emitter) = {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
                 Err(_) => return,
@@ -1285,17 +1256,45 @@ impl Featurevisor {
                 return;
             }
             inner.closed = true;
-            inner.subscriptions.clear();
-            inner.emitter.clear();
-            std::mem::take(&mut inner.modules)
+            inner.module_snapshot = Arc::new(Vec::new());
+            inner.dependency_index = None;
+            inner.state_generation += 1;
+            inner.condition_cache = Arc::new(ConditionCache::default());
+            inner.regex_cache = Arc::new(RwLock::new(HashMap::new()));
+            (
+                std::mem::take(&mut inner.modules),
+                std::mem::take(&mut inner.subscriptions),
+                inner.emitter.clone(),
+            )
         };
+        emitter.clear();
+        drop(subscriptions);
         for record in modules {
             self.close_module(record.module, record.name);
         }
+        // Keep the handler until module shutdown diagnostics have been sent,
+        // then release it outside the mutex to break captured instance cycles.
+        let handler = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.on_diagnostic.take());
+        drop(handler);
     }
 
     pub(crate) fn parent_on(&self, event: EventName, callback: EventHandler) -> crate::Unsubscribe {
         self.on(event, callback)
+    }
+
+    fn apply_child_state(&self, options: &mut EvaluateOptions, child: ChildEvaluationState) {
+        let current = (child.live)();
+        options.sticky_features = child.sticky_features;
+        options.sticky_variables = child.sticky_variables;
+        options.live_state = Some(child.live);
+        options.seen_generation = current.generation;
+        options.stored_context_snapshot = current.stored_context;
+        options.call_context = child.call_context;
+        options.plain_getter = child.plain_getter;
     }
 
     pub(crate) fn evaluate_child(
@@ -1305,12 +1304,12 @@ impl Featurevisor {
         variable_key: Option<&str>,
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
-        sticky: StickyFeatures,
+        child: ChildEvaluationState,
     ) -> Evaluation {
         let mut evaluate_options =
             self.evaluate_options(evaluation_type, feature_key, context, options);
         evaluate_options.variable_key = variable_key.map(str::to_string);
-        evaluate_options.sticky = Some(sticky);
+        self.apply_child_state(&mut evaluate_options, child);
         evaluate_with_modules(evaluate_options)
     }
 
@@ -1320,17 +1319,18 @@ impl Featurevisor {
         variable_key: &str,
         context: Context,
         options: Option<&OverrideOptions>,
-        sticky: StickyFeatures,
+        mut child: ChildEvaluationState,
     ) -> Option<VariableValue> {
+        child.plain_getter = true;
         let evaluation = self.evaluate_child(
             EvaluationType::Variable,
             feature_key,
             Some(variable_key),
             Some(&context),
             options,
-            sticky,
+            child,
         );
-        evaluation.variable_value
+        self.normalized_getter_value(&evaluation)
     }
 
     pub(crate) fn get_feature_evaluations_with_sticky(
@@ -1338,11 +1338,13 @@ impl Featurevisor {
         context: Option<&Context>,
         feature_keys: &[String],
         options: Option<&OverrideOptions>,
-        sticky: StickyFeatures,
+        sticky_features: Arc<StickyFeatures>,
+        sticky_variables: Arc<StickyVariables>,
     ) -> EvaluatedFeatures {
         let mut evaluate_options =
             self.evaluate_options(EvaluationType::Flag, "", context, options);
-        evaluate_options.sticky = Some(sticky);
+        evaluate_options.sticky_features = sticky_features;
+        evaluate_options.sticky_variables = sticky_variables;
         let keys = if feature_keys.is_empty() {
             self.get_feature_keys()
         } else {
@@ -1353,118 +1355,288 @@ impl Featurevisor {
 }
 
 fn merge_datafile(previous: &DatafileContent, incoming: DatafileContent) -> DatafileContent {
-    let mut segments = previous.segments.clone();
-    segments.extend(incoming.segments);
-    let mut features = previous.features.clone();
-    features.extend(incoming.features);
     DatafileContent {
         schema_version: incoming.schema_version,
         revision: incoming.revision,
         featurevisor_version: incoming.featurevisor_version,
-        segments,
-        features,
-        variables: {
-            let mut variables = previous.variables.clone();
-            variables.extend(incoming.variables);
-            variables
-        },
+        segments: merge_entities(&previous.segments, incoming.segments),
+        features: merge_entities(&previous.features, incoming.features),
+        variables: merge_entities(&previous.variables, incoming.variables),
     }
 }
+
+fn merge_entities<T: Clone>(
+    previous: &HashMap<String, T>,
+    mut incoming: HashMap<String, T>,
+) -> HashMap<String, T> {
+    // Sparse updates keep the existing table layout instead of hashing every
+    // retained key again to rebuild it from a small incoming map.
+    if incoming.len() < previous.len() {
+        let mut merged = previous.clone();
+        merged.extend(incoming);
+        return merged;
+    }
+    // Incoming definitions already have owned storage. Only retained definitions
+    // need copying so old evaluation snapshots remain immutable.
+    for (key, value) in previous {
+        if !incoming.contains_key(key) {
+            incoming.insert(key.clone(), value.clone());
+        }
+    }
+    incoming
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum EntityKind {
+    Feature,
+    Variable,
+    Segment,
+}
+type Entity = (EntityKind, String);
+
+#[derive(Default)]
+struct DatafileDependencyIndex {
+    owners: HashMap<Entity, HashSet<Entity>>,
+    reverse: HashMap<Entity, HashSet<Entity>>,
+    #[cfg(test)]
+    extractions: usize,
+}
+
+fn incoming_entities(data: &DatafileContent) -> Vec<Entity> {
+    data.features
+        .keys()
+        .map(|key| (EntityKind::Feature, key.clone()))
+        .chain(
+            data.variables
+                .keys()
+                .map(|key| (EntityKind::Variable, key.clone())),
+        )
+        .chain(
+            data.segments
+                .keys()
+                .map(|key| (EntityKind::Segment, key.clone())),
+        )
+        .collect()
+}
+
+impl DatafileDependencyIndex {
+    fn remove(&mut self, owner: &Entity) {
+        if let Some(dependencies) = self.owners.remove(owner) {
+            for dependency in dependencies {
+                if let Some(owners) = self.reverse.get_mut(&dependency) {
+                    owners.remove(owner);
+                    if owners.is_empty() {
+                        self.reverse.remove(&dependency);
+                    }
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, owner: Entity, data: &DatafileContent) {
+        let dependencies = match owner.0 {
+            EntityKind::Feature => feature_dependencies(&data.features[&owner.1]),
+            EntityKind::Variable => variable_dependencies(&data.variables[&owner.1]),
+            EntityKind::Segment => {
+                let mut output = EntityDependencies::default();
+                visit_conditions(&data.segments[&owner.1].conditions, &mut output);
+                output
+            }
+        };
+        #[cfg(test)]
+        {
+            self.extractions += 1;
+        }
+        let edges: HashSet<_> = dependencies
+            .features
+            .into_iter()
+            .map(|key| (EntityKind::Feature, key))
+            .chain(
+                dependencies
+                    .variables
+                    .into_iter()
+                    .map(|key| (EntityKind::Variable, key)),
+            )
+            .chain(
+                dependencies
+                    .segments
+                    .into_iter()
+                    .map(|key| (EntityKind::Segment, key)),
+            )
+            .collect();
+        for edge in &edges {
+            self.reverse
+                .entry(edge.clone())
+                .or_default()
+                .insert(owner.clone());
+        }
+        self.owners.insert(owner, edges);
+    }
+
+    fn build(data: &DatafileContent) -> Self {
+        let mut index = Self::default();
+        for owner in incoming_entities(data) {
+            index.add(owner, data);
+        }
+        index
+    }
+
+    fn propagate(
+        &self,
+        features: &mut HashSet<String>,
+        variables: &mut HashSet<String>,
+        segments: &HashSet<String>,
+    ) {
+        let mut queue: Vec<_> = features
+            .iter()
+            .map(|key| (EntityKind::Feature, key.clone()))
+            .chain(
+                variables
+                    .iter()
+                    .map(|key| (EntityKind::Variable, key.clone())),
+            )
+            .chain(
+                segments
+                    .iter()
+                    .map(|key| (EntityKind::Segment, key.clone())),
+            )
+            .collect();
+        let mut seen: HashSet<_> = queue.iter().cloned().collect();
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            for owner in self.reverse.get(&queue[cursor]).into_iter().flatten() {
+                if seen.insert(owner.clone()) {
+                    match owner.0 {
+                        EntityKind::Feature => {
+                            features.insert(owner.1.clone());
+                        }
+                        EntityKind::Variable => {
+                            variables.insert(owner.1.clone());
+                        }
+                        EntityKind::Segment => {}
+                    }
+                    queue.push(owner.clone());
+                }
+            }
+            cursor += 1;
+        }
+    }
+}
+
 fn datafile_details(
     previous: &DatafileContent,
     next: &DatafileContent,
     replaced: bool,
+    touched: &[Entity],
+    cached: &mut Option<DatafileDependencyIndex>,
 ) -> DatafileSetDetails {
-    let mut features = Vec::new();
+    fn hash_is_missing(hash: &Option<String>) -> bool {
+        hash.as_deref().map_or(true, str::is_empty)
+    }
+    let mut features = HashSet::new();
     for (key, old) in &previous.features {
         match next.features.get(key) {
-            None => features.push(key.clone()),
-            Some(new) if old.hash.is_none() || new.hash.is_none() || old.hash != new.hash => {
-                features.push(key.clone())
+            None => {
+                features.insert(key.clone());
+            }
+            Some(new)
+                if hash_is_missing(&old.hash)
+                    || hash_is_missing(&new.hash)
+                    || old.hash != new.hash =>
+            {
+                features.insert(key.clone());
             }
             _ => {}
         }
     }
-    for key in next.features.keys() {
-        if !previous.features.contains_key(key) {
-            features.push(key.clone());
-        }
-    }
-    let mut variables = Vec::new();
+    features.extend(
+        next.features
+            .keys()
+            .filter(|key| !previous.features.contains_key(*key))
+            .cloned(),
+    );
+    let mut variables = HashSet::new();
     for (key, old) in &previous.variables {
         match next.variables.get(key) {
-            None => variables.push(key.clone()),
-            Some(new) if old.hash.is_none() || new.hash.is_none() || old.hash != new.hash => {
-                variables.push(key.clone())
+            None => {
+                variables.insert(key.clone());
+            }
+            Some(new)
+                if hash_is_missing(&old.hash)
+                    || hash_is_missing(&new.hash)
+                    || old.hash != new.hash =>
+            {
+                variables.insert(key.clone());
             }
             _ => {}
         }
     }
-    for key in next.variables.keys() {
-        if !previous.variables.contains_key(key) {
-            variables.push(key.clone());
-        }
-    }
-    let changed_segments: HashSet<String> = previous
-        .segments
-        .keys()
-        .chain(next.segments.keys())
-        .filter(|key| previous.segments.get(*key) != next.segments.get(*key))
-        .cloned()
+    variables.extend(
+        next.variables
+            .keys()
+            .filter(|key| !previous.variables.contains_key(*key))
+            .cloned(),
+    );
+    let mut segments: HashSet<_> = touched
+        .iter()
+        .filter(|(kind, key)| {
+            *kind == EntityKind::Segment && previous.segments.get(key) != next.segments.get(key)
+        })
+        .map(|(_, key)| key.clone())
         .collect();
-    let mut changed_features: HashSet<String> = features.iter().cloned().collect();
-    let mut changed_variables: HashSet<String> = variables.iter().cloned().collect();
-    loop {
-        let mut progressed = false;
-        for graph in [previous, next] {
-            for (key, feature) in &graph.features {
-                if changed_features.contains(key) {
-                    continue;
-                }
-                let value = serde_json::to_value(feature).unwrap_or(JsonValue::Null);
-                let mut required = HashSet::new();
-                collect_reference_values(&value, "requiredFeatures", &mut required);
-                collect_reference_values(&value, "required", &mut required);
-                let mut segments = HashSet::new();
-                collect_reference_values(&value, "segments", &mut segments);
-                if required
-                    .iter()
-                    .any(|dependency| changed_features.contains(dependency))
-                    || segments
-                        .iter()
-                        .any(|dependency| changed_segments.contains(dependency))
-                {
-                    changed_features.insert(key.clone());
-                    progressed = true;
-                }
-            }
-            for (key, variable) in &graph.variables {
-                if changed_variables.contains(key) {
-                    continue;
-                }
-                let value = serde_json::to_value(variable).unwrap_or(JsonValue::Null);
-                let mut required = HashSet::new();
-                collect_reference_values(&value, "requiredFeatures", &mut required);
-                let mut segments = HashSet::new();
-                collect_reference_values(&value, "segments", &mut segments);
-                if required
-                    .iter()
-                    .any(|dependency| changed_features.contains(dependency))
-                    || segments
-                        .iter()
-                        .any(|dependency| changed_segments.contains(dependency))
-                {
-                    changed_variables.insert(key.clone());
-                    progressed = true;
-                }
-            }
-        }
-        if !progressed {
-            break;
-        }
+    if replaced {
+        segments.extend(
+            previous
+                .segments
+                .keys()
+                .filter(|key| previous.segments.get(*key) != next.segments.get(*key))
+                .cloned(),
+        );
     }
-    features = changed_features.into_iter().collect();
-    variables = changed_variables.into_iter().collect();
+    if previous.features.is_empty() && previous.variables.is_empty() && previous.segments.is_empty()
+    {
+        // Do not move the first update's graph work into construction.
+        *cached = None;
+    } else {
+        let index = cached.get_or_insert_with(|| DatafileDependencyIndex::build(previous));
+        index.propagate(&mut features, &mut variables, &segments);
+        if replaced {
+            // Missing owners must disappear even when all retained definitions
+            // compare equal. Incoming reader slots are reset independently.
+            for owner in incoming_entities(previous) {
+                let present = match owner.0 {
+                    EntityKind::Feature => next.features.contains_key(&owner.1),
+                    EntityKind::Variable => next.variables.contains_key(&owner.1),
+                    EntityKind::Segment => next.segments.contains_key(&owner.1),
+                };
+                if !present {
+                    index.remove(&owner);
+                }
+            }
+        }
+        for owner in touched {
+            // Hashes control notifications, not the actual dependency graph.
+            // Compare only incoming owners so sparse updates stay sparse.
+            let unchanged = match owner.0 {
+                EntityKind::Feature => {
+                    previous.features.get(&owner.1) == next.features.get(&owner.1)
+                }
+                EntityKind::Variable => {
+                    previous.variables.get(&owner.1) == next.variables.get(&owner.1)
+                }
+                EntityKind::Segment => {
+                    previous.segments.get(&owner.1) == next.segments.get(&owner.1)
+                }
+            };
+            if !unchanged {
+                index.remove(owner);
+                index.add(owner.clone(), next);
+            }
+        }
+        // Only feature and variable reachability carries from the old graph.
+        index.propagate(&mut features, &mut variables, &segments);
+    }
+    let mut features: Vec<_> = features.into_iter().collect();
+    let mut variables: Vec<_> = variables.into_iter().collect();
     features.sort();
     variables.sort();
     DatafileSetDetails {
@@ -1477,49 +1649,853 @@ fn datafile_details(
     }
 }
 
-fn collect_reference_values(value: &JsonValue, field: &str, output: &mut HashSet<String>) {
+#[derive(Debug, Default, PartialEq)]
+struct EntityDependencies {
+    segments: HashSet<String>,
+    features: HashSet<String>,
+    variables: HashSet<String>,
+}
+
+fn visit_conditions(value: &JsonValue, output: &mut EntityDependencies) {
     match value {
-        JsonValue::Object(object) => {
-            for (key, value) in object {
-                if key == field {
-                    collect_reference_expression(value, output);
-                } else {
-                    collect_reference_values(value, field, output);
+        JsonValue::String(raw) if raw != "*" => {
+            if matches!(raw.trim_start().chars().next(), Some('{' | '[' | '"')) {
+                if let Ok(value) = serde_json::from_str::<JsonValue>(raw) {
+                    visit_conditions(&value, output);
                 }
+            } else {
+                output.segments.insert(raw.clone());
             }
         }
         JsonValue::Array(values) => {
             for value in values {
-                collect_reference_values(value, field, output);
+                visit_conditions(value, output);
+            }
+        }
+        JsonValue::Object(object) => {
+            if let Some(feature) = object.get("feature").and_then(JsonValue::as_str) {
+                output.features.insert(feature.to_string());
+            } else if let Some(variable) = object.get("variable").and_then(JsonValue::as_str) {
+                output.variables.insert(variable.to_string());
+            } else if !object.contains_key("attribute") {
+                for group in ["and", "or", "not"] {
+                    if let Some(value) = object.get(group) {
+                        visit_conditions(value, output);
+                    }
+                }
             }
         }
         _ => {}
     }
 }
 
-fn collect_reference_expression(value: &JsonValue, output: &mut HashSet<String>) {
-    match value {
-        JsonValue::String(value) if value != "*" => {
-            output.insert(value.clone());
-        }
-        JsonValue::Array(values) => {
-            for value in values {
-                collect_reference_expression(value, output);
+fn collect_typed_selectors(
+    conditions: Option<&JsonValue>,
+    segments: Option<&JsonValue>,
+    required_features: Option<&[RequiredFeature]>,
+    output: &mut EntityDependencies,
+) {
+    for selector in conditions.into_iter().chain(segments) {
+        visit_conditions(selector, output);
+    }
+    fn visit_required(required: &RequiredFeature, output: &mut EntityDependencies) {
+        match required {
+            RequiredFeature::Feature(key) | RequiredFeature::Details { feature: key, .. } => {
+                output.features.insert(key.clone());
             }
-        }
-        JsonValue::Object(object) => {
-            if let Some(value) = object
-                .get("feature")
-                .or_else(|| object.get("key"))
-                .and_then(JsonValue::as_str)
-            {
-                output.insert(value.to_string());
-            } else {
-                for value in object.values() {
-                    collect_reference_expression(value, output);
+            RequiredFeature::And { and: entries }
+            | RequiredFeature::Or { or: entries }
+            | RequiredFeature::Not { not: entries } => {
+                for entry in entries {
+                    visit_required(entry, output);
                 }
             }
         }
-        _ => {}
+    }
+    for required in required_features.into_iter().flatten() {
+        visit_required(required, output);
+    }
+}
+
+fn collect_variable_overrides(
+    overrides: Option<&HashMap<String, Vec<VariableOverride>>>,
+    output: &mut EntityDependencies,
+) {
+    for entry in overrides.into_iter().flat_map(|v| v.values()).flatten() {
+        collect_typed_selectors(
+            entry.conditions.as_ref(),
+            entry.segments.as_ref(),
+            entry.required_features.as_deref(),
+            output,
+        );
+    }
+}
+
+fn feature_dependencies(feature: &Feature) -> EntityDependencies {
+    let mut output = EntityDependencies::default();
+    collect_typed_selectors(
+        feature.conditions.as_ref(),
+        None,
+        feature.required_features.as_deref(),
+        &mut output,
+    );
+    for entry in &feature.traffic {
+        collect_typed_selectors(
+            entry.conditions.as_ref(),
+            Some(&entry.segments),
+            None,
+            &mut output,
+        );
+        collect_variable_overrides(entry.variable_overrides.as_ref(), &mut output);
+    }
+    for entry in feature.force.iter().flatten() {
+        collect_typed_selectors(
+            entry.conditions.as_ref(),
+            entry.segments.as_ref(),
+            None,
+            &mut output,
+        );
+    }
+    for entry in feature.variations.iter().flatten() {
+        collect_variable_overrides(entry.variable_overrides.as_ref(), &mut output);
+    }
+    output
+}
+
+fn variable_dependencies(variable: &GlobalVariable) -> EntityDependencies {
+    let mut output = EntityDependencies::default();
+    collect_typed_selectors(
+        variable.conditions.as_ref(),
+        None,
+        variable.required_features.as_deref(),
+        &mut output,
+    );
+    if let Some(key) = variable.compose.as_ref().and_then(JsonValue::as_str) {
+        output.variables.insert(key.to_string());
+    } else {
+        for entry in variable
+            .compose
+            .as_ref()
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+        {
+            visit_conditions(entry, &mut output);
+        }
+    }
+    if let Some(program) = &variable.override_program {
+        for entry in program {
+            collect_typed_selectors(
+                entry.conditions.as_ref(),
+                entry.segments.as_ref(),
+                entry.required_features.as_deref(),
+                &mut output,
+            );
+        }
+    } else {
+        for entry in &variable.overrides {
+            collect_typed_selectors(
+                entry.conditions.as_ref(),
+                entry.segments.as_ref(),
+                entry.required_features.as_deref(),
+                &mut output,
+            );
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+fn collect_selectors(value: &JsonValue, output: &mut EntityDependencies) {
+    if let Some(conditions) = value.get("conditions") {
+        visit_conditions(conditions, output);
+    }
+    if let Some(segments) = value.get("segments") {
+        visit_conditions(segments, output);
+    }
+    fn features(value: &JsonValue, output: &mut EntityDependencies) {
+        match value {
+            JsonValue::String(key) => {
+                output.features.insert(key.clone());
+            }
+            JsonValue::Array(values) => {
+                for value in values {
+                    features(value, output);
+                }
+            }
+            JsonValue::Object(object) => {
+                if let Some(key) = object.get("feature").and_then(JsonValue::as_str) {
+                    output.features.insert(key.to_string());
+                } else {
+                    for group in ["and", "or", "not"] {
+                        if let Some(value) = object.get(group) {
+                            features(value, output);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(required) = value.get("requiredFeatures") {
+        features(required, output);
+    }
+}
+
+#[cfg(test)]
+fn serialized_feature_dependencies(feature: &Feature) -> EntityDependencies {
+    let value = serde_json::to_value(feature).expect("feature");
+    let mut output = EntityDependencies::default();
+    collect_selectors(&value, &mut output);
+    for name in ["traffic", "force", "variations"] {
+        for entry in value[name].as_array().into_iter().flatten() {
+            collect_selectors(entry, &mut output);
+            for entries in entry["variableOverrides"]
+                .as_object()
+                .into_iter()
+                .flat_map(|v| v.values())
+            {
+                for entry in entries.as_array().into_iter().flatten() {
+                    collect_selectors(entry, &mut output);
+                }
+            }
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+fn serialized_variable_dependencies(variable: &GlobalVariable) -> EntityDependencies {
+    let value = serde_json::to_value(variable).expect("variable");
+    let mut output = EntityDependencies::default();
+    collect_selectors(&value, &mut output);
+    if let Some(key) = value["compose"].as_str() {
+        output.variables.insert(key.to_string());
+    } else {
+        for entry in value["compose"].as_array().into_iter().flatten() {
+            visit_conditions(entry, &mut output);
+        }
+    }
+    let entries = value
+        .get("overrideProgram")
+        .or_else(|| value.get("overrides"));
+    for entry in entries.and_then(JsonValue::as_array).into_iter().flatten() {
+        collect_selectors(entry, &mut output);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_edges_match_full_rebuild_across_refreshes_and_removals() {
+        for schema in ["2", "4"] {
+            for replaced in [false, true] {
+                let mut data: DatafileContent = serde_json::from_value(serde_json::json!({
+                    "schemaVersion":schema,"revision":"initial",
+                    "segments":{"gate":{"conditions":{"variable":"source"}},"removed":{"conditions":"gate"}},
+                    "features":{
+                        "owner":{"hash":"fixed","bucketBy":"userId","conditions":"gate","traffic":[]},
+                        "removed":{"hash":"fixed","bucketBy":"userId","conditions":"removed","traffic":[]}},
+                    "variables":{
+                        "source":{"hash":"fixed","type":"string","defaultValue":"initial"},
+                        "alias":{"hash":"fixed","type":"string","compose":"source"},
+                        "hashless":{"type":"object","defaultValue":{"conditions":"ignored"}},
+                        "removed":{"hash":"fixed","type":"string","compose":"source"}}
+                })).unwrap();
+                if schema == "2" {
+                    crate::normalize::datafile(&mut data);
+                }
+                let mut index = Some(DatafileDependencyIndex::build(&data));
+                for step in 0..6 {
+                    let mut next = data.clone();
+                    next.revision = step.to_string();
+                    match step {
+                        1 => {
+                            next.features.get_mut("owner").unwrap().conditions =
+                                Some(serde_json::json!({"variable":"alias"}))
+                        }
+                        2 => {
+                            next.variables.get_mut("source").unwrap().default_value =
+                                Some("changed".into())
+                        }
+                        3 => {
+                            next.variables.get_mut("alias").unwrap().compose =
+                                Some(serde_json::json!("other"))
+                        }
+                        4 if replaced => {
+                            next.features.remove("removed");
+                            next.variables.remove("removed");
+                            next.segments.remove("removed");
+                        }
+                        _ => {}
+                    }
+                    let touched = incoming_entities(&next);
+                    let before_count = index.as_ref().unwrap().extractions;
+                    let mut oracle = Some(DatafileDependencyIndex::build(&data));
+                    let expected = datafile_details(&data, &next, replaced, &touched, &mut oracle);
+                    let actual = datafile_details(&data, &next, replaced, &touched, &mut index);
+                    assert_eq!(actual.features, expected.features);
+                    assert_eq!(actual.variables, expected.variables);
+                    assert!(actual.variables.contains(&"hashless".to_string()));
+                    let index = index.as_ref().unwrap();
+                    let rebuilt = DatafileDependencyIndex::build(&next);
+                    assert_eq!(index.owners, rebuilt.owners);
+                    assert_eq!(index.reverse, rebuilt.reverse);
+                    assert_eq!(
+                        index.extractions - before_count,
+                        usize::from((1..=3).contains(&step))
+                    );
+                    // Compare exact affected keys for every possible seed against
+                    // a freshly extracted graph, including removed sources.
+                    for key in ["source", "alias", "other", "removed", "ignored"] {
+                        let mut features = HashSet::new();
+                        let mut variables = HashSet::from([key.to_string()]);
+                        let segments = HashSet::from([key.to_string()]);
+                        let mut expected_features = features.clone();
+                        let mut expected_variables = variables.clone();
+                        index.propagate(&mut features, &mut variables, &segments);
+                        rebuilt.propagate(
+                            &mut expected_features,
+                            &mut expected_variables,
+                            &segments,
+                        );
+                        assert_eq!(features, expected_features);
+                        assert_eq!(variables, expected_variables);
+                    }
+                    data = next;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_incoming_definitions_reset_diagnostics_but_retain_edges() {
+        for schema in ["2", "4"] {
+            for replaced in [false, true] {
+                let errors = Arc::new(AtomicU64::new(0));
+                let make = |revision: &str| {
+                    DatafileInput::Json(serde_json::json!({
+                    "schemaVersion":schema,"revision":revision,"segments":{},"variables":{},
+                    "features":{"broken":{"hash":"fixed","bucketBy":"userId","conditions":"[broken","traffic":[]}}
+                }).to_string())
+                };
+                let f = create_featurevisor(FeaturevisorOptions {
+                    on_diagnostic: Some(Arc::new({
+                        let errors = Arc::clone(&errors);
+                        move |d| {
+                            if d.code == "conditions_parse_error" {
+                                errors.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    })),
+                    log_level: Some(LogLevel::Error),
+                    ..Default::default()
+                });
+                assert!(f.set_datafile(make("initial"), replaced));
+                assert!(f.inner.lock().unwrap().dependency_index.is_none());
+                for revision in ["one", "two", "three"] {
+                    assert!(!f.is_enabled("broken", None));
+                    assert!(!f.is_enabled("broken", None));
+                    assert!(f.set_datafile(make(revision), replaced));
+                    assert_eq!(
+                        f.inner
+                            .lock()
+                            .unwrap()
+                            .dependency_index
+                            .as_ref()
+                            .unwrap()
+                            .extractions,
+                        1
+                    );
+                }
+                assert!(!f.is_enabled("broken", None));
+                assert_eq!(errors.load(Ordering::SeqCst), 4);
+                assert!(f.set_datafile(DatafileInput::Json(serde_json::json!({"schemaVersion":schema,"revision":"empty","features":{},"segments":{},"variables":{}}).to_string()), true));
+                assert!(f
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .dependency_index
+                    .as_ref()
+                    .unwrap()
+                    .owners
+                    .is_empty());
+                assert!(!f.is_enabled("broken", None));
+                assert_eq!(errors.load(Ordering::SeqCst), 4);
+                f.close();
+            }
+        }
+    }
+
+    #[test]
+    fn merge_reuses_full_incoming_maps_and_keeps_sparse_table_cloning() {
+        struct Tracked(Arc<AtomicU64>);
+        impl Clone for Tracked {
+            fn clone(&self) -> Self {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Self(Arc::clone(&self.0))
+            }
+        }
+        for touched in [0, 1, 2, 3] {
+            let copies = Arc::new(AtomicU64::new(0));
+            let previous: HashMap<_, _> = (0..3)
+                .map(|i| (i.to_string(), Tracked(Arc::clone(&copies))))
+                .collect();
+            let incoming = (0..touched)
+                .map(|i| (i.to_string(), Tracked(Arc::new(AtomicU64::new(0)))))
+                .chain([("added".into(), Tracked(Arc::new(AtomicU64::new(0))))])
+                .collect();
+            let merged = merge_entities(&previous, incoming);
+            let expected_copies = if touched + 1 < 3 { 3 } else { 3 - touched };
+            assert_eq!(copies.load(Ordering::Relaxed), expected_copies);
+            assert_eq!(merged.len(), 4);
+            assert_eq!(previous.len(), 3);
+            for (key, value) in &previous {
+                assert_eq!(
+                    Arc::ptr_eq(&value.0, &merged[key].0),
+                    key.parse::<u64>().unwrap() >= touched
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_keeps_previous_snapshot_and_uses_incoming_metadata_and_definitions() {
+        let make = |revision: &str, keys: &[&str]| {
+            let mut data = serde_json::json!({"schemaVersion":"4", "revision":revision,
+                "featurevisorVersion":revision, "segments":{}, "features":{}, "variables":{}});
+            for key in keys {
+                data["features"][key] = serde_json::json!({"hash":revision, "bucketBy":"userId", "conditions":revision, "traffic":[]});
+                data["segments"][key] = serde_json::json!({"conditions":revision});
+                data["variables"][key] = serde_json::json!({"hash":revision, "type":"object", "defaultValue":{"value":[revision]}});
+            }
+            serde_json::from_value::<DatafileContent>(data).unwrap()
+        };
+        let previous = make("before", &["retained", "updated"]);
+        let saved = previous.clone();
+        for keys in [
+            vec![],
+            vec!["added"],
+            vec!["updated"],
+            vec!["updated", "added"],
+            vec!["retained", "updated", "added"],
+        ] {
+            let incoming = make("after", &keys);
+            let mut expected = previous.clone();
+            expected.schema_version = incoming.schema_version.clone();
+            expected.revision = incoming.revision.clone();
+            expected.featurevisor_version = incoming.featurevisor_version.clone();
+            expected.features.extend(incoming.features.clone());
+            expected.segments.extend(incoming.segments.clone());
+            expected.variables.extend(incoming.variables.clone());
+            let mut merged = merge_datafile(&previous, incoming);
+            assert_eq!(merged, expected);
+            merged.features.clear();
+            merged.segments.clear();
+            merged.variables.clear();
+            assert_eq!(previous, saved);
+        }
+    }
+
+    #[test]
+    fn typed_dependency_walk_matches_serialized_selectors_without_payload_edges() {
+        let data: DatafileContent = serde_json::from_value(serde_json::json!({
+            "schemaVersion":"4", "revision":"selectors", "segments":{},
+            "features":{"owner":{
+                "bucketBy":"userId", "conditions":"{\"variable\":\"rootVariable\"}",
+                "requiredFeatures":["rootFeature", {"and":[{"or":[{"not":[{"feature":"nestedFeature", "enabled":false}]}]}]}],
+                "variablesSchema":{"value":{"type":"object", "defaultValue":{"conditions":"ignoredSchema"}}},
+                "traffic":[{"key":"rule", "percentage":100000,
+                    "conditions":{"and":["trafficSegment", {"attribute":"country", "value":{"feature":"ignoredAttribute"}}]},
+                    "segments":"legacyTrafficSegment",
+                    "variables":{"payload":{"conditions":"ignoredTraffic"}},
+                    "variableOverrides":{"value":[{"value":{"conditions":"ignoredOverrideValue"},
+                        "conditions":{"variable":"trafficVariable"}, "segments":"overrideSegment", "requiredFeatures":["overrideFeature"]}]}
+                }],
+                "force":[{"conditions":"[\"forceSegment\",{\"feature\":\"forceFeature\"}]", "segments":"legacyForceSegment", "variables":{"payload":{"conditions":"ignoredForce"}}}],
+                "variations":[{"value":"treatment", "variables":{"payload":{"conditions":"ignoredVariation"}},
+                    "variableOverrides":{"value":[{"value":null, "conditions":{"variable":"variationVariable"}, "segments":"variationSegment", "requiredFeatures":["variationFeature"]}]}
+                }]
+            }},
+            "variables":{
+                "map":{"type":"object", "conditions":"{\"variable\":\"gateVariable\"}", "requiredFeatures":["gateFeature"],
+                    "compose":[{"key":"feature", "feature":"composedFeature", "variable":"featureVariable"}, {"key":"global", "variable":"composedVariable"}],
+                    "defaultValue":{"conditions":"ignoredDefault"}, "disabledValue":{"feature":"ignoredDisabled"},
+                    "overrides":[{"value":{"conditions":"ignoredValue"}, "conditions":"overrideSegment", "segments":"legacyOverrideSegment", "requiredFeatures":[{"not":["overrideFeature"]}]}]
+                },
+                "alias":{"type":"string", "compose":"literal.source/key"},
+                "program":{"type":"object", "overrides":[{"value":null, "conditions":"ignoredShadowedOverride"}],
+                    "overrideProgram":[{"key":"step", "conditions":{"not":{"variable":"programVariable"}}, "segments":"programSegment", "requiredFeatures":["programFeature"],
+                        "operations":[{"op":"set", "value":{"feature":"ignoredOperation", "conditions":"ignoredOperation"}}], "onMatch":"end", "onMiss":"end"}]
+                },
+                "emptyProgram":{"type":"string", "overrideProgram":[], "overrides":[{"value":null, "conditions":"ignoredShadowedOverride"}]},
+                "broken":{"type":"string", "conditions":"[broken"}
+            }
+        })).unwrap();
+        for normalize in [false, true] {
+            let mut data = data.clone();
+            if normalize {
+                data.schema_version = "2".into();
+                crate::normalize::datafile(&mut data);
+            }
+            for feature in data.features.values() {
+                assert_eq!(
+                    feature_dependencies(feature),
+                    serialized_feature_dependencies(feature)
+                );
+            }
+            for variable in data.variables.values() {
+                assert_eq!(
+                    variable_dependencies(variable),
+                    serialized_variable_dependencies(variable)
+                );
+            }
+        }
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            feature_dependencies(&data.features["owner"]),
+            EntityDependencies {
+                features: strings(&[
+                    "rootFeature",
+                    "nestedFeature",
+                    "overrideFeature",
+                    "forceFeature",
+                    "variationFeature"
+                ]),
+                variables: strings(&["rootVariable", "trafficVariable", "variationVariable"]),
+                segments: strings(&[
+                    "trafficSegment",
+                    "legacyTrafficSegment",
+                    "overrideSegment",
+                    "forceSegment",
+                    "legacyForceSegment",
+                    "variationSegment"
+                ]),
+            }
+        );
+        assert_eq!(
+            variable_dependencies(&data.variables["map"]),
+            EntityDependencies {
+                features: strings(&["gateFeature", "composedFeature", "overrideFeature"]),
+                variables: strings(&["gateVariable", "composedVariable"]),
+                segments: strings(&["overrideSegment", "legacyOverrideSegment"]),
+            }
+        );
+        assert_eq!(
+            variable_dependencies(&data.variables["program"]),
+            EntityDependencies {
+                features: strings(&["programFeature"]),
+                variables: strings(&["programVariable"]),
+                segments: strings(&["programSegment"]),
+            }
+        );
+        assert_eq!(
+            variable_dependencies(&data.variables["emptyProgram"]),
+            EntityDependencies::default()
+        );
+        assert_eq!(
+            variable_dependencies(&data.variables["broken"]),
+            EntityDependencies::default()
+        );
+        assert_eq!(
+            variable_dependencies(&data.variables["alias"]).variables,
+            strings(&["literal.source/key"])
+        );
+    }
+
+    #[test]
+    fn incremental_index_extracts_only_incoming_owners() {
+        for size in [1, 64, 512] {
+            let mut data = serde_json::json!({"schemaVersion":"4","revision":"initial","features":{},"variables":{
+                "source":{"hash":"source","type":"string","defaultValue":"initial"}
+            },"segments":{}});
+            for n in 0..size {
+                let key = n.to_string();
+                data["features"][&key] = serde_json::json!({"hash":key,"bucketBy":"userId","conditions":"{\"variable\":\"source\",\"operator\":\"notNull\"}","traffic":[]});
+                data["segments"][&key] =
+                    serde_json::json!({"conditions":format!("{{\"feature\":\"{key}\"}}")});
+            }
+            let f = create_featurevisor(FeaturevisorOptions {
+                datafile: Some(DatafileInput::Json(data.to_string())),
+                log_level: Some(LogLevel::Error),
+                ..Default::default()
+            });
+            assert!(f.inner.lock().unwrap().dependency_index.is_none());
+            for n in 0..5 {
+                assert!(f.set_datafile(DatafileInput::Json(serde_json::json!({"schemaVersion":"4","revision":n.to_string(),"features":{},"segments":{},"variables":{
+                    "source":{"hash":n.to_string(),"type":"string","defaultValue":"next"}
+                }}).to_string()),false));
+                let inner = f.inner.lock().unwrap();
+                assert_eq!(
+                    inner.dependency_index.as_ref().unwrap().extractions,
+                    2 * size + 1 + n + 1
+                );
+            }
+            f.close();
+        }
+    }
+
+    #[test]
+    fn event_traversal_does_not_merge_graph_generations() {
+        let before: DatafileContent = serde_json::from_value(serde_json::json!({"schemaVersion":"4","revision":"before","segments":{
+            "oldOnly":{"conditions":{"variable":"seed","operator":"notNull"}},
+            "middle":{"conditions":"oldOnly"}},
+            "features":{"impossible":{"hash":"same","bucketBy":"userId","conditions":"*","traffic":[]}},
+            "variables":{"seed":{"hash":"old","type":"string","defaultValue":"old"}}})).unwrap();
+        let mut after = before.clone();
+        after.segments.get_mut("oldOnly").unwrap().conditions = serde_json::json!("*");
+        after.segments.get_mut("middle").unwrap().conditions = serde_json::json!("*");
+        after.features.get_mut("impossible").unwrap().conditions =
+            Some(serde_json::json!("middle"));
+        let mut index = DatafileDependencyIndex::build(&before);
+        let mut features = HashSet::new();
+        let mut variables = HashSet::from(["seed".into()]);
+        let segments = HashSet::new();
+        index.propagate(&mut features, &mut variables, &segments);
+        index = DatafileDependencyIndex::build(&after);
+        index.propagate(&mut features, &mut variables, &segments);
+        assert!(!features.contains("impossible"));
+    }
+
+    #[test]
+    fn concurrent_writers_retain_cold_slots_and_graph() {
+        let errors = Arc::new(AtomicU64::new(0));
+        let f = create_featurevisor(FeaturevisorOptions{
+            datafile:Some(DatafileInput::Json(serde_json::json!({"schemaVersion":"4","revision":"initial","segments":{},
+                "features":{"broken":{"hash":"broken","bucketBy":"userId","conditions":"[broken","traffic":[]}},"variables":{}}).to_string())),
+            log_level:Some(LogLevel::Error),
+            on_diagnostic:Some(Arc::new({
+                let errors = errors.clone();
+                move |d:&Diagnostic| {if d.code=="conditions_parse_error" {errors.fetch_add(1,Ordering::SeqCst);}}
+            })),..Default::default()});
+        let old = f.live_state();
+        let mut writers = Vec::new();
+        for n in 0..20 {
+            let f = f.clone();
+            let old = old.clone();
+            writers.push(std::thread::spawn(move || {
+                let key = n.to_string();
+                assert!(f.set_datafile(DatafileInput::Json(serde_json::json!({"schemaVersion":"4","revision":key,"segments":{},"features":{},"variables":{
+                    key.clone():{"hash":key,"type":"string","defaultValue":"value"}
+                }}).to_string()),false));
+                crate::normalize::features(&old.data.condition_cache.entities,&old.data.datafile,"broken",&|d| f.report_diagnostic(d,None));
+                assert!(!f.is_enabled("broken",None));
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(errors.load(Ordering::SeqCst), 1);
+        assert_eq!(f.get_global_variable_keys().len(), 20);
+        assert_eq!(
+            f.inner
+                .lock()
+                .unwrap()
+                .dependency_index
+                .as_ref()
+                .unwrap()
+                .owners
+                .len(),
+            21
+        );
+        f.close();
+    }
+
+    struct DropProbe {
+        instance: WeakFeaturevisor,
+        drops: Arc<AtomicU64>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if let Some(f) = self.instance.upgrade() {
+                assert!(
+                    f.inner.try_lock().is_ok(),
+                    "captured destructor held the instance lock"
+                );
+                let _ = f.get_revision();
+            }
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn close_breaks_the_top_level_diagnostic_capture_cycle() {
+        for _ in 0..100 {
+            let holder = Arc::new(Mutex::new(None::<Featurevisor>));
+            let captured = Arc::clone(&holder);
+            let f = create_featurevisor(FeaturevisorOptions {
+                on_diagnostic: Some(Arc::new(move |_| {
+                    let _ = &captured;
+                })),
+                ..Default::default()
+            });
+            *holder.lock().unwrap() = Some(f.clone());
+            let weak = Arc::downgrade(&f.inner);
+            f.close();
+            f.close();
+            drop(holder);
+            drop(f);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    struct TokenModule(Mutex<Option<crate::Unsubscribe>>);
+    impl FeaturevisorModule for TokenModule {
+        fn setup(&self, api: &ModuleApi) {
+            *self.0.lock().unwrap() = Some(api.on_diagnostic(Arc::new(|_| {}), None));
+        }
+    }
+
+    #[test]
+    fn module_cleanup_tokens_and_apis_do_not_own_the_instance() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        let weak = Arc::downgrade(&f.inner);
+        let api = f.module_api(100, None);
+        let module = Arc::new(TokenModule(Mutex::new(None)));
+        let cleanup = f.add_module(module.clone()).unwrap();
+        drop(f);
+        assert!(weak.upgrade().is_none());
+        cleanup();
+        module.0.lock().unwrap().take().unwrap()();
+        assert_eq!(api.get_revision(), EMPTY_REVISION);
+        let unsubscribe = api.on_diagnostic(Arc::new(|_| {}), None);
+        unsubscribe();
+        api.report_diagnostic(Diagnostic::new(LogLevel::Info, "after_drop", "ignored"));
+    }
+
+    #[test]
+    fn captured_subscription_values_drop_outside_the_instance_mutex() {
+        for operation in ["unsubscribe", "remove", "close"] {
+            let f = create_featurevisor(FeaturevisorOptions::default());
+            let drops = Arc::new(AtomicU64::new(0));
+            let probe = DropProbe {
+                instance: f.downgrade(),
+                drops: Arc::clone(&drops),
+            };
+            let mut unsubscribe = Some(f.subscribe_module(
+                1,
+                Arc::new(move |_| {
+                    let _ = &probe;
+                }),
+                LogLevel::Info,
+            ));
+            match operation {
+                "unsubscribe" => unsubscribe.take().unwrap()(),
+                "remove" => f.clear_module_subscriptions(1),
+                _ => f.close(),
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            if let Some(unsubscribe) = unsubscribe {
+                unsubscribe();
+            }
+        }
+    }
+
+    struct FailingClose;
+    impl FeaturevisorModule for FailingClose {
+        fn close(&self) {
+            panic!("shutdown failure");
+        }
+    }
+
+    #[test]
+    fn close_reports_module_errors_before_releasing_the_handler_and_caches() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        let drops = Arc::new(AtomicU64::new(0));
+        let probe = DropProbe {
+            instance: f.downgrade(),
+            drops: Arc::clone(&drops),
+        };
+        let codes = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&codes);
+        f.inner.lock().unwrap().on_diagnostic = Some(Arc::new(move |d| {
+            let _ = &probe;
+            observed.lock().unwrap().push(d.code.clone());
+        }));
+        let _cleanup = f.add_module(Arc::new(FailingClose));
+        let regex_cache = Arc::downgrade(&f.inner.lock().unwrap().regex_cache);
+        f.close();
+        assert!(codes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|code| code == "module_close_error"));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(regex_cache.upgrade().is_none());
+        assert!(f.inner.lock().unwrap().on_diagnostic.is_none());
+        assert!(f.inner.lock().unwrap().modules.is_empty());
+    }
+
+    #[test]
+    fn event_callbacks_drop_outside_instance_lock_and_closed_instances_reject_listeners() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        let drops = Arc::new(AtomicU64::new(0));
+        let callback = || {
+            let probe = DropProbe {
+                instance: f.downgrade(),
+                drops: Arc::clone(&drops),
+            };
+            Arc::new(move |_: &EventDetails| {
+                let _ = &probe;
+            }) as EventHandler
+        };
+        let cleanup = f.on(EventName::DatafileSet, callback());
+        f.close();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        let _ = f.on(EventName::Error, callback());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        cleanup();
+    }
+
+    struct ReentrantName(Featurevisor);
+    impl FeaturevisorModule for ReentrantName {
+        fn name(&self) -> Option<&str> {
+            assert!(self.0.inner.try_lock().is_ok());
+            let _ = self.0.get_revision();
+            Some("reentrant")
+        }
+    }
+
+    #[test]
+    fn module_names_are_read_outside_the_instance_lock() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        let cleanup = f.add_module(Arc::new(ReentrantName(f.clone()))).unwrap();
+        cleanup();
+        assert!(f.inner.lock().unwrap().modules.is_empty());
+    }
+
+    #[test]
+    fn condition_cache_lifetime_follows_datafile_snapshots() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        for replace in [false, true] {
+            let previous = f.evaluate_options(EvaluationType::Flag, "flag", None, None);
+            let cache = Arc::downgrade(&previous.data.condition_cache);
+            f.set_datafile(DatafileInput::Json("invalid".into()), replace);
+            assert!(Arc::ptr_eq(
+                &previous.data.condition_cache,
+                &f.inner.lock().unwrap().condition_cache
+            ));
+            f.set_datafile(
+                DatafileInput::Content(DatafileContent {
+                    revision: "next".into(),
+                    ..Default::default()
+                }),
+                replace,
+            );
+            assert!(!Arc::ptr_eq(
+                &previous.data.condition_cache,
+                &f.inner.lock().unwrap().condition_cache
+            ));
+            assert!(cache.upgrade().is_some());
+            drop(previous);
+            assert!(cache.upgrade().is_none());
+        }
+        let cache = Arc::downgrade(&f.inner.lock().unwrap().condition_cache);
+        f.close();
+        assert!(cache.upgrade().is_none());
     }
 }

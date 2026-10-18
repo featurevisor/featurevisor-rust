@@ -1,20 +1,201 @@
 use crate::compare_versions::compare_versions;
+#[cfg(test)]
 use crate::diagnostics::{Diagnostic, LogLevel};
 use crate::helpers::context_value;
-use crate::types::{AttributeValue, Condition, Context, Operator, Segment};
-use chrono::{DateTime, FixedOffset};
+#[cfg(test)]
+use crate::types::Condition;
+use crate::types::{AttributeValue, Context, Operator};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike};
 use regex::Regex;
+#[cfg(test)]
+use serde::Deserialize;
 use serde_json::Value as JsonValue;
+#[cfg(test)]
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::OnceLock;
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::{Arc, RwLock};
+use std::sync::{Mutex, OnceLock};
+
+/// Normalized entities belong to an immutable datafile snapshot. Partial updates
+/// retain definitions which were not supplied again.
+#[derive(Default)]
+pub(crate) struct ConditionCache {
+    #[cfg(test)]
+    parsed: RwLock<HashMap<String, Arc<Result<Condition, String>>>>,
+    pub(crate) entities: Mutex<crate::normalize::EntityCache>,
+}
+
+impl ConditionCache {
+    pub(crate) fn partial(
+        &self,
+        incoming: &crate::types::DatafileContent,
+        previous: &crate::types::DatafileContent,
+    ) -> Self {
+        let mut previous_entities = self.entities.lock().unwrap_or_else(|e| e.into_inner());
+        // Cold retained definitions share their eventual normalization too.
+        previous_entities.seed(previous);
+        let mut entities = previous_entities.clone();
+        entities.retain(incoming);
+        Self {
+            #[cfg(test)]
+            parsed: RwLock::default(),
+            entities: Mutex::new(entities),
+        }
+    }
+    #[cfg(test)]
+    fn get(&self, value: &str) -> Arc<Result<Condition, String>> {
+        if let Some(parsed) = self
+            .parsed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(value)
+        {
+            return Arc::clone(parsed);
+        }
+        let parsed = Arc::new(parse_condition(&JsonValue::String(value.to_string())));
+        Arc::clone(
+            self.parsed
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(value.to_string())
+                .or_insert(parsed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matches(
+        &self,
+        value: &JsonValue,
+        context: &Context,
+        get_regex: &RegexGetter<'_>,
+        report: &dyn Fn(Diagnostic),
+    ) -> bool {
+        if let Some(value) = value.as_str() {
+            if value == "*" {
+                return true;
+            }
+            let parsed = self.get(value);
+            return self.match_result(parsed.as_ref(), context, get_regex, report);
+        }
+        self.match_result(&parse_condition(value), context, get_regex, report)
+    }
+
+    #[cfg(test)]
+    fn match_result(
+        &self,
+        parsed: &Result<Condition, String>,
+        context: &Context,
+        get_regex: &RegexGetter<'_>,
+        report: &dyn Fn(Diagnostic),
+    ) -> bool {
+        match parsed {
+            Ok(condition) => self.match_condition(condition, context, get_regex, report),
+            Err(error) => {
+                let mut diagnostic = Diagnostic::new(
+                    LogLevel::Error,
+                    "conditions_parse_error",
+                    "Error parsing conditions",
+                );
+                diagnostic.original_error = Some(error.clone());
+                report(diagnostic);
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn match_condition(
+        &self,
+        condition: &Condition,
+        context: &Context,
+        get_regex: &RegexGetter<'_>,
+        report: &dyn Fn(Diagnostic),
+    ) -> bool {
+        let matches = |item: &Condition| match item {
+            // Child expressions may themselves be stringified. Preserve the
+            // same decoding boundary without serializing typed groups again.
+            Condition::String(value) => self.matches(
+                &JsonValue::String(value.clone()),
+                context,
+                get_regex,
+                report,
+            ),
+            _ => self.match_condition(item, context, get_regex, report),
+        };
+        match condition {
+            Condition::Variable(_) | Condition::Feature(_) => false,
+            Condition::String(value) => value == "*",
+            Condition::Plain(condition) => {
+                match condition_is_matched(condition, context, get_regex) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let mut diagnostic =
+                            Diagnostic::new(LogLevel::Warn, "condition_match_error", error.clone());
+                        diagnostic.original_error = Some(error);
+                        report(diagnostic);
+                        false
+                    }
+                }
+            }
+            Condition::And(value) => value.and.iter().all(matches),
+            Condition::Or(value) => value.or.iter().any(matches),
+            Condition::Not(value) => !value.not.is_empty() && !value.not.iter().all(matches),
+            Condition::List(values) => values.iter().all(matches),
+        }
+    }
+}
 
 pub(crate) type RegexGetter<'a> = dyn Fn(&str, &str) -> Result<Regex, String> + 'a;
+
+pub(crate) fn normalize_portable_regex(pattern: &str) -> String {
+    let mut output = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    let mut in_class = false;
+    while let Some(current) = chars.next() {
+        if current == '\\' {
+            if let Some(code) = chars.next() {
+                let replacement = match (in_class, code) {
+                    (true, 'd') => Some("0-9"),
+                    (true, 'D') => Some(r"\x{0}-\x{2F}\x{3A}-\x{10FFFF}"),
+                    (true, 'w') => Some("A-Za-z0-9_"),
+                    (true, 'W') => {
+                        Some(r"\x{0}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{5E}\x{60}\x{7B}-\x{10FFFF}")
+                    }
+                    (false, 'd') => Some("[0-9]"),
+                    (false, 'D') => Some("[^0-9]"),
+                    (false, 'w') => Some("(?-i:[A-Za-z0-9_])"),
+                    (false, 'W') => Some("(?-i:[^A-Za-z0-9_])"),
+                    _ => None,
+                };
+                if let Some(value) = replacement {
+                    output.push_str(value);
+                } else {
+                    output.push('\\');
+                    output.push(code);
+                }
+            } else {
+                output.push('\\');
+            }
+            continue;
+        }
+        if current == '[' && !in_class {
+            in_class = true;
+        } else if current == ']' && in_class {
+            in_class = false;
+        }
+        output.push(current);
+    }
+    output
+}
 
 static ISO_DATE_REGEX: OnceLock<Regex> = OnceLock::new();
 
 fn iso_date_regex() -> &'static Regex {
     ISO_DATE_REGEX.get_or_init(|| {
-        Regex::new(r"T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+\-]\d{2}:\d{2})$")
+        Regex::new(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})\z")
             .expect("valid ISO date regex")
     })
 }
@@ -23,7 +204,32 @@ fn parse_date(value: &str) -> Option<DateTime<FixedOffset>> {
     if !iso_date_regex().is_match(value) {
         return None;
     }
-    DateTime::parse_from_rfc3339(value).ok()
+    if &value[..4] == "0000" {
+        return None;
+    }
+    if &value[11..13] > "23" || &value[14..16] > "59" || &value[17..19] > "59" {
+        return None;
+    }
+    if !value.ends_with('Z') {
+        let hour = value[value.len() - 5..value.len() - 3].parse::<u8>().ok()?;
+        let minute = value[value.len() - 2..].parse::<u8>().ok()?;
+        if hour > 14 || minute > 59 || (hour == 14 && minute != 0) {
+            return None;
+        }
+    }
+    normalized_date(DateTime::parse_from_rfc3339(value).ok()?)
+}
+
+fn normalized_date(parsed: DateTime<FixedOffset>) -> Option<DateTime<FixedOffset>> {
+    let utc = parsed.naive_utc();
+    if !(1..=9999).contains(&parsed.year())
+        || !(1..=9999).contains(&utc.year())
+        || parsed.offset().local_minus_utc().abs() > 14 * 3600
+        || parsed.nanosecond() >= 1_000_000_000
+    {
+        return None;
+    }
+    parsed.with_nanosecond((parsed.nanosecond() / 1_000_000) * 1_000_000)
 }
 
 fn primitive(value: &AttributeValue) -> Option<JsonValue> {
@@ -53,17 +259,34 @@ fn json_string(value: &JsonValue) -> Option<&str> {
     value.as_str()
 }
 
-fn condition_is_matched(
+pub(crate) fn condition_is_matched(
     condition: &crate::types::PlainCondition,
     context: &Context,
     get_regex: &RegexGetter<'_>,
 ) -> Result<bool, String> {
     let context_value = context_value(context, &condition.attribute);
     let operator = &condition.operator;
+    if matches!(operator, Operator::Empty | Operator::NotEmpty) {
+        let is_empty = match context_value {
+            Some(AttributeValue::String(value)) => Some(value.is_empty()),
+            Some(AttributeValue::Array(value)) => Some(value.is_empty()),
+            Some(AttributeValue::Object(value)) => Some(value.is_empty()),
+            _ => None,
+        };
+        return Ok(match (operator, is_empty) {
+            (Operator::Empty, Some(is_empty)) => is_empty,
+            (Operator::NotEmpty, Some(is_empty)) => !is_empty,
+            _ => false,
+        });
+    }
     if condition.value.is_none() {
         return Ok(match operator {
             Operator::Exists => context_value.is_some(),
             Operator::NotExists => context_value.is_none(),
+            Operator::IsNull => matches!(context_value, Some(AttributeValue::Null)),
+            Operator::NotNull => {
+                matches!(context_value, Some(value) if !matches!(value, AttributeValue::Null))
+            }
             _ => false,
         });
     }
@@ -76,7 +299,7 @@ fn condition_is_matched(
         Operator::NotEquals => context_value.map(|v| !js_equals(v, value)).unwrap_or(true),
         Operator::Before | Operator::After => {
             let left = context_value.and_then(|v| match v {
-                AttributeValue::Date(date) => Some(*date),
+                AttributeValue::Date(date) => normalized_date(*date),
                 AttributeValue::String(value) => parse_date(value),
                 _ => None,
             });
@@ -184,6 +407,11 @@ fn condition_is_matched(
         }
         Operator::Exists => context_value.is_some(),
         Operator::NotExists => context_value.is_none(),
+        Operator::IsNull => matches!(context_value, Some(AttributeValue::Null)),
+        Operator::NotNull => {
+            matches!(context_value, Some(value) if !matches!(value, AttributeValue::Null))
+        }
+        Operator::Empty | Operator::NotEmpty => unreachable!(),
         Operator::Includes | Operator::NotIncludes => {
             let Some(AttributeValue::Array(values)) = context_value else {
                 return Ok(false);
@@ -195,11 +423,33 @@ fn condition_is_matched(
                 !matches
             }
         }
+        Operator::IncludesAny | Operator::NotIncludesAny => {
+            let (Some(AttributeValue::Array(actual)), Some(candidates)) =
+                (context_value, value.as_array())
+            else {
+                return Ok(false);
+            };
+            if candidates
+                .iter()
+                .any(|item| item.is_array() || item.is_object())
+            {
+                return Ok(false);
+            }
+            let found = candidates
+                .iter()
+                .any(|candidate| actual.iter().any(|item| js_equals(item, candidate)));
+            if matches!(operator, Operator::IncludesAny) {
+                found
+            } else {
+                !found
+            }
+        }
         Operator::Unknown(_) => false,
     };
     Ok(result)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_condition(value: &JsonValue) -> Result<Condition, String> {
     if let JsonValue::String(value) = value {
         if value == "*" {
@@ -208,133 +458,238 @@ pub(crate) fn parse_condition(value: &JsonValue) -> Result<Condition, String> {
         let decoded: JsonValue = serde_json::from_str(value).map_err(|e| e.to_string())?;
         return serde_json::from_value(decoded).map_err(|e| e.to_string());
     }
-    serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+    Condition::deserialize(value).map_err(|e| e.to_string())
 }
 
-pub(crate) fn all_conditions_are_matched(
-    value: &JsonValue,
-    context: &Context,
-    get_regex: &RegexGetter<'_>,
-    report: &dyn Fn(Diagnostic),
-) -> bool {
-    let condition = match parse_condition(value) {
-        Ok(value) => value,
-        Err(error) => {
-            let mut diagnostic = Diagnostic::new(
-                LogLevel::Error,
-                "conditions_parse_error",
-                "Error parsing conditions",
-            );
-            diagnostic.original_error = Some(error);
-            report(diagnostic);
-            return false;
-        }
-    };
-    match condition {
-        Condition::String(value) => value == "*",
-        Condition::Plain(condition) => match condition_is_matched(&condition, context, get_regex) {
-            Ok(value) => value,
-            Err(error) => {
-                let mut diagnostic =
-                    Diagnostic::new(LogLevel::Warn, "condition_match_error", error.clone());
-                diagnostic.original_error = Some(error);
-                report(diagnostic);
-                false
-            }
-        },
-        Condition::And(value) => value.and.iter().all(|item| {
-            all_conditions_are_matched(
-                &serde_json::to_value(item).unwrap_or(JsonValue::Null),
-                context,
-                get_regex,
-                report,
-            )
-        }),
-        Condition::Or(value) => value.or.iter().any(|item| {
-            all_conditions_are_matched(
-                &serde_json::to_value(item).unwrap_or(JsonValue::Null),
-                context,
-                get_regex,
-                report,
-            )
-        }),
-        Condition::Not(value) => {
-            !value.not.is_empty()
-                && !value.not.iter().all(|item| {
-                    all_conditions_are_matched(
-                        &serde_json::to_value(item).unwrap_or(JsonValue::Null),
-                        context,
-                        get_regex,
-                        report,
-                    )
-                })
-        }
-        Condition::List(values) => values.iter().all(|item| {
-            all_conditions_are_matched(
-                &serde_json::to_value(item).unwrap_or(JsonValue::Null),
-                context,
-                get_regex,
-                report,
-            )
-        }),
-    }
-}
-
-pub(crate) fn parse_segments(value: &JsonValue) -> Result<JsonValue, String> {
-    if let JsonValue::String(value) = value {
-        if value == "*" {
-            return Ok(JsonValue::String(value.clone()));
-        }
-        if value.starts_with('{') || value.starts_with('[') {
-            return serde_json::from_str(value).map_err(|e| e.to_string());
+#[cfg(test)]
+pub(crate) fn parse_segments(value: &JsonValue) -> Result<Cow<'_, JsonValue>, String> {
+    if let JsonValue::String(encoded) = value {
+        if encoded.starts_with('{') || encoded.starts_with('[') {
+            return serde_json::from_str(encoded)
+                .map(Cow::Owned)
+                .map_err(|e| e.to_string());
         }
     }
-    Ok(value.clone())
+    Ok(Cow::Borrowed(value))
 }
 
+#[cfg(test)]
 pub(crate) fn all_segments_are_matched(
     value: &JsonValue,
-    context: &Context,
-    get_segment: &dyn Fn(&str) -> Option<Segment>,
-    get_regex: &RegexGetter<'_>,
-    report: &dyn Fn(Diagnostic),
+    match_segment: &dyn Fn(&str) -> bool,
 ) -> bool {
     let value = match parse_segments(value) {
         Ok(value) => value,
         Err(_) => return false,
     };
-    if value == JsonValue::String("*".to_string()) {
+    if value.as_str() == Some("*") {
         return true;
     }
     if let Some(key) = value.as_str() {
-        return get_segment(key)
-            .map(|segment| {
-                all_conditions_are_matched(&segment.conditions, context, get_regex, report)
-            })
-            .unwrap_or(false);
+        return match_segment(key);
     }
     if let Some(values) = value.as_array() {
         return values
             .iter()
-            .all(|item| all_segments_are_matched(item, context, get_segment, get_regex, report));
+            .all(|item| all_segments_are_matched(item, match_segment));
     }
     if let Some(object) = value.as_object() {
         if let Some(values) = object.get("and").and_then(JsonValue::as_array) {
-            return values.iter().all(|item| {
-                all_segments_are_matched(item, context, get_segment, get_regex, report)
-            });
+            return values
+                .iter()
+                .all(|item| all_segments_are_matched(item, match_segment));
         }
         if let Some(values) = object.get("or").and_then(JsonValue::as_array) {
-            return values.iter().any(|item| {
-                all_segments_are_matched(item, context, get_segment, get_regex, report)
-            });
+            return values
+                .iter()
+                .any(|item| all_segments_are_matched(item, match_segment));
         }
         if let Some(values) = object.get("not").and_then(JsonValue::as_array) {
             return !values.is_empty()
-                && !values.iter().all(|item| {
-                    all_segments_are_matched(item, context, get_segment, get_regex, report)
-                });
+                && !values
+                    .iter()
+                    .all(|item| all_segments_are_matched(item, match_segment));
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[test]
+    fn parsed_conditions_and_failures_are_shared_but_results_are_not() {
+        let cache = ConditionCache::default();
+        let source =
+            json!({"attribute": "country", "operator": "equals", "value": "nl"}).to_string();
+        assert!(Arc::ptr_eq(&cache.get(&source), &cache.get(&source)));
+        assert!(Arc::ptr_eq(&cache.get("bad JSON"), &cache.get("bad JSON")));
+        let regex = |_: &str, _: &str| unreachable!();
+        let errors = Mutex::new(Vec::new());
+        let report = |d: Diagnostic| {
+            // Read the cache again to catch a lock held across a callback.
+            assert!(cache.get("bad JSON").is_err());
+            errors.lock().unwrap().push(d);
+        };
+        for _ in 0..3 {
+            for (country, expected) in [("nl", true), ("de", false)] {
+                let context = [("country".to_string(), country.into())]
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    cache.matches(&json!(source), &context, &regex, &report),
+                    expected
+                );
+            }
+            assert!(!cache.matches(&json!("bad JSON"), &Context::new(), &regex, &report));
+        }
+        assert_eq!(errors.lock().unwrap().len(), 3);
+        assert_eq!(cache.parsed.read().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn nested_typed_and_stringified_conditions_keep_short_circuit_semantics() {
+        let cache = ConditionCache::default();
+        let context = [("country".to_string(), "nl".into())].into_iter().collect();
+        let regex = |_: &str, _: &str| unreachable!();
+        let report = |_: Diagnostic| panic!("unreachable expressions must not be evaluated");
+        let leaf = json!({"attribute": "country", "operator": "equals", "value": "nl"});
+        let expr = json!({"and": [leaf.to_string(), {"or": ["*", "bad JSON"]}, {"not": [leaf, {"not": ["*"]}]}]});
+        for value in [expr.clone(), json!(expr.to_string())] {
+            assert!(cache.matches(&value, &context, &regex, &report));
+        }
+        assert!(!cache.matches(&json!({"not": []}), &context, &regex, &report));
+    }
+
+    #[test]
+    fn segment_trees_borrow_plain_values_and_decode_only_strings() {
+        let plain = json!({"and": ["a", {"or": ["b", "c"]}]});
+        assert!(matches!(parse_segments(&plain).unwrap(), Cow::Borrowed(_)));
+        let encoded = json!(plain.to_string());
+        assert!(matches!(parse_segments(&encoded).unwrap(), Cow::Owned(_)));
+        for value in [&plain, &encoded] {
+            assert!(all_segments_are_matched(value, &|key| key == "a" || key == "c"));
+            assert!(!all_segments_are_matched(value, &|_| false));
+        }
+    }
+
+    #[test]
+    fn host_dates_floor_pre_epoch_milliseconds_and_bound_offsets() {
+        let host = DateTime::parse_from_rfc3339("1969-12-31T23:59:59.9995Z").unwrap();
+        let parsed = normalized_date(host).unwrap();
+        assert_eq!(parsed.timestamp_millis(), -1);
+        assert_eq!(parsed.nanosecond(), 999_000_000);
+        let wide = DateTime::parse_from_rfc3339("2024-01-01T15:00:00+15:00").unwrap();
+        assert!(normalized_date(wide).is_none());
+        assert!(parse_date("2024-01-01T15:00:00+15:00").is_none());
+    }
+
+    #[test]
+    fn native_timestamp_comparisons_and_bounds() {
+        let cache = ConditionCache::default();
+        let regex = |_: &str, _: &str| unreachable!();
+        let report = |_: Diagnostic| panic!("dates must not produce diagnostics");
+        let matches = |actual: AttributeValue, op: &str, expected: &str| {
+            let context = [("date".to_string(), actual)].into_iter().collect();
+            cache.matches(
+                &json!({"attribute": "date", "operator": op, "value": expected}),
+                &context,
+                &regex,
+                &report,
+            )
+        };
+        for stamp in ["2026-01-01T00:00:00Z", "1969-12-31T23:59:59.999Z"] {
+            let boundary = DateTime::parse_from_rfc3339(stamp).unwrap();
+            for seconds in [-50400, 0, 50400] {
+                let host = (boundary + chrono::Duration::nanoseconds(999_999))
+                    .with_timezone(&FixedOffset::east_opt(seconds).unwrap());
+                for op in ["before", "after"] {
+                    assert!(!matches(AttributeValue::Date(host), op, stamp));
+                    assert_eq!(
+                        matches(
+                            AttributeValue::Date(host),
+                            op,
+                            &(boundary + chrono::Duration::milliseconds(1)).to_rfc3339()
+                        ),
+                        op == "before"
+                    );
+                    assert_eq!(
+                        matches(
+                            AttributeValue::Date(host),
+                            op,
+                            &(boundary - chrono::Duration::milliseconds(1)).to_rfc3339()
+                        ),
+                        op == "after"
+                    );
+                }
+            }
+        }
+        for (stamp, op) in [
+            ("0001-01-01T00:00:00Z", "before"),
+            ("9999-12-31T23:59:59.999999999Z", "after"),
+        ] {
+            assert!(matches(
+                AttributeValue::Date(DateTime::parse_from_rfc3339(stamp).unwrap()),
+                op,
+                "2026-01-01T00:00:00Z"
+            ));
+        }
+        for stamp in [
+            "0000-12-31T23:00:00-01:00",
+            "0001-01-01T00:00:00+01:00",
+            "9999-12-31T23:59:59-01:00",
+            "2026-01-01T00:00:00+14:01",
+            "2026-01-01T00:00:00-15:00",
+            "2016-12-31T23:59:60Z",
+        ] {
+            let host = DateTime::parse_from_rfc3339(stamp).unwrap();
+            for op in ["before", "after"] {
+                assert!(!matches(
+                    AttributeValue::Date(host),
+                    op,
+                    "2026-01-01T00:00:00Z"
+                ));
+                assert!(!matches(
+                    AttributeValue::Date(
+                        DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap()
+                    ),
+                    op,
+                    stamp
+                ));
+            }
+        }
+        let utc_valid_local_invalid = DateTime::parse_from_rfc3339("9999-12-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&FixedOffset::east_opt(3600).unwrap());
+        for op in ["before", "after"] {
+            assert!(!matches(
+                AttributeValue::Date(utc_valid_local_invalid),
+                op,
+                "2026-01-01T00:00:00Z"
+            ));
+            for actual in [
+                AttributeValue::Null,
+                AttributeValue::Integer(1767225600000),
+                AttributeValue::String("2026-01-01".into()),
+                AttributeValue::String("2026-01-01T00:00:00".into()),
+            ] {
+                assert!(!matches(actual, op, "2026-01-01T00:00:00Z"));
+            }
+        }
+    }
+
+    #[test]
+    fn string_dates_truncate_up_to_nine_fractional_digits() {
+        for digits in ["1239", "123999", "1239999", "123999999"] {
+            let date = parse_date(&format!("2024-01-01T00:00:00.{digits}Z")).unwrap();
+            assert_eq!(date.nanosecond(), 123_000_000);
+        }
+        assert!(parse_date("2024-01-01T00:00:00.1239999999Z").is_none());
+        let before_epoch = parse_date("1969-12-31T23:59:59.999999999Z").unwrap();
+        assert_eq!(before_epoch.timestamp_millis(), -1);
+        assert_eq!(before_epoch.nanosecond(), 999_000_000);
+    }
 }

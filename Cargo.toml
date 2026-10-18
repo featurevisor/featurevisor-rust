@@ -1,6 +1,6 @@
 [package]
 name = "featurevisor"
-version = "1.2.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.74.0"
 description = "Featurevisor SDK for Rust: feature flags, experiments, and remote configuration"
@@ -12,7 +12,7 @@ repository = "https://github.com/featurevisor/featurevisor-rust"
 authors = ["Fahad Heylaal"]
 keywords = ["feature-flags", "featurevisor", "experimentation", "ab-testing", "remote-config"]
 categories = ["config", "development-tools"]
-exclude = ["/.github", "/Makefile", "/monorepo", "/example-1", "/featurevisor", "/openfeature"]
+exclude = ["/.github", "/Makefile", "/monorepo", "/example-1", "/featurevisor", "/openfeature", "/tests", "/conformance", "/specs", "/scripts"]
 
 [workspace]
 members = ["openfeature"]
@@ -26,6 +26,7 @@ cli = ["dep:clap", "dep:uuid"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
+stacker = "0.1.24"
 chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
 clap = { version = "4.5", features = ["derive"], optional = true }
 uuid = { version = "1.18", features = ["v4"], optional = true }
@@ -34,3 +35,8 @@ uuid = { version = "1.18", features = ["v4"], optional = true }
 name = "featurevisor"
 path = "src/bin/featurevisor.rs"
 required-features = ["cli"]
+
+[profile.dependency-abort]
+# Used only by this repository's dependency smoke subprocess tests.
+inherits = "dev"
+panic = "abort"

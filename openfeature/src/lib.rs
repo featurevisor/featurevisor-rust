@@ -25,7 +25,9 @@ use featurevisor::{
     EvaluationReason as FeaturevisorReason, EventDetails, EventName, Featurevisor,
     FeaturevisorOptions, Unsubscribe, VariableValue,
 };
-use open_feature::provider::{FeatureProvider, ProviderMetadata, ResolutionDetails};
+use open_feature::provider::{
+    FeatureProvider, ProviderMetadata, ProviderStatus, ResolutionDetails,
+};
 use open_feature::{
     async_trait, EvaluationContext, EvaluationContextFieldValue, EvaluationError,
     EvaluationErrorCode, EvaluationReason, EvaluationResult, FlagMetadata, StructValue, Value,
@@ -191,7 +193,8 @@ impl FeaturevisorProvider {
 
         let context = featurevisor_context(context, &self.targeting_key_field)?;
         let (feature_key, selector) = split_key(flag_key, &self.key_separator);
-        let evaluation = if feature_key == self.global_variable_prefix && selector.is_some() {
+        let global = feature_key == self.global_variable_prefix && selector.is_some();
+        let evaluation = if global {
             self.featurevisor.evaluate_global_variable(
                 selector.unwrap_or_default(),
                 Some(&context),
@@ -199,7 +202,7 @@ impl FeaturevisorProvider {
             )
         } else if selector.is_none() {
             self.featurevisor.evaluate_flag(feature_key, Some(&context))
-        } else if selector == Some(self.variation_key.as_str()) {
+        } else if !global && selector == Some(self.variation_key.as_str()) {
             self.featurevisor
                 .evaluate_variation(feature_key, Some(&context), None)
         } else {
@@ -217,7 +220,7 @@ impl FeaturevisorProvider {
 
         let value = if selector.is_none() {
             evaluation.enabled.map(ResolvedValue::Bool)
-        } else if selector == Some(self.variation_key.as_str()) {
+        } else if !global && selector == Some(self.variation_key.as_str()) {
             evaluation
                 .variation_value
                 .clone()
@@ -268,6 +271,13 @@ impl Drop for FeaturevisorProvider {
 
 #[async_trait]
 impl FeatureProvider for FeaturevisorProvider {
+    fn status(&self) -> ProviderStatus {
+        match self.datafile_error.lock() {
+            Ok(error) if error.is_none() => ProviderStatus::Ready,
+            _ => ProviderStatus::Error,
+        }
+    }
+
     fn metadata(&self) -> &ProviderMetadata {
         &self.metadata
     }
@@ -418,6 +428,13 @@ fn split_key<'a>(key: &'a str, separator: &str) -> (&'a str, Option<&'a str>) {
 }
 
 fn variable_type(evaluation: &Evaluation) -> Option<&str> {
+    if evaluation
+        .variable
+        .as_ref()
+        .is_some_and(|v| v.compose.is_some())
+    {
+        return None;
+    }
     evaluation
         .variable_schema
         .as_ref()
@@ -488,17 +505,17 @@ fn reason_for(reason: FeaturevisorReason) -> EvaluationReason {
         | FeaturevisorReason::VariableNotFound
         | FeaturevisorReason::NoVariations
         | FeaturevisorReason::Error => EvaluationReason::Error,
-        FeaturevisorReason::Required
-        | FeaturevisorReason::Forced
+        FeaturevisorReason::Forced
         | FeaturevisorReason::Sticky
         | FeaturevisorReason::Rule
         | FeaturevisorReason::VariableOverrideVariation
         | FeaturevisorReason::VariableOverrideRule => EvaluationReason::TargetingMatch,
+        FeaturevisorReason::VariableComposed => EvaluationReason::TargetingMatch,
         FeaturevisorReason::Allocated => EvaluationReason::Split,
         FeaturevisorReason::Disabled
         | FeaturevisorReason::VariationDisabled
         | FeaturevisorReason::VariableDisabled
-        | FeaturevisorReason::RequiredFeaturesUnmet => EvaluationReason::Disabled,
+        | FeaturevisorReason::ConditionsUnmet => EvaluationReason::Disabled,
         _ => EvaluationReason::Default,
     }
 }
@@ -658,12 +675,12 @@ mod tests {
     #[test]
     fn maps_every_current_featurevisor_reason() {
         for reason in [
-            FeaturevisorReason::Required,
             FeaturevisorReason::Forced,
             FeaturevisorReason::Sticky,
             FeaturevisorReason::Rule,
             FeaturevisorReason::VariableOverrideVariation,
             FeaturevisorReason::VariableOverrideRule,
+            FeaturevisorReason::VariableComposed,
         ] {
             assert_eq!(reason_for(reason), EvaluationReason::TargetingMatch);
         }
@@ -677,7 +694,7 @@ mod tests {
             FeaturevisorReason::Disabled,
             FeaturevisorReason::VariationDisabled,
             FeaturevisorReason::VariableDisabled,
-            FeaturevisorReason::RequiredFeaturesUnmet,
+            FeaturevisorReason::ConditionsUnmet,
         ] {
             assert_eq!(reason_for(reason), EvaluationReason::Disabled);
         }
@@ -692,7 +709,6 @@ mod tests {
         }
 
         for reason in [
-            FeaturevisorReason::OutOfRange,
             FeaturevisorReason::NoMatch,
             FeaturevisorReason::VariableDefault,
         ] {

@@ -21,14 +21,6 @@ struct PhaseModule {
 }
 
 impl FeaturevisorModule for PhaseModule {
-    fn before(&self, options: EvaluateOptions) -> EvaluateOptions {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("before:{}", self.name));
-        options
-    }
-
     fn before_evaluation(&self, options: EvaluateOptions) -> EvaluateOptions {
         self.events
             .lock()
@@ -42,14 +34,6 @@ impl FeaturevisorModule for PhaseModule {
             .lock()
             .unwrap()
             .push(format!("afterEvaluation:{}", self.name));
-        evaluation
-    }
-
-    fn after(&self, evaluation: Evaluation, _options: &EvaluateOptions) -> Evaluation {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("after:{}", self.name));
         evaluation
     }
 }
@@ -102,7 +86,7 @@ impl FeaturevisorModule for TestModule {
             .unwrap()
             .push(format!("setup:{}", api.get_revision()));
     }
-    fn before(&self, mut options: EvaluateOptions) -> EvaluateOptions {
+    fn before_evaluation(&self, mut options: EvaluateOptions) -> EvaluateOptions {
         options.context.insert(
             "module".to_string(),
             featurevisor::AttributeValue::from("yes"),
@@ -115,7 +99,7 @@ impl FeaturevisorModule for TestModule {
     fn bucket_value(&self, options: ConfigureBucketValueOptions) -> u32 {
         options.bucket_value
     }
-    fn after(&self, evaluation: Evaluation, _options: &EvaluateOptions) -> Evaluation {
+    fn after_evaluation(&self, evaluation: Evaluation, _options: &EvaluateOptions) -> Evaluation {
         self.events.lock().unwrap().push("after".to_string());
         evaluation
     }
@@ -172,14 +156,10 @@ fn module_phases_follow_the_canonical_order() {
     assert_eq!(
         *events.lock().unwrap(),
         vec![
-            "before:first",
-            "before:second",
             "beforeEvaluation:first",
             "beforeEvaluation:second",
             "afterEvaluation:first",
             "afterEvaluation:second",
-            "after:first",
-            "after:second",
         ]
     );
 }

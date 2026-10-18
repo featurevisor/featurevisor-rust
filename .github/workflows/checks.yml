@@ -28,9 +28,16 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
       - name: Build
+        # Keep transitive compatibility constraints out of the library manifest.
+        if: matrix.rust != '1.74.0'
         run: cargo build -p featurevisor --all-features
+      - name: Build on the minimum compiler
+        if: matrix.rust == '1.74.0'
+        run: |
+          cargo update -p psm --precise 0.1.26
+          cargo build --locked -p featurevisor --all-features
       - name: Test
-        run: cargo test -p featurevisor --all-features
+        run: cargo test --locked -p featurevisor --all-features
       - name: Format and lint
         if: matrix.rust == 'stable'
         run: |
@@ -53,14 +60,34 @@ jobs:
           toolchain: ${{ matrix.rust }}
       - name: Build and test provider
         run: |
-          cargo build -p featurevisor-openfeature
-          cargo test -p featurevisor-openfeature
+          cargo build --locked -p featurevisor-openfeature
+          cargo test --locked -p featurevisor-openfeature
       - name: Format, lint, and document
         if: matrix.rust == 'stable'
         run: |
           cargo fmt --all -- --check
           cargo clippy -p featurevisor-openfeature --all-targets -- -D warnings
           cargo doc -p featurevisor-openfeature --no-deps
+
+  dependency-errors:
+    name: Silent dependency errors and callback thread affinity
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check unwind and abort profile subprocesses
+        run: cargo test --locked -p featurevisor --test dependency_failures
+
+  consumer:
+    name: Consumer with current stacker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve and build outside the repository workspace
+        run: bash scripts/check-stacker-consumer.sh
 
   example:
     name: Featurevisor example 1
@@ -78,7 +105,7 @@ jobs:
         run: |
           mkdir example-1
           cd example-1
-          npx --yes @featurevisor/cli@3 init --example=1
+          npx --yes @featurevisor/cli@latest init --example=1
           npm install
           npx featurevisor build
           npx featurevisor test --onlyFailures

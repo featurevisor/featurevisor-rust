@@ -1,7 +1,7 @@
 use featurevisor::{
     create_featurevisor, AttributeValue, ConfigureBucketValueOptions, Context, DatafileInput,
     Diagnostic, EventDetails, EventName, FeaturevisorModule, FeaturevisorOptions, LogLevel,
-    ModuleApi,
+    ModuleApi, StickyFeatures, StickyVariables, VariableValue,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -66,7 +66,7 @@ fn condition_feature(condition: Value) -> featurevisor::DatafileContent {
 #[test]
 fn fixture_version_and_every_section_are_present() {
     let fixture: Value = serde_json::from_str(include_str!("../conformance/sdk-v3.json")).unwrap();
-    assert_eq!(fixture["version"], 6);
+    assert_eq!(fixture["version"], 15);
     for section in [
         "bucketing",
         "regularExpressions",
@@ -74,6 +74,8 @@ fn fixture_version_and_every_section_are_present() {
         "datafile",
         "globalVariables",
         "requiredFeatures",
+        "requiredFeatureGroups",
+        "requiredVariables",
         "diagnostics",
         "numericBucketKeys",
         "portableConditions",
@@ -88,7 +90,10 @@ fn fixture_version_and_every_section_are_present() {
             "missing conformance section {section}"
         );
     }
-    for case in fixture["conditionCases"].as_array().unwrap() {
+    let condition_cases = fixture["conditionCases"].as_array().unwrap();
+    assert!(!condition_cases.is_empty());
+    let mut executed = 0;
+    for case in condition_cases {
         let datafile = feature(json!("segment"), case["condition"].clone());
         let context: Context = case["context"]
             .as_object()
@@ -106,7 +111,382 @@ fn fixture_version_and_every_section_are_present() {
             "{}",
             case["name"]
         );
+        executed += 1;
     }
+    assert_eq!(executed, condition_cases.len());
+}
+
+#[test]
+fn portable_v4_cases_run_twice_through_getter_and_detailed_evaluation() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../conformance/sdk-v4-cases.json")).unwrap();
+    assert_eq!(fixture["version"], 1);
+    let cases = fixture["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    let mut executed = 0;
+    for case in cases {
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(
+                serde_json::to_string(&case["datafile"]).unwrap(),
+            )),
+            ..Default::default()
+        });
+        let context: Context = case["context"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), AttributeValue::from_json(value.clone())))
+            .collect();
+        let original_context = context.clone();
+        for pass in 1..=2 {
+            let getter = f
+                .get_global_variable("subject", Some(&context), None)
+                .map(|value| value.to_json())
+                .unwrap_or(Value::Null);
+            assert_eq!(
+                getter, case["expected"]["value"],
+                "{} pass {pass} getter",
+                case["name"]
+            );
+            let evaluation = f.evaluate_global_variable("subject", Some(&context), None);
+            let detail_value = evaluation
+                .variable_value
+                .as_ref()
+                .map(VariableValue::to_json)
+                .unwrap_or(Value::Null);
+            assert_eq!(
+                detail_value, case["expected"]["value"],
+                "{} pass {pass} detail value",
+                case["name"]
+            );
+            let detail = serde_json::to_value(evaluation).unwrap();
+            for (key, expected) in case["expected"].as_object().unwrap() {
+                if key != "value" {
+                    assert_eq!(
+                        detail.get(key).unwrap_or(&Value::Null),
+                        expected,
+                        "{} pass {pass} {key}",
+                        case["name"]
+                    );
+                }
+            }
+        }
+        assert_eq!(context, original_context, "{}", case["name"]);
+        f.close();
+        executed += 1;
+    }
+    assert_eq!(executed, cases.len());
+}
+
+#[test]
+fn precomputed_and_runtime_programs_stay_equivalent_across_child_state_and_datafile_updates() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../conformance/sdk-v4-cases.json")).unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    let datafile_for = |name: &str| {
+        cases
+            .iter()
+            .find(|case| case["name"] == name)
+            .unwrap_or_else(|| panic!("missing portable case {name:?}"))["datafile"]
+            .clone()
+    };
+    let expected_child = json!({
+        "stage": "parent",
+        "rows": [{ "id": 0, "tags": [] }, { "id": 1, "tags": ["parent", "child"] }],
+        "flags": ["a"]
+    });
+    let expected_parent = json!({
+        "stage": "parent", "rows": [{ "id": 1, "tags": ["parent"] }], "flags": ["a"]
+    });
+    let expected_reset = json!({ "stage": "reset", "rows": [], "flags": [] });
+    let expected_default = json!({
+        "stage": "default", "rows": [{ "id": 1, "tags": [] }], "flags": [null, "a"]
+    });
+
+    for (initial, next) in [
+        (
+            "first match precomputed stringified: child",
+            "first match runtime stringified: child",
+        ),
+        (
+            "first match runtime stringified: child",
+            "first match precomputed stringified: child",
+        ),
+    ] {
+        let root = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(datafile_for(initial).to_string())),
+            context: Some(Context::from([
+                ("region".to_string(), AttributeValue::from("eu")),
+                ("eligible".to_string(), AttributeValue::from(true)),
+            ])),
+            ..Default::default()
+        });
+        let child = root.spawn(
+            Context::from([("country".to_string(), AttributeValue::from("nl"))]),
+            Default::default(),
+        );
+        let sticky_child = root.spawn(
+            Context::from([("country".to_string(), AttributeValue::from("nl"))]),
+            featurevisor::SpawnOptions {
+                sticky_variables: Some(StickyVariables::from([(
+                    "permission".to_string(),
+                    VariableValue::Boolean(false),
+                )])),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            child
+                .get_global_variable("subject", None, None)
+                .unwrap()
+                .to_json(),
+            expected_child,
+            "{initial} child context"
+        );
+        assert_eq!(
+            sticky_child
+                .get_global_variable("subject", None, None)
+                .unwrap()
+                .to_json(),
+            expected_parent,
+            "{initial} sticky child"
+        );
+        child.set_context(
+            Context::from([("reset".to_string(), AttributeValue::from(true))]),
+            false,
+        );
+        assert_eq!(
+            child
+                .get_global_variable("subject", None, None)
+                .unwrap()
+                .to_json(),
+            expected_reset,
+            "{initial} literal reset"
+        );
+
+        root.set_datafile(
+            DatafileInput::Content(
+                serde_json::from_value(json!({
+                    "schemaVersion": "2",
+                    "revision": "cache-update",
+                    "segments": { "europe": { "conditions": "[{\"attribute\":\"region\",\"operator\":\"equals\",\"value\":\"asia\"}]" } },
+                    "features": {},
+                    "variables": {}
+                }))
+                .unwrap(),
+            ),
+            false,
+        );
+        assert_eq!(
+            child
+                .get_global_variable("subject", None, None)
+                .unwrap()
+                .to_json(),
+            expected_default,
+            "{initial} merged selector update"
+        );
+
+        child.set_context(
+            Context::from([("reset".to_string(), AttributeValue::from(false))]),
+            false,
+        );
+        root.set_datafile(DatafileInput::Json(datafile_for(next).to_string()), true);
+        assert_eq!(
+            child
+                .get_global_variable("subject", None, None)
+                .unwrap()
+                .to_json(),
+            expected_child,
+            "{initial} replacement representation"
+        );
+        sticky_child.close();
+        child.close();
+        root.close();
+    }
+}
+
+fn variable_requirement(value: &Value) -> Value {
+    match value {
+        Value::String(variable) => json!({
+            "variable": variable,
+            "operator": "equals",
+            "value": true
+        }),
+        Value::Object(group) => {
+            let (operator, members) = group.iter().next().expect("requirement group");
+            json!({
+                (operator): members
+                    .as_array()
+                    .expect("requirement members")
+                    .iter()
+                    .map(variable_requirement)
+                    .collect::<Vec<_>>()
+            })
+        }
+        _ => panic!("unexpected requirement leaf"),
+    }
+}
+
+#[test]
+fn recursive_feature_and_variable_groups_match_the_canonical_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!("../conformance/sdk-v3.json")).unwrap();
+    let feature_inputs = fixture["requiredFeatureGroupInputs"].as_array().unwrap();
+    for group in fixture["requiredFeatureGroups"].as_array().unwrap() {
+        for (index, input) in feature_inputs.iter().enumerate() {
+            let datafile = json!({
+                "schemaVersion": "2", "revision": "feature-groups", "segments": {},
+                "features": {
+                    "a": { "bucketBy": "userId", "traffic": [] },
+                    "b": { "bucketBy": "userId", "traffic": [] },
+                    "subject": {
+                        "bucketBy": "userId",
+                        "requiredFeatures": group["requirements"],
+                        "traffic": [{ "key": "all", "segments": "*", "percentage": 100000 }]
+                    }
+                }
+            });
+            let sticky: StickyFeatures = ["a", "b"]
+                .into_iter()
+                .map(|key| {
+                    (
+                        key.to_string(),
+                        featurevisor::EvaluatedFeature {
+                            enabled: input[key].as_bool().unwrap(),
+                            variation: None,
+                            variables: None,
+                        },
+                    )
+                })
+                .collect();
+            let f = create_featurevisor(FeaturevisorOptions {
+                datafile: Some(DatafileInput::Json(datafile.to_string())),
+                sticky_features: Some(sticky),
+                ..Default::default()
+            });
+            assert_eq!(
+                f.is_enabled("subject", None),
+                group["results"][index].as_bool().unwrap(),
+                "{} input {index}",
+                group["name"]
+            );
+        }
+    }
+
+    let requirements = &fixture["requiredVariables"];
+    for group in requirements["groups"].as_array().unwrap() {
+        for (index, input) in requirements["groupInputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let compiled = group["requirements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(variable_requirement)
+                .collect::<Vec<_>>();
+            let datafile = json!({
+                "schemaVersion": "2", "revision": "variable-groups", "segments": {},
+                "features": {},
+                "variables": {
+                    "a": { "type": "boolean", "defaultValue": false },
+                    "b": { "type": "boolean", "defaultValue": false },
+                    "subject": {
+                        "type": "boolean", "defaultValue": true, "disabledValue": false,
+                        "conditions": compiled
+                    }
+                }
+            });
+            let sticky: StickyVariables = ["a", "b"]
+                .into_iter()
+                .map(|key| {
+                    (
+                        key.to_string(),
+                        VariableValue::Boolean(input[key].as_bool().unwrap()),
+                    )
+                })
+                .collect();
+            let f = create_featurevisor(FeaturevisorOptions {
+                datafile: Some(DatafileInput::Json(datafile.to_string())),
+                sticky_variables: Some(sticky),
+                ..Default::default()
+            });
+            assert_eq!(
+                f.get_global_variable_boolean("subject", None, None),
+                Some(group["results"][index].as_bool().unwrap()),
+                "{} input {index}",
+                group["name"]
+            );
+        }
+    }
+}
+
+#[test]
+fn required_variables_match_canonical_root_override_program_and_feature_cases() {
+    let fixture: Value = serde_json::from_str(include_str!("../conformance/sdk-v3.json")).unwrap();
+    let required = &fixture["requiredVariables"];
+    for case in required["stickyCases"].as_array().unwrap() {
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(required["datafile"].to_string())),
+            sticky_features: Some(serde_json::from_value(case["stickyFeatures"].clone()).unwrap()),
+            sticky_variables: Some(
+                serde_json::from_value(case["stickyVariables"].clone()).unwrap(),
+            ),
+            ..Default::default()
+        });
+        let context = featurevisor::context!("userId" => "u");
+        let expected = if case["matched"].as_bool().unwrap() {
+            required["expected"]["matchedValue"].clone()
+        } else {
+            required["expected"]["defaultValue"].clone()
+        };
+        assert_eq!(
+            f.is_enabled("gated", Some(&context)),
+            case["matched"].as_bool().unwrap(),
+            "{} gated",
+            case["name"]
+        );
+        for key in ["root", "override"] {
+            assert_eq!(
+                f.get_global_variable(key, None, None)
+                    .map(|value| value.to_json()),
+                Some(expected.clone()),
+                "{} {key}",
+                case["name"]
+            );
+        }
+        assert_eq!(
+            f.get_global_variable("accumulated", None, None)
+                .map(|value| value.to_json()),
+            Some(case["accumulated"].clone()),
+            "{} accumulated",
+            case["name"]
+        );
+        assert_eq!(
+            f.get_variable("featureOverride", "message", Some(&context), None)
+                .map(|value| value.to_json()),
+            Some(expected),
+            "{} feature override",
+            case["name"]
+        );
+    }
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(required["datafile"].to_string())),
+        ..Default::default()
+    });
+    let evaluation = f.evaluate_global_variable("root", None, None);
+    assert_eq!(
+        evaluation.reason,
+        featurevisor::EvaluationReason::ConditionsUnmet
+    );
+    assert!(evaluation.conditions.is_some());
+    assert_eq!(
+        f.get_global_variable("nullGate", None, None)
+            .map(|value| value.to_json()),
+        Some(json!("matched"))
+    );
 }
 
 #[test]
@@ -221,6 +601,57 @@ fn global_variables_and_required_features_match_the_canonical_fixture() {
         evaluation.variable_override_key.as_deref(),
         variable_case["expectedOverrideKey"].as_str()
     );
+}
+
+#[test]
+fn prerequisite_evaluation_details_match_every_canonical_case() {
+    let fixture: Value = serde_json::from_str(include_str!("../conformance/sdk-v3.json")).unwrap();
+    let required = &fixture["requiredFeatures"];
+    let cases = required["evaluationCases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Content(
+            serde_json::from_value(required["datafile"].clone()).unwrap(),
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+
+    for case in cases {
+        let context: Context =
+            serde_json::from_value(case.get("context").cloned().unwrap_or_else(|| json!({})))
+                .unwrap();
+        let evaluation = match case["type"].as_str().unwrap() {
+            "flag" => f.evaluate_flag(case["feature"].as_str().unwrap(), Some(&context)),
+            "variation" => {
+                f.evaluate_variation(case["feature"].as_str().unwrap(), Some(&context), None)
+            }
+            "variable" => match case.get("feature") {
+                Some(feature) => f.evaluate_variable(
+                    feature.as_str().unwrap(),
+                    case["variable"].as_str().unwrap(),
+                    Some(&context),
+                    None,
+                ),
+                None => f.evaluate_global_variable(
+                    case["variable"].as_str().unwrap(),
+                    Some(&context),
+                    None,
+                ),
+            },
+            other => panic!("unknown evaluation type: {other}"),
+        };
+        let actual = serde_json::to_value(evaluation).unwrap();
+        for (field, expected) in case["expected"].as_object().unwrap() {
+            assert_eq!(
+                actual.get(field),
+                Some(expected),
+                "{}: {field}",
+                case["name"]
+            );
+        }
+    }
+    f.close();
 }
 
 #[test]
