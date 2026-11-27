@@ -41,8 +41,9 @@ check-openfeature:
 
 check-schemas:
 	cargo build -p featurevisor-schemas
+	cargo build -p featurevisor-schemas --features cli
 	cargo test -p featurevisor-schemas
-	cargo clippy -p featurevisor-schemas --all-targets -- -D warnings
+	cargo clippy -p featurevisor-schemas --all-features --all-targets -- -D warnings
 	cargo doc -p featurevisor-schemas --no-deps
 
 check: fmt check-base check-openfeature check-schemas

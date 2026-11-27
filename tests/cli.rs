@@ -101,6 +101,7 @@ case "$*" in
   *"list --variables --without-tests --json"*) printf '%s\n' '[{"key":"unusedValue"}]' ;;
   *"list --tests"*)
     case "$*" in *"--execution-protocol"*) ;; *) exit 16 ;; esac
+    if [ "$RUNNER_CASE" = old-cli ]; then case "$*" in *"--with-schemas"*) printf '%s\n' '{"error":{"code":"invalid_cli_arguments","message":"Unknown arguments: with-schemas, withSchemas","details":{}}}' >&2; exit 1 ;; esac; fi
     if [ "$RUNNER_CASE" = protocol ]; then printf '%s\n' '[]'; exit 0; fi
     if [ "$RUNNER_CASE" = report ]; then case "$*" in *"--case=case-native"*) ;; *) exit 15 ;; esac; fi
     if [ "$RUNNER_CASE" = malformed ]; then emit_tests '[{"key":"scenario-native","scenario":"native","_test":{"source":"tests/scenarios/native.spec.yml","set":null,"entityType":"scenario"},"assertions":[{"environment":"production","_case":{"id":"case-malformed","assertionIndex":0,"matrixIndex":null,"matrixValues":{}}}]}]'; exit 0; fi
@@ -149,6 +150,22 @@ esac
         String::from_utf8_lossy(&passing.stderr)
     );
     assert!(String::from_utf8_lossy(&passing.stdout).contains("Total cases: 1 passed, 0 failed"));
+    // A CLI from before schema specs rejects the option, so the runner asks again without it.
+    fs::write(&log, "").unwrap();
+    let old_cli = run("old-cli", "scenario");
+    assert!(
+        old_cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&old_cli.stderr)
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+    let listings: Vec<&str> = calls
+        .lines()
+        .filter(|line| line.contains("list --tests"))
+        .collect();
+    assert_eq!(listings.len(), 2, "{calls}");
+    assert!(listings[0].contains("--with-schemas"));
+    assert!(!listings[1].contains("--with-schemas"));
     let variable = run("variable", "variable");
     assert!(
         variable.status.success(),

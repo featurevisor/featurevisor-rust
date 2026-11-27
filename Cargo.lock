@@ -198,6 +198,7 @@ dependencies = [
 name = "featurevisor-schemas"
 version = "2.0.0"
 dependencies = [
+ "clap",
  "featurevisor",
  "regex",
  "serde",

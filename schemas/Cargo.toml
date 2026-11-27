@@ -14,8 +14,19 @@ keywords = ["featurevisor", "validation", "schemas", "forms", "feature-flags"]
 categories = ["config", "development-tools"]
 exclude = ["/tests"]
 
+[features]
+default = []
+# The featurevisor CLI with schema specs, which validate their values with this crate.
+cli = ["featurevisor/cli", "dep:clap"]
+
 [dependencies]
 featurevisor = { path = "..", version = "=2.0.0" }
+clap = { version = "4.5", features = ["derive"], optional = true }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[[bin]]
+name = "featurevisor"
+path = "src/bin/featurevisor.rs"
+required-features = ["cli"]

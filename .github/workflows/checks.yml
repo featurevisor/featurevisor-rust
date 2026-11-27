@@ -94,7 +94,8 @@ jobs:
         if: matrix.rust == 'stable'
         run: |
           cargo fmt --all -- --check
-          cargo clippy -p featurevisor-schemas --all-targets -- -D warnings
+          cargo build --locked -p featurevisor-schemas --features cli
+          cargo clippy -p featurevisor-schemas --all-features --all-targets -- -D warnings
           cargo doc -p featurevisor-schemas --no-deps
           cargo package -p featurevisor-schemas --list --no-verify
 
