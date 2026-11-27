@@ -11,7 +11,8 @@ use crate::events::{
     StickyFeaturesSetDetails,
 };
 use crate::helpers::panic_message;
-use crate::modules::{FeaturevisorModule, ModuleApi, ModuleSubscription};
+use crate::modules::{FeaturevisorModule, MatchConditionsOptions, ModuleApi, ModuleSubscription};
+use crate::sections::Sections;
 use crate::types::{
     Context, DatafileContent, DatafileInput, EvaluatedFeatures, EvaluatedVariables, Feature,
     GlobalVariable, RequiredFeature, Segment, StickyFeatures, StickyVariables, VariableOverride,
@@ -70,6 +71,7 @@ struct ModuleRecord {
 
 struct Inner {
     datafile: Arc<DatafileContent>,
+    sections: Arc<Sections>,
     dependency_index: Option<DatafileDependencyIndex>,
     context: Context,
     sticky_features: Arc<StickyFeatures>,
@@ -142,6 +144,7 @@ pub fn create_featurevisor(options: FeaturevisorOptions) -> Featurevisor {
     let instance = Featurevisor {
         inner: Arc::new(Mutex::new(Inner {
             datafile: Arc::new(DatafileContent::default()),
+            sections: Arc::new(Sections::default()),
             context: options.context.unwrap_or_default(),
             sticky_features: Arc::new(options.sticky_features.unwrap_or_default()),
             sticky_variables: Arc::new(options.sticky_variables.unwrap_or_default()),
@@ -219,8 +222,34 @@ impl Featurevisor {
         let instance_for_revision = self.downgrade();
         let instance_for_subscribe = self.downgrade();
         let instance_for_report = self.downgrade();
+        let instance_for_entry = self.downgrade();
+        let instance_for_keys = self.downgrade();
+        let instance_for_conditions = self.downgrade();
         let module_name = name.clone();
+        let conditions_module_name = name.clone();
         ModuleApi {
+            get_entry: Arc::new(move |section, key| {
+                instance_for_entry
+                    .upgrade()
+                    .and_then(|instance| instance.sections().entry(section, key))
+            }),
+            get_entry_keys: Arc::new(move |section| {
+                instance_for_keys
+                    .upgrade()
+                    .map(|instance| instance.sections().keys(section))
+                    .unwrap_or_default()
+            }),
+            match_conditions: Arc::new(move |conditions, context, options| {
+                instance_for_conditions.upgrade().is_some_and(|instance| {
+                    instance.match_package_conditions(
+                        conditions,
+                        context,
+                        options,
+                        id,
+                        conditions_module_name.clone(),
+                    )
+                })
+            }),
             get_revision: Arc::new(move || {
                 instance_for_revision
                     .upgrade()
@@ -240,6 +269,58 @@ impl Featurevisor {
                 }
             }),
         }
+    }
+
+    fn sections(&self) -> Arc<Sections> {
+        self.inner
+            .lock()
+            .map(|inner| Arc::clone(&inner.sections))
+            .unwrap_or_default()
+    }
+
+    /// Answers a package's conditions for a module, in one dependency session whose root is the package's entry.
+    fn match_package_conditions(
+        &self,
+        conditions: &JsonValue,
+        context: Option<&Context>,
+        options: &MatchConditionsOptions,
+        module_id: u64,
+        module_name: Option<String>,
+    ) -> bool {
+        let kind = options
+            .kind
+            .clone()
+            .or_else(|| module_name.clone())
+            .unwrap_or_else(|| "package".to_string());
+        let mut evaluate_options = self.evaluate_options(EvaluationType::Entry, "", context, None);
+        evaluate_options.entry = Some(crate::evaluate::DependencyEntry {
+            kind: kind.clone(),
+            key: options.key.clone(),
+        });
+        let failure = match catch_unwind(AssertUnwindSafe(|| {
+            crate::package_conditions::matches(conditions, &evaluate_options, &options.readers)
+        })) {
+            Ok(Ok(matched)) => return matched,
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => panic_message(error.as_ref()),
+        };
+        let mut diagnostic = Diagnostic::new(
+            LogLevel::Error,
+            "evaluation_error",
+            "matchConditions failed",
+        );
+        diagnostic.module = module_name;
+        diagnostic.original_error = Some(failure);
+        diagnostic
+            .details
+            .insert("type".into(), JsonValue::String(kind));
+        if let Some(key) = &options.key {
+            diagnostic
+                .details
+                .insert("key".into(), JsonValue::String(key.clone()));
+        }
+        self.report_diagnostic(diagnostic, Some(module_id));
+        false
     }
 
     fn subscribe_module(
@@ -401,18 +482,27 @@ impl Featurevisor {
                 inner.condition_cache.partial(&incoming, &previous)
             };
             let touched = incoming_entities(&incoming);
+            // Sections live beside the datafile, by entry, so modules read them without copying.
+            let incoming_sections = std::mem::take(&mut incoming.sections);
+            let sections = Arc::new(if replace {
+                Sections::from_map(incoming_sections)
+            } else {
+                inner.sections.merged(incoming_sections)
+            });
             let next = if replace {
                 incoming
             } else {
                 merge_datafile(&previous, incoming)
             };
-            let details = datafile_details(
+            let mut details = datafile_details(
                 &previous,
                 &next,
                 replace,
                 &touched,
                 &mut inner.dependency_index,
             );
+            details.sections = Sections::changed(&inner.sections, &sections);
+            inner.sections = sections;
             inner.datafile = Arc::new(next);
             inner.state_generation += 1;
             // Old evaluations retain their own cache and immutable snapshot.
@@ -785,6 +875,17 @@ impl Featurevisor {
             self.close_module(module, name);
         }
     }
+    /// Whether a module with the supplied name is registered, as a package
+    /// that registers under its own name checks before adding a second.
+    pub fn has_module(&self, name: &str) -> bool {
+        self.inner.lock().is_ok_and(|inner| {
+            inner
+                .modules
+                .iter()
+                .any(|module| module.name.as_deref() == Some(name))
+        })
+    }
+
     /// Removes and closes all modules with the supplied name.
     pub fn remove_module(&self, name: &str) {
         let modules = self
@@ -870,6 +971,7 @@ impl Featurevisor {
             dependency_of: None,
             dependency_purpose: None,
             synthetic_segment_gate: false,
+            entry: None,
             session: Arc::new(crate::evaluate::EvaluationSession::default()),
             data: live.data,
             modules: live.modules,
@@ -1362,6 +1464,8 @@ fn merge_datafile(previous: &DatafileContent, incoming: DatafileContent) -> Data
         segments: merge_entities(&previous.segments, incoming.segments),
         features: merge_entities(&previous.features, incoming.features),
         variables: merge_entities(&previous.variables, incoming.variables),
+        // Sections live beside the datafile, in the instance's section store.
+        sections: serde_json::Map::new(),
     }
 }
 
@@ -1646,6 +1750,7 @@ fn datafile_details(
         features,
         variables,
         replaced,
+        sections: HashMap::new(),
     }
 }
 

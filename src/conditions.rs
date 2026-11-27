@@ -200,6 +200,12 @@ fn iso_date_regex() -> &'static Regex {
     })
 }
 
+/// Milliseconds since the epoch of a portable timestamp, as `before` and
+/// `after` read one, such as `2026-01-31T09:00:00Z`, or `None` for a string that is not one.
+pub fn get_portable_timestamp(value: &str) -> Option<i64> {
+    parse_date(value).map(|date| date.timestamp_millis())
+}
+
 fn parse_date(value: &str) -> Option<DateTime<FixedOffset>> {
     if !iso_date_regex().is_match(value) {
         return None;

@@ -2,7 +2,30 @@ use crate::diagnostics::{Diagnostic, DiagnosticHandler, LogLevel};
 use crate::evaluate::{EvaluateOptions, Evaluation};
 use crate::types::{BucketBy, Context};
 use crate::Unsubscribe;
+use serde_json::Value as JsonValue;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Reads a leaf only a package knows, such as `input`, by its path: `None`
+/// for no value, which differs from `Some(Value::Null)`.
+pub type ConditionReader = Arc<dyn Fn(&str) -> Option<JsonValue> + Send + Sync>;
+
+#[derive(Clone, Default)]
+/// How [`ModuleApi::match_conditions`] answers a package's conditions.
+pub struct MatchConditionsOptions {
+    /// The kind of the package's entry, such as `"schema"`, which feature and variable leaves name as their requester.
+    pub kind: Option<String>,
+    /// The entry's key, such as `"signUp"`.
+    pub key: Option<String>,
+    /// Readers for leaves only the package knows, by leaf name, such as `"input"`.
+    /// A leaf's `valueFrom`, such as `{ "input": "password" }`, is read the same way.
+    pub readers: HashMap<String, ConditionReader>,
+}
+
+pub(crate) type EntryGetter = Arc<dyn Fn(&str, &str) -> Option<Arc<JsonValue>> + Send + Sync>;
+pub(crate) type EntryKeys = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+pub(crate) type MatchConditions =
+    Arc<dyn Fn(&JsonValue, Option<&Context>, &MatchConditionsOptions) -> bool + Send + Sync>;
 
 #[derive(Clone, Debug)]
 /// Input and current value supplied to a module's bucket key callback.
@@ -59,11 +82,15 @@ pub trait FeaturevisorModule: Send + Sync {
     fn close(&self) {}
 }
 
-/// API exposed to a module during setup.
+/// API exposed to a module during setup. A module may keep a clone for its own use.
+#[derive(Clone)]
 pub struct ModuleApi {
     pub(crate) get_revision: Arc<dyn Fn() -> String + Send + Sync>,
     pub(crate) on_diagnostic: Arc<dyn Fn(DiagnosticHandler, LogLevel) -> Unsubscribe + Send + Sync>,
     pub(crate) report_diagnostic: Arc<dyn Fn(Diagnostic) + Send + Sync>,
+    pub(crate) get_entry: EntryGetter,
+    pub(crate) get_entry_keys: EntryKeys,
+    pub(crate) match_conditions: MatchConditions,
 }
 
 impl ModuleApi {
@@ -84,6 +111,32 @@ impl ModuleApi {
     /// Reports a diagnostic through the instance pipeline.
     pub fn report_diagnostic(&self, diagnostic: Diagnostic) {
         (self.report_diagnostic)(diagnostic)
+    }
+
+    /// An entry of a datafile section, such as `("schemas", "signUp")`, as the
+    /// datafile holds it. Sections are top level keys besides the SDK's own
+    /// whose values are objects. The entry is shared, not copied.
+    pub fn get_entry(&self, section: &str, key: &str) -> Option<Arc<JsonValue>> {
+        (self.get_entry)(section, key)
+    }
+
+    /// The keys of a section's entries, sorted, or none for a missing section.
+    pub fn get_entry_keys(&self, section: &str) -> Vec<String> {
+        (self.get_entry_keys)(section)
+    }
+
+    /// Answers a package's conditions with the instance's engine, segments and
+    /// feature and variable leaves included, in one dependency session whose
+    /// leaves name the package's entry as their requester. Conditions may be
+    /// JSON text, as Core writes them. A failure reports `evaluation_error` and
+    /// answers false.
+    pub fn match_conditions(
+        &self,
+        conditions: &JsonValue,
+        context: Option<&Context>,
+        options: &MatchConditionsOptions,
+    ) -> bool {
+        (self.match_conditions)(conditions, context, options)
     }
 }
 

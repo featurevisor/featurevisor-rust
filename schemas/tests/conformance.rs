@@ -1,0 +1,264 @@
+//! Runs conformance/schemas-validation.json, the cases every schemas package
+//! passes, and the JavaScript package's answers on a datafile the CLI built.
+
+use featurevisor::{
+    create_featurevisor, AttributeValue, Context, DatafileInput, FeaturevisorOptions,
+};
+use featurevisor_schemas::{Constraints, Issue, SchemaOption, Schemas};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+/// JSON text with keys sorted and numbers by value, so values compare by what they mean.
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Number(number) => format!("{:?}", number.as_f64().unwrap_or(0.0)),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical).collect::<Vec<_>>().join(",")
+        ),
+        Value::Object(entries) => {
+            let sorted: BTreeMap<&String, &Value> = entries.iter().collect();
+            let parts: Vec<String> = sorted
+                .into_iter()
+                .map(|(key, item)| format!("{}:{}", Value::from(key.as_str()), canonical(item)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn portable(issue: &Issue, message: bool) -> String {
+    let mut fields = Map::new();
+    fields.insert("code".into(), Value::from(issue.code.as_str()));
+    fields.insert("path".into(), serde_json::to_value(&issue.path).unwrap());
+    fields.insert("params".into(), Value::Object(issue.params.clone()));
+    if let Some(mutation) = &issue.mutation {
+        fields.insert("mutation".into(), Value::from(mutation.as_str()));
+    }
+    if message {
+        fields.insert("message".into(), Value::from(issue.message.as_str()));
+        fields.insert("schema".into(), Value::from(issue.schema.as_str()));
+    }
+    canonical(&Value::Object(fields))
+}
+
+fn context_of(value: &Value) -> Context {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, item)| (key.clone(), AttributeValue::from_json(item.clone())))
+        .collect()
+}
+
+fn read(path: &str) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn validation_conformance() {
+    let fixture = read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../conformance/schemas-validation.json"
+    ));
+    assert_eq!(fixture["kind"], "featurevisor.schemas-validation");
+    assert_eq!(fixture["schemaVersion"], 2);
+    let cases = fixture["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 85);
+    for case in cases {
+        let datafile = json!({
+            "schemaVersion": "4", "revision": "1", "segments": case.get("segments").cloned().unwrap_or(json!({})),
+            "features": {}, "variables": {}, "schemas": case["schemas"],
+        });
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(datafile.to_string())),
+            context: Some(context_of(&case["context"])),
+            log_level: Some(featurevisor::LogLevel::Fatal),
+            ..Default::default()
+        });
+        let schemas = Schemas::new(&f);
+        let mut expected: Vec<String> = case["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| {
+                let mut fields = Map::new();
+                for key in ["code", "path", "params", "mutation"] {
+                    if let Some(item) = issue.get(key) {
+                        fields.insert(key.into(), item.clone());
+                    }
+                }
+                canonical(&Value::Object(fields))
+            })
+            .collect();
+        expected.sort();
+        // Twice, so a compiled schema answers as a fresh one does.
+        for _ in 0..2 {
+            let result = schemas.validate(case["schema"].as_str().unwrap(), &case["value"], None);
+            let mut actual: Vec<String> = result
+                .issues
+                .iter()
+                .map(|issue| portable(issue, false))
+                .collect();
+            actual.sort();
+            assert_eq!(actual, expected, "{}", case["name"]);
+        }
+    }
+}
+
+fn schemas_for(datafile: &str, context: &Value) -> Schemas {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(datafile.to_string())),
+        context: Some(context_of(context)),
+        log_level: Some(featurevisor::LogLevel::Fatal),
+        ..Default::default()
+    });
+    Schemas::new(&f)
+}
+
+const BUILT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/built-datafile.json"
+);
+const EXPECTED: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/built-datafile-expected.json"
+);
+
+#[test]
+fn a_built_datafile_validates_as_javascript_does() {
+    let datafile = std::fs::read_to_string(BUILT).unwrap();
+    let expected = read(EXPECTED);
+    for case in expected["cases"].as_array().unwrap() {
+        let result = schemas_for(&datafile, &case["context"]).validate(
+            case["schema"].as_str().unwrap(),
+            &case["value"],
+            None,
+        );
+        let mut actual: Vec<String> = result
+            .issues
+            .iter()
+            .map(|issue| portable(issue, true))
+            .collect();
+        let mut wanted: Vec<String> = case["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(canonical)
+            .collect();
+        actual.sort();
+        wanted.sort();
+        assert_eq!(actual, wanted, "{} {}", case["schema"], case["value"]);
+    }
+}
+
+fn constraints_json(value: &Constraints) -> Value {
+    let mut fields = Map::new();
+    if value.required {
+        fields.insert("required".into(), json!(true));
+    }
+    for (name, item) in [
+        ("minLength", value.min_length.map(|v| v as f64)),
+        ("maxLength", value.max_length.map(|v| v as f64)),
+        ("min", value.min),
+        ("max", value.max),
+        ("step", value.step.map(|v| v as f64)),
+    ] {
+        if let Some(item) = item {
+            fields.insert(name.into(), json!(item));
+        }
+    }
+    if value.multiple {
+        fields.insert("multiple".into(), json!(true));
+    }
+    Value::Object(fields)
+}
+
+fn options_json(options: &[SchemaOption]) -> Value {
+    Value::Array(
+        options
+            .iter()
+            .map(|option| Value::Object(option.fields.clone()))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_built_datafile_describes_fields_as_javascript_does() {
+    let datafile = std::fs::read_to_string(BUILT).unwrap();
+    let expected = read(EXPECTED);
+    let schemas = schemas_for(&datafile, &json!({}));
+    let sign_up = schemas.get("signUp");
+    let business = sign_up.with_input(&json!({ "accountType": "business" }), None);
+    let handles = [
+        ("signUp", sign_up.clone()),
+        ("accountType", sign_up.at("accountType")),
+        ("displayName", sign_up.at("displayName")),
+        ("taxId", sign_up.at("taxId")),
+        ("businessTaxId", business.at("taxId")),
+        ("business", business.clone()),
+        ("checkout", schemas.get("checkout")),
+        ("register", schemas.get("register")),
+    ];
+    for (name, handle) in handles {
+        let wanted = &expected["members"][name];
+        assert_eq!(handle.path(), wanted["path"].as_str().unwrap(), "{name}");
+        let field_keys = handle.field_keys();
+        let wanted_keys: Vec<String> = serde_json::from_value(wanted["fieldKeys"].clone()).unwrap();
+        // Maps keep no key order here, so field keys follow an order annotation, then key order.
+        if handle.annotations().contains_key("order") {
+            assert_eq!(field_keys, wanted_keys, "{name}");
+        } else {
+            let (mut actual, mut wanted_sorted) = (field_keys.clone(), wanted_keys.clone());
+            actual.sort();
+            wanted_sorted.sort();
+            assert_eq!(actual, wanted_sorted, "{name}");
+        }
+        assert_eq!(
+            handle.kind().map(Value::from).unwrap_or(Value::Null),
+            wanted["kind"],
+            "{name}"
+        );
+        let mut reads = handle.reads();
+        let mut wanted_reads: Vec<String> =
+            serde_json::from_value(wanted["reads"].clone()).unwrap();
+        reads.sort();
+        wanted_reads.sort();
+        assert_eq!(reads, wanted_reads, "{name}");
+        assert_eq!(
+            canonical(&Value::Object(handle.annotations())),
+            canonical(&wanted["annotations"]),
+            "{name}"
+        );
+        let (constraints, options) = if handle.kind().as_deref() == Some("object") {
+            (
+                Value::Object(
+                    handle
+                        .field_constraints()
+                        .iter()
+                        .map(|(path, value)| (path.clone(), constraints_json(value)))
+                        .collect(),
+                ),
+                Value::Object(
+                    handle
+                        .field_options()
+                        .iter()
+                        .map(|(path, options)| (path.clone(), options_json(options)))
+                        .collect(),
+                ),
+            )
+        } else {
+            (
+                constraints_json(&handle.constraints()),
+                options_json(&handle.options()),
+            )
+        };
+        assert_eq!(
+            canonical(&constraints),
+            canonical(&wanted["constraints"]),
+            "{name}"
+        );
+        assert_eq!(canonical(&options), canonical(&wanted["options"]), "{name}");
+    }
+}

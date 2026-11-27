@@ -106,6 +106,8 @@ fn normalize_details(mut details: Value) -> Value {
     let Some(object) = details.as_object_mut() else {
         return details;
     };
+    // Changed sections are pinned by the sections conformance fixture.
+    object.remove("sections");
     for key in ["features", "variables"] {
         let Some(Value::Array(values)) = object.get_mut(key) else {
             continue;

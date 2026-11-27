@@ -30,6 +30,8 @@ pub struct DatafileSetDetails {
     pub features: Vec<String>,
     pub variables: Vec<String>,
     pub replaced: bool,
+    /// The entries of each section whose hash changed, by section name, for modules that cache by entry.
+    pub sections: std::collections::HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

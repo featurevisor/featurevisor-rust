@@ -1,0 +1,21 @@
+[package]
+name = "featurevisor-schemas"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.74.0"
+description = "Validate data against the schemas a Featurevisor datafile carries"
+license = "MIT"
+readme = "README.md"
+homepage = "https://featurevisor.com"
+documentation = "https://featurevisor.com/docs/sdks/rust/#schemas"
+repository = "https://github.com/featurevisor/featurevisor-rust"
+authors = ["Fahad Heylaal"]
+keywords = ["featurevisor", "validation", "schemas", "forms", "feature-flags"]
+categories = ["config", "development-tools"]
+exclude = ["/tests"]
+
+[dependencies]
+featurevisor = { path = "..", version = "=2.0.0" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

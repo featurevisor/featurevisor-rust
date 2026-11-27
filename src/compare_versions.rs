@@ -11,6 +11,11 @@ fn semver_regex() -> &'static Regex {
     })
 }
 
+/// Whether a string is a version the semver operators accept, for packages that check versions.
+pub fn is_valid_version(version: &str) -> bool {
+    parts(version).is_ok()
+}
+
 fn parts(version: &str) -> Result<Vec<String>, String> {
     if !version.is_ascii() {
         return Err(format!(

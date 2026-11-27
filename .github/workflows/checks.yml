@@ -69,6 +69,35 @@ jobs:
           cargo clippy -p featurevisor-openfeature --all-targets -- -D warnings
           cargo doc -p featurevisor-openfeature --no-deps
 
+  schemas:
+    name: Schemas (Rust ${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.74.0", stable]
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - name: Pin dependencies for the minimum compiler
+        if: matrix.rust == '1.74.0'
+        run: cargo update -p psm --precise 0.1.26
+      - name: Build and test schemas
+        run: |
+          cargo build --locked -p featurevisor-schemas
+          cargo test --locked -p featurevisor-schemas
+      - name: Format, lint, and document
+        if: matrix.rust == 'stable'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy -p featurevisor-schemas --all-targets -- -D warnings
+          cargo doc -p featurevisor-schemas --no-deps
+          cargo package -p featurevisor-schemas --list --no-verify
+
   dependency-errors:
     name: Silent dependency errors and callback thread affinity
     runs-on: ubuntu-latest

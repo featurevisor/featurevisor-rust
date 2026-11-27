@@ -57,6 +57,7 @@ fn internal_flag_checks_keep_the_outer_requester_and_memo_across_selector_sites(
                         evaluation_type: EvaluationType::Variation,
                         feature_key: Some("subject".into()),
                         variable_key: None,
+                        entry: None,
                     },
                     DependencyPurpose::Condition
                 )]
@@ -70,6 +71,7 @@ fn internal_flag_checks_keep_the_outer_requester_and_memo_across_selector_sites(
                         evaluation_type: EvaluationType::Variable,
                         feature_key: Some("subject".into()),
                         variable_key: Some("value".into()),
+                        entry: None,
                     },
                     DependencyPurpose::Condition
                 )]
@@ -124,6 +126,7 @@ fn repeated_invalid_json_leaves_memoize_the_ordinary_getter_null() {
                             evaluation_type: EvaluationType::Variable,
                             feature_key: None,
                             variable_key: Some("subject".into()),
+                            entry: None,
                         },
                         DependencyPurpose::Condition
                     );

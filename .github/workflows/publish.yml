@@ -33,15 +33,19 @@ jobs:
         run: |
           crate_version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "featurevisor"))')
           provider_version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "featurevisor-openfeature"))')
+          schemas_version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "featurevisor-schemas"))')
           test "${GITHUB_REF_NAME#v}" = "$crate_version"
           test "$crate_version" = "$provider_version"
+          test "$crate_version" = "$schemas_version"
       - name: Check
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-features --all-targets -- -D warnings
           cargo test -p featurevisor --all-features
           cargo test -p featurevisor-openfeature
+          cargo test -p featurevisor-schemas
           cargo doc -p featurevisor-openfeature --no-deps
+          cargo doc -p featurevisor-schemas --no-deps
       - name: Run example project through Rust SDK
         run: cargo run --features cli --bin featurevisor -- test --projectDirectoryPath=./example-1 --onlyFailures
       - name: Verify package contents
@@ -91,6 +95,28 @@ jobs:
             echo "featurevisor-openfeature $version is already published"
           else
             cargo publish -p featurevisor-openfeature
+          fi
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Package and publish schemas crate
+        shell: bash
+        run: |
+          # Like the provider, the schemas crate packages once the exact base crate is on the registry.
+          packaged=false
+          for attempt in {1..18}; do
+            if cargo package -p featurevisor-schemas; then
+              packaged=true
+              break
+            fi
+            sleep 10
+          done
+          test "$packaged" = true
+          cargo package -p featurevisor-schemas --list
+          version="${GITHUB_REF_NAME#v}"
+          if curl --fail --silent --show-error --user-agent featurevisor-release-workflow "https://crates.io/api/v1/crates/featurevisor-schemas/$version" >/dev/null; then
+            echo "featurevisor-schemas $version is already published"
+          else
+            cargo publish -p featurevisor-schemas
           fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

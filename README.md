@@ -48,6 +48,10 @@ The library is synchronous, thread safe, and compatible with Rust 1.74 or newer.
 - [Child instance](#child-instance)
 - [Close](#close)
 - [OpenFeature](#openfeature)
+- [Schemas](#schemas)
+  - [Handles](#handles)
+  - [Messages](#messages)
+  - [Checks in code](#checks-in-code)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Benchmark](#benchmark)
@@ -492,6 +496,8 @@ f.remove_module("audit");
 drop(unsubscribe);
 ```
 
+The `ModuleApi` a module's `setup` receives can be cloned and kept. It also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry` returns an entry as a shared `Arc<serde_json::Value>`, and `get_entry_keys` lists a section's keys. `match_conditions` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions::readers` answer leaves only the package knows, such as `input`, returning `None` for no value. Feature and variable leaves reach modules as dependencies, whose `dependency_of` has `EvaluationType::Entry` and names the package's entry in `entry`. `has_module` tells whether a module of a name is registered. This is how [schemas](#schemas) read their schemas.
+
 All `before_evaluation` callbacks run in registration order before evaluation. Caller defaults are applied next, followed by all `after_evaluation` callbacks in registration order. Condition and composition getters use the same module pipeline. Bucket key and bucket value callbacks run during feature bucketing. Duplicate module names are reported and ignored.
 
 `EvaluateOptions.dependency_of` and `dependency_purpose` are `None` for an application call. An internal read identifies the immediate requesting evaluation through `evaluation_type`, optional `feature_key` and optional `variable_key`. Its purpose is `DependencyPurpose::Condition` or `DependencyPurpose::Composition`. Tracking modules can distinguish eligibility checks from consumed source values instead of dropping every dependency read. Memoization separates purposes, requesters, context and state, and lasts only for the current public call. Callbacks never receive the private session.
@@ -603,6 +609,95 @@ The OpenFeature Rust SDK does not currently expose provider tracking or provider
 The provider status accessor reports `Error` for an invalid initial datafile, independently of the diagnostic log level, and `Ready` after a valid update. The upstream Rust initialization method has no error return value. Evaluations report `ParseError` while the datafile is unhealthy. Borrowed instances remain owned by the caller.
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for the shared key convention and providers for other languages.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's request, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. They are a separate crate, with the same version as the SDK:
+
+```toml
+[dependencies]
+featurevisor = "2.0"
+featurevisor-schemas = "2.0"
+```
+
+Create one `Schemas` per Featurevisor instance, and validate a `serde_json::Value` by a schema's key:
+
+```rust
+use featurevisor_schemas::Schemas;
+
+let schemas = Schemas::new(&f);
+
+let result = schemas.validate("signUp", &body, None);
+
+if !result.is_valid() {
+    // { "formErrors": [], "fieldErrors": { "displayName": ["..."] } }
+    return (StatusCode::UNPROCESSABLE_ENTITY, Json(result.flatten()));
+}
+```
+
+`parse` validates and then deserializes into the application's own type, returning `ParseError::Invalid` with the issues when the value fails its schema:
+
+```rust
+#[derive(serde::Deserialize)]
+struct SignUp {
+    display_name: String,
+}
+
+let sign_up: SignUp = schemas.parse("signUp", &body, None)?;
+```
+
+Each issue has its `message`, `path`, `code`, `params` and `schema`, and serializes to JSON for an error response. Every call reads the current datafile, so a new datafile takes effect at the next validation. A context given to a call, such as `Some(&context!("country" => "nl"))`, is merged over the instance's, for rules that change by segment. `Schemas` and its handles are cheap to clone, safe to share between threads, and close when the last of them is dropped, or with `close()`.
+
+### Handles
+
+`schemas.get("signUp")` returns a schema's handle, and `at` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for rendering a form:
+
+```rust
+let sign_up = schemas.get("signUp");
+
+sign_up.field_keys();                      // those the order annotation lists, then the rest
+sign_up.at("displayName").constraints();   // required, min_length and max_length
+sign_up.at("accountType").options();       // personal and business, with their titles
+sign_up.at("accountType").kind();          // Some("select")
+```
+
+`constraints().attributes()` gives them as HTML attributes, such as `required` and `maxlength`, for a template. `with_input(&values, None)` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account. Without an `order` annotation, field keys come in key order, since `serde_json` keeps maps sorted.
+
+### Messages
+
+Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
+
+```rust
+use featurevisor_schemas::{Message, Schemas, SchemasOptions};
+use std::{collections::HashMap, sync::Arc};
+
+let schemas = Schemas::with_options(&f, SchemasOptions {
+    messages: HashMap::from([("required".to_string(), Message::from("{title} is required"))]),
+    translate: Some(Arc::new(|issue, _info| translations.get(&issue.code).cloned())),
+});
+```
+
+A message can also be a function of the params and the `MessageInfo`, with `Message::function`. A translator returning `None` keeps the chosen message. A form's messages by field go in `HandleOptions` with `schemas.get_with`.
+
+### Checks in code
+
+Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
+
+```rust
+use featurevisor_schemas::{HandleOptions, OptionSource, Refinement};
+
+let sign_up = schemas.get_with("signUp", HandleOptions {
+    refine: vec![Refinement::new("usernameFree", "username", |value, _info| {
+        Ok(!users.exists(value.as_str().unwrap_or_default())?)
+    })],
+    option_sources: vec![OptionSource::new("cities", "city").lookup(|value, _info| {
+        Ok(cities.find(value)?.map(|city| city.fields()))
+    })],
+    ..Default::default()
+});
+```
+
+Checks run in order. A lookup that finds nothing reports `enum`, and a check that returns an error or panics reports `refineError`. `search(query, None)` on the field's handle returns the source's suggestions.
 
 ## CLI usage
 

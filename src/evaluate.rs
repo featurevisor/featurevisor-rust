@@ -27,6 +27,10 @@ pub enum EvaluationType {
     Variation,
     /// Evaluate one variable from the feature.
     Variable,
+    /// An entry of a datafile section, such as a schema, whose package reads
+    /// flags and variables through its conditions. It names only a
+    /// dependency's requester, in [`EvaluationDependency::entry`].
+    Entry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +167,7 @@ pub struct EvaluateOptions {
     pub(crate) stored_context_snapshot: Context,
     pub(crate) call_context: Context,
     pub(crate) synthetic_segment_gate: bool,
+    pub(crate) entry: Option<DependencyEntry>,
 }
 
 #[derive(Clone)]
@@ -184,6 +189,17 @@ pub struct EvaluationDependency {
     pub feature_key: Option<String>,
     /// Variable key, present for feature or global variable parents.
     pub variable_key: Option<String>,
+    /// The package's entry, such as schema `signUp`, when the requester is one.
+    pub entry: Option<DependencyEntry>,
+}
+
+/// An entry of a datafile section that requested a read through its conditions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DependencyEntry {
+    /// The kind of entry, such as `"schema"`.
+    pub kind: String,
+    /// The entry's key, such as `"signUp"`.
+    pub key: Option<String>,
 }
 
 /// The reason for an internal getter read.
@@ -500,11 +516,22 @@ pub(crate) struct EvaluationData {
 }
 
 #[derive(Debug)]
-enum EvaluationError {
+pub(crate) enum EvaluationError {
     Dependency(String),
     Input(String),
     Evaluation(String),
     InvalidSelector,
+}
+
+impl std::fmt::Display for EvaluationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dependency(message) | Self::Input(message) | Self::Evaluation(message) => {
+                formatter.write_str(message)
+            }
+            Self::InvalidSelector => formatter.write_str("Invalid conditions"),
+        }
+    }
 }
 
 type EvaluationResult<T> = Result<T, EvaluationError>;
@@ -576,7 +603,7 @@ fn error_evaluation(options: &EvaluateOptions, error: EvaluationError) -> Evalua
 }
 
 impl EvaluationData {
-    fn regex(&self, pattern: &str, flags: &str) -> Result<regex::Regex, String> {
+    pub(crate) fn regex(&self, pattern: &str, flags: &str) -> Result<regex::Regex, String> {
         let key = format!("{pattern}\u{0}{flags}");
         if let Ok(cache) = self.regex_cache.read() {
             if let Some(regex) = cache.get(&key) {
@@ -1833,7 +1860,10 @@ fn attribute_only(value: &JsonValue) -> bool {
     })
 }
 
-fn unified_conditions(value: &JsonValue, options: &EvaluateOptions) -> EvaluationResult<bool> {
+pub(crate) fn unified_conditions(
+    value: &JsonValue,
+    options: &EvaluateOptions,
+) -> EvaluationResult<bool> {
     if crate::normalize::invalid(value) {
         return Err(EvaluationError::InvalidSelector);
     }
@@ -2006,8 +2036,10 @@ fn composition_source(
             .or_else(|| evaluation.variation.map(|v| v.value))
             .map(VariableValue::String)
             .unwrap_or(VariableValue::Null),
-        EvaluationType::Variable => normalized_variable_value(&evaluation, options.report.as_ref())
-            .unwrap_or(VariableValue::Null),
+        EvaluationType::Variable | EvaluationType::Entry => {
+            normalized_variable_value(&evaluation, options.report.as_ref())
+                .unwrap_or(VariableValue::Null)
+        }
     })
 }
 
@@ -2164,6 +2196,7 @@ fn clean_requirement_options(options: &EvaluateOptions) -> EvaluateOptions {
         evaluation_type: options.evaluation_type,
         feature_key: (!options.feature_key.is_empty()).then(|| options.feature_key.clone()),
         variable_key: options.variable_key.clone(),
+        entry: clean.entry.take(),
     });
     clean.dependency_purpose = Some(DependencyPurpose::Condition);
     clean

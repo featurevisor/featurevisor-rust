@@ -12,10 +12,10 @@ repository = "https://github.com/featurevisor/featurevisor-rust"
 authors = ["Fahad Heylaal"]
 keywords = ["feature-flags", "featurevisor", "experimentation", "ab-testing", "remote-config"]
 categories = ["config", "development-tools"]
-exclude = ["/.github", "/Makefile", "/monorepo", "/example-1", "/featurevisor", "/openfeature", "/tests", "/conformance", "/specs", "/scripts"]
+exclude = ["/.github", "/Makefile", "/monorepo", "/example-1", "/featurevisor", "/openfeature", "/schemas", "/tests", "/conformance", "/specs", "/scripts"]
 
 [workspace]
-members = ["openfeature"]
+members = ["openfeature", "schemas"]
 resolver = "2"
 
 [features]

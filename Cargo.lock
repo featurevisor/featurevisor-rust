@@ -195,6 +195,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "featurevisor-schemas"
+version = "2.0.0"
+dependencies = [
+ "featurevisor",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
