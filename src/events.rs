@@ -21,8 +21,9 @@ pub enum EventName {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-/// Details emitted with a datafile update event.
+/// Details emitted with a datafile update event, which can gain fields.
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub struct DatafileSetDetails {
     pub revision: String,
     pub previous_revision: String,

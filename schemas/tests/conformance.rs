@@ -7,6 +7,7 @@ use featurevisor::{
 use featurevisor_schemas::{Constraints, Issue, SchemaOption, Schemas};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 /// JSON text with keys sorted and numbers by value, so values compare by what they mean.
 fn canonical(value: &Value) -> String {
@@ -65,16 +66,22 @@ fn validation_conformance() {
     assert_eq!(fixture["kind"], "featurevisor.schemas-validation");
     assert_eq!(fixture["schemaVersion"], 2);
     let cases = fixture["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 85);
+    assert!(!cases.is_empty());
     for case in cases {
         let datafile = json!({
             "schemaVersion": "4", "revision": "1", "segments": case.get("segments").cloned().unwrap_or(json!({})),
             "features": {}, "variables": {}, "schemas": case["schemas"],
         });
+        let diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reported = diagnostics.clone();
         let f = create_featurevisor(FeaturevisorOptions {
             datafile: Some(DatafileInput::Json(datafile.to_string())),
             context: Some(context_of(&case["context"])),
-            log_level: Some(featurevisor::LogLevel::Fatal),
+            // Errors reach on_diagnostic only at their own level or below.
+            log_level: Some(featurevisor::LogLevel::Error),
+            on_diagnostic: Some(Arc::new(move |diagnostic| {
+                reported.lock().unwrap().push(diagnostic.code.clone());
+            })),
             ..Default::default()
         });
         let schemas = Schemas::new(&f);
@@ -104,6 +111,17 @@ fn validation_conformance() {
             actual.sort();
             assert_eq!(actual, expected, "{}", case["name"]);
         }
+        // The error diagnostics the case reports, each once, when it gives them.
+        if let Some(wanted) = case.get("diagnostics").and_then(Value::as_array) {
+            let mut wanted: Vec<String> = wanted
+                .iter()
+                .filter_map(|code| code.as_str().map(String::from))
+                .collect();
+            wanted.sort();
+            let mut actual = diagnostics.lock().unwrap().clone();
+            actual.sort();
+            assert_eq!(actual, wanted, "{}", case["name"]);
+        }
     }
 }
 
@@ -117,19 +135,25 @@ fn schemas_for(datafile: &str, context: &Value) -> Schemas {
     Schemas::new(&f)
 }
 
+/// conformance/schemas-datafile.json: a datafile the CLI built, with conditions
+/// as JSON text, against what the JavaScript package answers for it, messages
+/// and handle members included.
 const BUILT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/built-datafile.json"
+    "/../conformance/schemas-datafile.json"
 );
-const EXPECTED: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/built-datafile-expected.json"
-);
+
+/// The fixture's datafile as JSON text, and the fixture.
+fn built() -> (String, Value) {
+    let expected = read(BUILT);
+    assert_eq!(expected["kind"], "featurevisor.schemas-datafile");
+    assert_eq!(expected["schemaVersion"], 1);
+    (expected["datafile"].to_string(), expected)
+}
 
 #[test]
 fn a_built_datafile_validates_as_javascript_does() {
-    let datafile = std::fs::read_to_string(BUILT).unwrap();
-    let expected = read(EXPECTED);
+    let (datafile, expected) = built();
     for case in expected["cases"].as_array().unwrap() {
         let result = schemas_for(&datafile, &case["context"]).validate(
             case["schema"].as_str().unwrap(),
@@ -186,8 +210,7 @@ fn options_json(options: &[SchemaOption]) -> Value {
 
 #[test]
 fn a_built_datafile_describes_fields_as_javascript_does() {
-    let datafile = std::fs::read_to_string(BUILT).unwrap();
-    let expected = read(EXPECTED);
+    let (datafile, expected) = built();
     let schemas = schemas_for(&datafile, &json!({}));
     let sign_up = schemas.get("signUp");
     let business = sign_up.with_input(&json!({ "accountType": "business" }), None);

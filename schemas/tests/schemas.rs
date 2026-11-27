@@ -354,10 +354,14 @@ fn reads_patterns_as_javascript_does() {
     assert!(schemas.is_valid("spaced", &json!("a\u{A0}b"), None));
     assert!(schemas.is_valid("spaced", &json!("a\u{FEFF}b"), None));
     assert!(!schemas.is_valid("spaced", &json!("a\u{85}b"), None));
-    assert!(schemas.is_valid("braces", &json!("a{"), None));
+    // A brace that starts no quantifier, or an escape without a meaning such as \h, does not compile
+    // with the u flag, so it fails every value, as in JavaScript.
+    assert!(!schemas.is_valid("braces", &json!("a{"), None));
     assert!(schemas.is_valid("dots", &json!("a\u{85}b"), None));
     assert!(!schemas.is_valid("dots", &json!("a\rb"), None));
-    assert!(schemas.is_valid("hexless", &json!("h"), None));
+    // The u flag reads code points, so a dot takes an emoji whole.
+    assert!(schemas.is_valid("dots", &json!("a\u{1F600}b"), None));
+    assert!(!schemas.is_valid("hexless", &json!("h"), None));
     // A back reference, which the regex crate has not, fails every value, and says so once.
     assert_eq!(
         codes(&schemas.validate("broken", &json!("aa"), None).issues),
@@ -371,7 +375,7 @@ fn reads_patterns_as_javascript_does() {
             .iter()
             .filter(|code| *code == "schema_pattern_unsupported")
             .count(),
-        1
+        3
     );
 }
 

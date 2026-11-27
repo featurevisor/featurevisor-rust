@@ -1,9 +1,9 @@
 //! match_conditions on the module API, as the JavaScript SDK's moduleConditions.spec.ts pins it.
 
 use featurevisor::{
-    context, create_featurevisor, ConditionReader, DatafileInput, DependencyEntry, Diagnostic,
-    EvaluateOptions, Evaluation, EvaluationDependency, EvaluationType, FeaturevisorModule,
-    FeaturevisorOptions, MatchConditionsOptions, ModuleApi,
+    context, create_featurevisor, ConditionReader, DatafileInput, Diagnostic, EvaluateOptions,
+    Evaluation, EvaluationDependency, EvaluationType, FeaturevisorModule, FeaturevisorOptions,
+    MatchConditionsOptions, ModuleApi,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -173,18 +173,14 @@ fn gives_feature_leaves_to_modules_as_dependencies_of_the_packages_entry() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, "paid");
-    assert_eq!(
-        seen[0].1,
-        Some(EvaluationDependency {
-            evaluation_type: EvaluationType::Entry,
-            feature_key: None,
-            variable_key: None,
-            entry: Some(DependencyEntry {
-                kind: "schema".into(),
-                key: Some("signUp".into())
-            }),
-        })
-    );
+    // Field by field, since a requester and its entry can gain fields.
+    let parent = seen[0].1.as_ref().unwrap();
+    assert_eq!(parent.evaluation_type, EvaluationType::Entry);
+    assert_eq!(parent.feature_key, None);
+    assert_eq!(parent.variable_key, None);
+    let entry = parent.entry.as_ref().unwrap();
+    assert_eq!(entry.kind, "schema");
+    assert_eq!(entry.key.as_deref(), Some("signUp"));
 }
 
 #[test]

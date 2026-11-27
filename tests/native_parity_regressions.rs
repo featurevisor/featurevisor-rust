@@ -7,6 +7,41 @@ use std::sync::{Arc, Mutex};
 
 type Visits = Arc<Mutex<Vec<(EvaluationDependency, DependencyPurpose)>>>;
 
+/// A requester's fields, compared one by one since `EvaluationDependency` can gain more.
+type Requester = (EvaluationType, Option<String>, Option<String>, bool);
+
+fn requester(
+    evaluation_type: EvaluationType,
+    feature_key: Option<&str>,
+    variable_key: Option<&str>,
+) -> Requester {
+    (
+        evaluation_type,
+        feature_key.map(String::from),
+        variable_key.map(String::from),
+        false,
+    )
+}
+
+fn requesters(visits: &Visits) -> Vec<(Requester, DependencyPurpose)> {
+    visits
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(parent, purpose)| {
+            (
+                (
+                    parent.evaluation_type,
+                    parent.feature_key.clone(),
+                    parent.variable_key.clone(),
+                    parent.entry.is_some(),
+                ),
+                *purpose,
+            )
+        })
+        .collect()
+}
+
 struct RequesterModule {
     visits: Visits,
     transform: bool,
@@ -51,28 +86,18 @@ fn internal_flag_checks_keep_the_outer_requester_and_memo_across_selector_sites(
             visits.lock().unwrap().clear();
             assert_eq!(f.get_variation(key, None, None).as_deref(), Some("on"));
             assert_eq!(
-                *visits.lock().unwrap(),
+                requesters(&visits),
                 vec![(
-                    EvaluationDependency {
-                        evaluation_type: EvaluationType::Variation,
-                        feature_key: Some("subject".into()),
-                        variable_key: None,
-                        entry: None,
-                    },
+                    requester(EvaluationType::Variation, Some("subject"), None),
                     DependencyPurpose::Condition
                 )]
             );
             visits.lock().unwrap().clear();
             assert_eq!(f.get_variable(key, "value", None, None), Some("ok".into()));
             assert_eq!(
-                *visits.lock().unwrap(),
+                requesters(&visits),
                 vec![(
-                    EvaluationDependency {
-                        evaluation_type: EvaluationType::Variable,
-                        feature_key: Some("subject".into()),
-                        variable_key: Some("value".into()),
-                        entry: None,
-                    },
+                    requester(EvaluationType::Variable, Some("subject"), Some("value")),
                     DependencyPurpose::Condition
                 )]
             );
@@ -119,15 +144,10 @@ fn repeated_invalid_json_leaves_memoize_the_ordinary_getter_null() {
             );
             assert_eq!(errors.lock().unwrap().len(), attempt);
             assert_eq!(
-                *visits.lock().unwrap(),
+                requesters(&visits),
                 vec![
                     (
-                        EvaluationDependency {
-                            evaluation_type: EvaluationType::Variable,
-                            feature_key: None,
-                            variable_key: Some("subject".into()),
-                            entry: None,
-                        },
+                        requester(EvaluationType::Variable, None, Some("subject")),
                         DependencyPurpose::Condition
                     );
                     attempt

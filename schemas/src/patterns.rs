@@ -1,12 +1,11 @@
-//! Schema patterns, written for JavaScript's RegExp without flags, compiled to
-//! mean the same in the regex crate. Without the rewrites, its `\s`, `\d`, `\w`
-//! and `\b` read Unicode, its `.` takes `\r`, U+2028 and U+2029, and it refuses
-//! `\u`, `\c`, `[^]`, `[]`, a brace that starts no quantifier and an escape of a
-//! letter it does not know.
-//!
-//! One difference stays: JavaScript without flags reads a string in UTF-16
-//! units, so `^.$` refuses an emoji there and accepts it here. The regex crate
-//! has no back references or lookaround, so a pattern with one fails closed.
+//! Schema patterns, written for JavaScript's RegExp with the `u` flag, compiled
+//! to mean the same in the regex crate. Both read code points, so `^.$` takes an
+//! emoji in each. Without the rewrites, its `\s`, `\d`, `\w` and `\b` read
+//! Unicode, its `.` takes `\r`, U+2028 and U+2029, and it refuses `\u`, `\c`,
+//! `[^]` and `[]`. What the `u` flag rejects, such as an escaped letter without
+//! a meaning or a lone brace, does not compile here either, so it fails every
+//! value as it does in JavaScript. The regex crate has no back references or
+//! lookaround, so a pattern with one fails closed.
 
 use regex::Regex;
 use std::collections::HashMap;
@@ -69,17 +68,64 @@ fn hex(chars: &[char], start: usize, count: usize) -> Option<u32> {
         .flatten()
 }
 
-/// JavaScript's pattern in the regex crate's syntax, or None for one it cannot mean the same.
+/// Characters the `u` flag lets an escape name as themselves, besides `-` in a class.
+const SYNTAX: &str = r"^$\.*+?()[]{}|/";
+
+/// What a class's last item is, which a dash can make the low end of a range.
+#[derive(Clone, Copy, PartialEq)]
+enum Atom {
+    None,
+    Character,
+    ClassEscape,
+}
+
+/// The items of a class, which refuse a range bounded by a class such as `\d`, as `u` does.
+struct ClassItems {
+    last: Atom,
+    range_pending: bool,
+}
+
+impl ClassItems {
+    fn new() -> Self {
+        Self {
+            last: Atom::None,
+            range_pending: false,
+        }
+    }
+
+    fn item(&mut self, atom: Atom) -> Option<()> {
+        if self.range_pending {
+            if atom == Atom::ClassEscape || self.last == Atom::ClassEscape {
+                return None;
+            }
+            self.last = Atom::None;
+            self.range_pending = false;
+        } else {
+            self.last = atom;
+        }
+        Some(())
+    }
+}
+
+/// JavaScript's pattern in the regex crate's syntax, or None for one the `u` flag rejects or that cannot mean the same.
 pub(crate) fn translate(source: &str) -> Option<String> {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::new();
     let mut in_class = false;
+    let mut items = ClassItems::new();
     let mut index = 0;
     while index < chars.len() {
         let current = chars[index];
-        if current == '\\' && index + 1 < chars.len() {
-            let code = chars[index + 1];
+        if current == '\\' {
+            let code = *chars.get(index + 1)?;
             index += 2;
+            if in_class {
+                items.item(if "dDwWsS".contains(code) {
+                    Atom::ClassEscape
+                } else {
+                    Atom::Character
+                })?;
+            }
             match code {
                 'd' => out.push_str(if in_class { "0-9" } else { "[0-9]" }),
                 'D' => out.push_str(&if in_class {
@@ -109,67 +155,86 @@ pub(crate) fn translate(source: &str) -> Option<String> {
                 }),
                 'v' => out.push_str(r"\x0B"),
                 'b' => out.push_str(if in_class { r"\x08" } else { r"(?-u:\b)" }),
-                'B' => out.push_str(if in_class { "B" } else { r"(?-u:\B)" }),
+                'B' if in_class => return None,
+                'B' => out.push_str(r"(?-u:\B)"),
                 'n' | 'r' | 't' | 'f' => {
                     out.push('\\');
                     out.push(code);
                 }
-                'u' => match hex(&chars, index, 4) {
-                    Some(mut value) => {
-                        index += 4;
-                        if (0xD800..=0xDBFF).contains(&value)
-                            && chars.get(index) == Some(&'\\')
-                            && chars.get(index + 1) == Some(&'u')
-                        {
-                            // A surrogate pair is one character, as JavaScript reads the two units together.
-                            if let Some(low) = hex(&chars, index + 2, 4)
-                                .filter(|low| (0xDC00..=0xDFFF).contains(low))
-                            {
-                                value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
-                                index += 6;
-                            }
+                'u' => {
+                    let mut value = match hex(&chars, index, 4) {
+                        Some(value) => {
+                            index += 4;
+                            value
                         }
-                        // A lone surrogate is no character in Rust's strings, so the pattern cannot mean what it says.
-                        char::from_u32(value)?;
-                        out.push_str(&format!(r"\x{{{value:X}}}"));
+                        None if chars.get(index) == Some(&'{') => {
+                            // A code point, as `u` writes one beyond U+FFFF.
+                            let finish = chars[index..].iter().position(|c| *c == '}')? + index;
+                            let value = hex(&chars, index + 1, finish - index - 1)
+                                .filter(|_| finish > index + 1)?;
+                            index = finish + 1;
+                            value
+                        }
+                        None => return None,
+                    };
+                    if (0xD800..=0xDBFF).contains(&value)
+                        && chars.get(index) == Some(&'\\')
+                        && chars.get(index + 1) == Some(&'u')
+                    {
+                        // A surrogate pair is one character, as JavaScript reads the two units together.
+                        if let Some(low) =
+                            hex(&chars, index + 2, 4).filter(|low| (0xDC00..=0xDFFF).contains(low))
+                        {
+                            value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+                            index += 6;
+                        }
                     }
-                    None => out.push('u'),
-                },
-                'x' => match hex(&chars, index, 2) {
-                    Some(value) => {
-                        index += 2;
-                        out.push_str(&format!(r"\x{{{value:X}}}"));
-                    }
-                    None => out.push('x'),
-                },
-                'c' => match chars
-                    .get(index)
-                    .filter(|letter| letter.is_ascii_alphabetic())
-                {
-                    Some(letter) => {
-                        index += 1;
-                        out.push_str(&format!(r"\x{{{:X}}}", (*letter as u32) % 32));
-                    }
-                    None => out.push_str(r"\\c"),
-                },
+                    // A lone surrogate is no character in Rust's strings, so the pattern cannot mean what it says.
+                    char::from_u32(value)?;
+                    out.push_str(&format!(r"\x{{{value:X}}}"));
+                }
+                'x' => {
+                    let value = hex(&chars, index, 2)?;
+                    index += 2;
+                    out.push_str(&format!(r"\x{{{value:X}}}"));
+                }
+                'c' => {
+                    let letter = chars
+                        .get(index)
+                        .filter(|letter| letter.is_ascii_alphabetic())?;
+                    index += 1;
+                    out.push_str(&format!(r"\x{{{:X}}}", (*letter as u32) % 32));
+                }
+                '0' if chars.get(index).is_some_and(|next| next.is_ascii_digit()) => return None,
                 '0' => out.push_str(r"\x00"),
                 // A back reference, which the regex crate does not have.
                 '1'..='9' => return None,
-                _ if code.is_alphabetic() => out.push(code),
-                _ if code.is_ascii() => {
+                _ if SYNTAX.contains(code) || (in_class && code == '-') => {
                     out.push('\\');
                     out.push(code);
                 }
-                _ => out.push_str(&regex::escape(&code.to_string())),
+                // `u` rejects an escape without a meaning, such as `\a` or `\-` outside a class.
+                _ => return None,
             }
             continue;
         }
         if in_class {
+            if current == ']' {
+                in_class = false;
+                out.push(']');
+                index += 1;
+                continue;
+            }
+            if current == '-'
+                && items.last != Atom::None
+                && !items.range_pending
+                && chars.get(index + 1).is_some_and(|next| *next != ']')
+            {
+                items.range_pending = true;
+            } else {
+                items.item(Atom::Character)?;
+            }
             match current {
-                ']' => {
-                    in_class = false;
-                    out.push(']');
-                }
                 // The regex crate nests classes on [ and sets them on &&, -- and ~~, where JavaScript reads the characters.
                 '[' | '&' | '~' => {
                     out.push('\\');
@@ -196,6 +261,7 @@ pub(crate) fn translate(source: &str) -> Option<String> {
                     continue;
                 }
                 in_class = true;
+                items = ClassItems::new();
                 out.push('[');
                 if chars.get(index + 1) == Some(&'^') {
                     out.push('^');
@@ -203,14 +269,12 @@ pub(crate) fn translate(source: &str) -> Option<String> {
                 }
             }
             '.' => out.push_str(r"[^\n\r\x{2028}\x{2029}]"),
-            '{' => match quantifier_end(&chars, index) {
-                Some(finish) => {
-                    out.extend(&chars[index..=finish]);
-                    index = finish;
-                }
-                None => out.push_str(r"\{"),
-            },
-            '}' => out.push_str(r"\}"),
+            '{' => {
+                let finish = quantifier_end(&chars, index)?;
+                out.extend(&chars[index..=finish]);
+                index = finish;
+            }
+            '}' | ']' => return None,
             _ => out.push(current),
         }
         index += 1;
@@ -231,13 +295,18 @@ mod tests {
             (r"^a\sb$", "a\u{A0}b", Some(true)),
             (r"^a\sb$", "a\u{FEFF}b", Some(true)),
             (r"^a\sb$", "a\u{85}b", Some(false)),
-            ("^a{$", "a{", Some(true)),
-            ("^a{,2}$", "a{,2}", Some(true)),
+            ("^a{$", "a{", None),
+            ("^a{,2}$", "a{,2}", None),
             ("^a.b$", "a\u{85}b", Some(true)),
             ("^a.b$", "a\rb", Some(false)),
-            (r"^\h$", "h", Some(true)),
-            (r"^\h$", " ", Some(false)),
-            (r"^[[:alpha:]]+$", "a]", Some(true)),
+            (r"^\h$", "h", None),
+            (r"^\-$", "-", None),
+            (r"^[a\-]$", "-", Some(true)),
+            (r"^[\d-z]$", "-", None),
+            (r"^[a-z-\d]$", "-", Some(true)),
+            (r"^\u{1F600}$", "\u{1F600}", Some(true)),
+            ("^.$", "\u{1F600}", Some(true)),
+            (r"^[[:alpha:]]+$", "a]", None),
             (r"^[a&&b]$", "&", Some(true)),
             (r"^[+--]$", ",", Some(true)),
             (r"^\uD83D\uDE00$", "\u{1F600}", Some(true)),
@@ -245,7 +314,7 @@ mod tests {
             ("^[]$", "", Some(false)),
             (r"^\d+$", "١٢", Some(false)),
             (r"^\w+$", "é", Some(false)),
-            (r"^\p{L}$", "p{L}", Some(true)),
+            (r"^\p{L}$", "p{L}", None),
             (r"^\cJ$", "\n", Some(true)),
             (r"^\x41$", "A", Some(true)),
             (r"^\/$", "/", Some(true)),

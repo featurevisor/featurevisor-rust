@@ -496,7 +496,7 @@ f.remove_module("audit");
 drop(unsubscribe);
 ```
 
-The `ModuleApi` a module's `setup` receives can be cloned and kept. It also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry` returns an entry as a shared `Arc<serde_json::Value>`, and `get_entry_keys` lists a section's keys. `match_conditions` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions::readers` answer leaves only the package knows, such as `input`, returning `None` for no value. Feature and variable leaves reach modules as dependencies, whose `dependency_of` has `EvaluationType::Entry` and names the package's entry in `entry`. `has_module` tells whether a module of a name is registered. This is how [schemas](#schemas) read their schemas.
+The `ModuleApi` a module's `setup` receives can be cloned and kept. It also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry` returns an entry as a shared `Arc<serde_json::Value>`, and `get_entry_keys` lists a section's keys. `match_conditions` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions::readers` answer leaves only the package knows, such as `input`, returning `None` for no value. Feature and variable leaves reach modules as dependencies, whose `dependency_of` has `EvaluationType::Entry` and names the package's entry in `entry`. `EvaluationDependency`, `DependencyEntry`, `DatafileContent` and `DatafileSetDetails` are `#[non_exhaustive]`, so they can gain fields without breaking code: read their fields, and read a datafile from JSON rather than build one field by field. `has_module` tells whether a module of a name is registered. This is how [schemas](#schemas) read their schemas.
 
 All `before_evaluation` callbacks run in registration order before evaluation. Caller defaults are applied next, followed by all `after_evaluation` callbacks in registration order. Condition and composition getters use the same module pipeline. Bucket key and bucket value callbacks run during feature bucketing. Duplicate module names are reported and ignored.
 
@@ -698,6 +698,10 @@ let sign_up = schemas.get_with("signUp", HandleOptions {
 ```
 
 Checks run in order. A lookup that finds nothing reports `enum`, and a check that returns an error or panics reports `refineError`. `search(query, None)` on the field's handle returns the source's suggestions.
+
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic, and so does one with a back reference or lookaround, which the regex crate has not. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
 
 ## CLI usage
 

@@ -180,8 +180,10 @@ pub(crate) struct LiveState {
     pub modules: Arc<Vec<Arc<dyn FeaturevisorModule>>>,
 }
 
-/// The immediate evaluation which requested an internal prerequisite read.
+/// The immediate evaluation which requested an internal prerequisite read,
+/// which can gain fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EvaluationDependency {
     /// Kind of the immediate parent evaluation.
     pub evaluation_type: EvaluationType,
@@ -193,8 +195,10 @@ pub struct EvaluationDependency {
     pub entry: Option<DependencyEntry>,
 }
 
-/// An entry of a datafile section that requested a read through its conditions.
+/// An entry of a datafile section that requested a read through its conditions,
+/// which can gain fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DependencyEntry {
     /// The kind of entry, such as `"schema"`.
     pub kind: String,

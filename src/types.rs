@@ -462,7 +462,9 @@ impl From<f64> for VariableValue {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-/// A schema 4 or compatible legacy datafile consumed by the SDK.
+#[non_exhaustive]
+/// A schema 4 or compatible legacy datafile consumed by the SDK. Read one from
+/// JSON, since a datafile can gain fields.
 pub struct DatafileContent {
     #[serde(rename = "schemaVersion")]
     pub schema_version: String,

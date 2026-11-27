@@ -81,8 +81,9 @@ impl Position {
 
 pub(crate) type Validator = Arc<dyn Fn(&Value, &mut Run<'_>, &Position) + Send + Sync>;
 
-/// Issues after which an object's issues could not trust the values they compare.
-const SHAPE_CODES: [&str; 7] = [
+/// Issues after which an object's issues could not trust the values they compare, `format` among
+/// them, since the operators that read timestamps and versions cannot compare a value that is neither.
+const SHAPE_CODES: [&str; 8] = [
     "type",
     "required",
     "enum",
@@ -90,6 +91,7 @@ const SHAPE_CODES: [&str; 7] = [
     "additionalProperties",
     "oneOf",
     "schemaNotFound",
+    "format",
 ];
 const TYPES: [&str; 6] = ["string", "integer", "number", "boolean", "array", "object"];
 /// References a walk follows inside one another. Only a schema that references
@@ -641,8 +643,10 @@ fn compile_object(node: &Value, store: &Store) -> Validator {
     let open = additional == Some(Value::Bool(true));
     let compiled_additional = additional
         .as_ref()
-        .filter(|_| !open)
+        .filter(|additional| additional.is_object())
         .map(|additional| compile_node(additional, store));
+    // Anything but true or a schema, false included, takes no key beyond properties.
+    let closed = additional.is_some() && !open && compiled_additional.is_none();
     Arc::new(move |value, run, at| {
         let Some(object) = value.as_object() else {
             return;
@@ -687,7 +691,7 @@ fn compile_object(node: &Value, store: &Store) -> Validator {
                 continue;
             } else if let Some(additional) = &compiled_additional {
                 additional(child, run, &at.child(PathPart::Key(key.clone()), "*"));
-            } else if properties.is_some() {
+            } else if properties.is_some() || closed {
                 // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                 let mut path = at.path.clone();
                 path.push(PathPart::Key(key.clone()));
