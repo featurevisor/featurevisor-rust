@@ -623,9 +623,9 @@ impl EvaluationData {
             }
         }
         let source = if prefix.is_empty() {
-            normalize_portable_regex(pattern)
+            normalize_portable_regex(pattern, flags)
         } else {
-            format!("(?{prefix}){}", normalize_portable_regex(pattern))
+            format!("(?{prefix}){}", normalize_portable_regex(pattern, flags))
         };
         let regex = regex::Regex::new(&source).map_err(|error| error.to_string())?;
         if let Ok(mut cache) = self.regex_cache.write() {
