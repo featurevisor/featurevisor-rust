@@ -22,10 +22,76 @@ pub struct MatchConditionsOptions {
     pub readers: HashMap<String, ConditionReader>,
 }
 
+/// What [`ModuleApi::evaluate`] evaluates: a package's own entry, such as
+/// schema `signUp`, and a context merged over the instance's, as a getter's is.
+/// It can gain fields.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct PackageEvaluationRequest {
+    /// The kind of the package's entry, such as `"schema"`, which modules see in
+    /// [`EvaluateOptions::entry`].
+    pub kind: String,
+    /// The entry's key, such as `"signUp"`.
+    pub key: String,
+    /// Merged over the instance's context.
+    pub context: Option<Context>,
+}
+
+impl PackageEvaluationRequest {
+    /// A request for a package's entry, such as `PackageEvaluationRequest::new("schema", "signUp")`.
+    pub fn new(kind: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            key: key.into(),
+            context: None,
+        }
+    }
+
+    /// The same request with a context merged over the instance's.
+    pub fn with_context(mut self, context: Context) -> Self {
+        self.context = Some(context);
+        self
+    }
+}
+
+/// What a package evaluation's body reads with.
+pub struct PackageEvaluationScope<'a> {
+    context: Context,
+    matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
+}
+
+impl<'a> PackageEvaluationScope<'a> {
+    pub(crate) fn new(
+        context: Context,
+        matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
+    ) -> Self {
+        Self { context, matcher }
+    }
+
+    /// The context after every module's `before_evaluation`, as a getter's conditions see it.
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Answers conditions with that context, in the evaluation's one dependency
+    /// session, as [`ModuleApi::match_conditions`] does otherwise. Readers answer
+    /// leaves only the package knows, such as `input`.
+    pub fn match_conditions(
+        &self,
+        conditions: &JsonValue,
+        readers: &HashMap<String, ConditionReader>,
+    ) -> bool {
+        (self.matcher)(conditions, readers)
+    }
+}
+
 pub(crate) type EntryGetter = Arc<dyn Fn(&str, &str) -> Option<Arc<JsonValue>> + Send + Sync>;
 pub(crate) type EntryKeys = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 pub(crate) type MatchConditions =
     Arc<dyn Fn(&JsonValue, Option<&Context>, &MatchConditionsOptions) -> bool + Send + Sync>;
+pub(crate) type Evaluate = Arc<
+    dyn Fn(&PackageEvaluationRequest, &mut dyn FnMut(&PackageEvaluationScope<'_>)) + Send + Sync,
+>;
 
 #[derive(Clone, Debug)]
 /// Input and current value supplied to a module's bucket key callback.
@@ -91,6 +157,7 @@ pub struct ModuleApi {
     pub(crate) get_entry: EntryGetter,
     pub(crate) get_entry_keys: EntryKeys,
     pub(crate) match_conditions: MatchConditions,
+    pub(crate) evaluate: Evaluate,
 }
 
 impl ModuleApi {
@@ -137,6 +204,30 @@ impl ModuleApi {
         options: &MatchConditionsOptions,
     ) -> bool {
         (self.match_conditions)(conditions, context, options)
+    }
+
+    /// Evaluates a package's own entry as a getter evaluates a feature: the
+    /// request's context is merged over the instance's, and every module's
+    /// `before_evaluation` runs in registration order with options whose
+    /// [`EvaluateOptions::entry`] names the request's kind and key. The body reads
+    /// with the context that results, and every condition it matches answers in
+    /// this one dependency session, with the entry as the requester of feature and
+    /// variable leaves. A module that panics reports `evaluation_error`, and the
+    /// evaluation goes on with the options before the modules. The body's result
+    /// is returned as it is.
+    pub fn evaluate<T>(
+        &self,
+        request: &PackageEvaluationRequest,
+        body: impl FnOnce(&PackageEvaluationScope<'_>) -> T,
+    ) -> T {
+        let mut body = Some(body);
+        let mut result = None;
+        (self.evaluate)(request, &mut |scope| {
+            if let Some(body) = body.take() {
+                result = Some(body(scope));
+            }
+        });
+        result.expect("a package evaluation runs its body once")
     }
 }
 

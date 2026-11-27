@@ -73,7 +73,7 @@ pub use instance::{
 };
 pub use modules::{
     ConditionReader, ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule,
-    MatchConditionsOptions, ModuleApi,
+    MatchConditionsOptions, ModuleApi, PackageEvaluationRequest, PackageEvaluationScope,
 };
 pub use mutations::apply_variable_operations;
 pub use types::{

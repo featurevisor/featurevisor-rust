@@ -1,8 +1,8 @@
-//! Runs conformance/sdk-package-conditions.json: match_conditions with readers, as packages call it.
+//! Runs conformance/sdk-package-conditions.json: conditions in a package evaluation, as packages answer them.
 
 use featurevisor::{
-    create_featurevisor, AttributeValue, ConditionReader, Context, DatafileInput,
-    FeaturevisorModule, FeaturevisorOptions, MatchConditionsOptions, ModuleApi,
+    create_featurevisor, AttributeValue, ConditionReader, Context, DatafileInput, EvaluateOptions,
+    FeaturevisorModule, FeaturevisorOptions, ModuleApi, PackageEvaluationRequest,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -17,6 +17,20 @@ impl FeaturevisorModule for Capture {
 
     fn setup(&self, api: &ModuleApi) {
         *self.0.lock().unwrap() = Some(api.clone());
+    }
+}
+
+/// A module whose `before_evaluation` merges this context over every evaluation's.
+struct AddsContext(Context);
+
+impl FeaturevisorModule for AddsContext {
+    fn name(&self) -> Option<&str> {
+        Some("context")
+    }
+
+    fn before_evaluation(&self, mut options: EvaluateOptions) -> EvaluateOptions {
+        options.context.extend(self.0.clone());
+        options
     }
 }
 
@@ -53,25 +67,32 @@ fn package_conditions_conformance() {
             log_level: Some(featurevisor::LogLevel::Fatal),
             ..Default::default()
         });
+        if let Some(added) = case.get("module") {
+            let _added = f
+                .add_module(Arc::new(AddsContext(context_of(&added["context"]))))
+                .unwrap();
+        }
         let api = Arc::new(Mutex::new(None));
         let _remove = f.add_module(Arc::new(Capture(Arc::clone(&api)))).unwrap();
         let api = api.lock().unwrap().clone().unwrap();
-        let options = match case.get("input") {
-            Some(input) => {
-                let input = input.clone();
-                // An absent key reads as nothing, which differs from null.
-                let read: ConditionReader = Arc::new(move |path: &str| input.get(path).cloned());
-                MatchConditionsOptions {
-                    readers: HashMap::from([("input".to_string(), read)]),
-                    ..Default::default()
-                }
-            }
-            None => MatchConditionsOptions::default(),
-        };
-        let context = case.get("context").map(context_of);
-        // Twice, so a cached answer is the answer.
+        let mut readers: HashMap<String, ConditionReader> = HashMap::new();
+        if let Some(input) = case.get("input") {
+            let input = input.clone();
+            // An absent key reads as nothing, which differs from null.
+            readers.insert(
+                "input".to_string(),
+                Arc::new(move |path: &str| input.get(path).cloned()),
+            );
+        }
+        let mut request = PackageEvaluationRequest::new("schema", "subject");
+        if let Some(context) = case.get("context") {
+            request = request.with_context(context_of(context));
+        }
+        // Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
         for _ in 0..2 {
-            let matched = api.match_conditions(&case["conditions"], context.as_ref(), &options);
+            let matched = api.evaluate(&request, |scope| {
+                scope.match_conditions(&case["conditions"], &readers)
+            });
             assert_eq!(
                 Some(matched),
                 case["expected"].as_bool(),

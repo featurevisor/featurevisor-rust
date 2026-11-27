@@ -1,8 +1,8 @@
 //! What is the Rust package's own: values, parse, messages, checks in code, patterns, lifecycle and threads.
 
 use featurevisor::{
-    context, create_featurevisor, DatafileInput, Diagnostic, Featurevisor, FeaturevisorOptions,
-    LogLevel,
+    context, create_featurevisor, AttributeValue, DatafileInput, Diagnostic, EvaluateOptions,
+    Featurevisor, FeaturevisorModule, FeaturevisorOptions, LogLevel,
 };
 use featurevisor_schemas::{
     HandleOptions, Message, OptionSource, ParseError, Refinement, SchemaOption, Schemas,
@@ -58,6 +58,74 @@ fn valid() -> Value {
 
 fn codes(issues: &[featurevisor_schemas::Issue]) -> Vec<&str> {
     issues.iter().map(|issue| issue.code.as_str()).collect()
+}
+
+/// A module that adds the country, as one reading a request's would, and notes what it evaluates.
+struct Geo(Arc<Mutex<Vec<String>>>);
+
+impl FeaturevisorModule for Geo {
+    fn name(&self) -> Option<&str> {
+        Some("geo")
+    }
+
+    fn before_evaluation(&self, mut options: EvaluateOptions) -> EvaluateOptions {
+        let entry = options
+            .entry()
+            .map(|entry| format!("{} {}", entry.kind, entry.key.clone().unwrap_or_default()));
+        self.0.lock().unwrap().push(entry.unwrap_or_default());
+        options
+            .context
+            .insert("country".into(), AttributeValue::String("nl".into()));
+        options
+    }
+}
+
+#[test]
+fn gives_the_context_a_module_adds_to_mutations_issue_entries_and_views_as_it_gives_it_to_flags() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let schemas = r#"{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},
+      "mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],
+      "issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}"#;
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(format!(
+            r#"{{"schemaVersion":"4","revision":"1","features":{{}},"variables":{{}},"segments":{{"dutch":{{"conditions":[{{"attribute":"country","operator":"equals","value":"nl"}}]}}}},"schemas":{schemas}}}"#
+        ))),
+        log_level: Some(LogLevel::Fatal),
+        modules: vec![Arc::new(Geo(Arc::clone(&seen)))],
+        ..Default::default()
+    });
+    let s = Schemas::new(&f);
+    let at = |issues: &[featurevisor_schemas::Issue]| {
+        issues
+            .iter()
+            .map(|issue| {
+                let path: Vec<String> = issue.path.iter().map(ToString::to_string).collect();
+                format!("{} {}", issue.code, path.join("."))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        at(&s.validate("signUp", &json!({ "name": "Ada" }), None).issues),
+        vec!["required taxId"]
+    );
+    assert_eq!(
+        at(&s
+            .validate("signUp", &json!({ "name": "Ada", "taxId": "x" }), None)
+            .issues),
+        vec!["refine name"]
+    );
+    assert!(
+        s.get("signUp")
+            .with_input(&json!({}), None)
+            .at("taxId")
+            .constraints()
+            .required
+    );
+    // One evaluation per validation and per view, each the schema's own.
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|entry| entry == "schema signUp"));
 }
 
 #[derive(Debug, Deserialize, PartialEq)]

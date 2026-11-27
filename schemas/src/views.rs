@@ -1,28 +1,19 @@
 //! What a handle's members describe with an input: rules with every matching mutation applied, at every depth.
 
-use crate::engine;
+use crate::engine::{self, Matcher};
 use crate::paths::Step;
 use crate::store::{Adjust, Store};
 use crate::values;
-use featurevisor::Context;
 use serde_json::{Map, Value};
-use std::sync::{Arc, Weak};
+use std::rc::Rc;
 
-/// Applies a node's mutations whose conditions match the value at it and the context.
-pub(crate) fn adjuster(store: &Arc<Store>, context: Context, schema: &str) -> Adjust {
-    let store: Weak<Store> = Arc::downgrade(store);
-    let schema = schema.to_string();
-    Arc::new(move |node, value| {
-        let Some(store) = store.upgrade().filter(|_| engine::has_mutations(node)) else {
+/// Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
+pub(crate) fn adjuster(matcher: Matcher<'_>) -> Adjust<'_> {
+    Rc::new(move |node, value| {
+        if !engine::has_mutations(node) {
             return node.clone();
-        };
-        let id = engine::matching_mutations(
-            node,
-            value.unwrap_or(&Value::Null),
-            &context,
-            &store,
-            &schema,
-        );
+        }
+        let id = engine::matching_mutations(node, value.unwrap_or(&Value::Null), matcher);
         engine::mutated_rules(node, &id).unwrap_or_else(|_| node.clone())
     })
 }

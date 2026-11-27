@@ -2,13 +2,13 @@
 //! API, and schemas compiled by the entry the datafile holds, so a datafile that
 //! changes one compiles it again and references resolve at call time.
 
-use crate::engine::{self, Validator};
+use crate::engine::{self, Matcher, Validator};
 use crate::messages::Scope;
 use crate::paths::Step;
 use crate::values;
 use featurevisor::{
-    ConditionReader, Context, Diagnostic, Featurevisor, FeaturevisorModule, LogLevel,
-    MatchConditionsOptions, ModuleApi, Unsubscribe,
+    ConditionReader, Context, Diagnostic, Featurevisor, FeaturevisorModule, LogLevel, ModuleApi,
+    PackageEvaluationRequest, Unsubscribe,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -139,21 +139,26 @@ impl Store {
         Some((entry, validate))
     }
 
-    pub(crate) fn match_conditions(
+    /// Runs the body in the schema's package evaluation, so modules see it as they see a
+    /// getter, and its conditions read the context they leave. Conditions read through the
+    /// SDK, so a segment means in a schema what it means in a flag.
+    pub(crate) fn evaluate<T>(
         &self,
-        conditions: &Value,
-        context: &Context,
-        reader: &ConditionReader,
         schema: &str,
-    ) -> bool {
-        // Conditions read through the SDK, so a segment means in a schema what it means in a flag.
-        let options = MatchConditionsOptions {
-            kind: Some("schema".into()),
-            key: Some(schema.to_string()),
-            readers: HashMap::from([("input".to_string(), Arc::clone(reader))]),
-        };
-        self.api
-            .match_conditions(conditions, Some(context), &options)
+        context: Option<&Context>,
+        body: impl FnOnce(&Context, Matcher<'_>) -> T,
+    ) -> T {
+        let mut request = PackageEvaluationRequest::new("schema", schema);
+        if let Some(context) = context {
+            request = request.with_context(context.clone());
+        }
+        self.api.evaluate(&request, |scope| {
+            let matcher = |conditions: &Value, reader: &ConditionReader| {
+                let readers = HashMap::from([("input".to_string(), Arc::clone(reader))]);
+                scope.match_conditions(conditions, &readers)
+            };
+            body(scope.context(), &matcher)
+        })
     }
 
     fn once(&self, id: String) -> bool {
@@ -254,13 +259,13 @@ pub(crate) struct Location {
     pub required: bool,
 }
 
-pub(crate) type Adjust = Arc<dyn Fn(&Value, Option<&Value>) -> Value + Send + Sync>;
+pub(crate) type Adjust<'a> = std::rc::Rc<dyn Fn(&Value, Option<&Value>) -> Value + 'a>;
 
 /// A walk through a schema for a value: the value, the step a view starts at, and how each node there is adjusted for it.
-pub(crate) struct Walk {
+pub(crate) struct Walk<'a> {
     pub value: Option<Value>,
     pub start: usize,
-    pub adjust: Adjust,
+    pub adjust: Adjust<'a>,
 }
 
 /// Follows a path from a node, through references, properties, array items

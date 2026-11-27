@@ -2,7 +2,7 @@
 
 use crate::checks::{CheckFn, CheckInfo, LookupFn, OptionSource};
 use crate::derived::{self, Constraints, SchemaOption};
-use crate::engine::{self, Position, Run, Validator};
+use crate::engine::{self, Matcher, Position, Run, Validator};
 use crate::issues::{Issue, ParseError, ValidationResult};
 use crate::messages::{self, Lookup, MessageInfo, Sources};
 use crate::paths::{self, PathPart, Step};
@@ -130,13 +130,26 @@ impl SchemaHandle {
     /// Validates a value. Checks in code run in order, after the rules.
     /// A context given is merged over the instance's.
     pub fn validate(&self, value: &Value, context: Option<&Context>) -> ValidationResult {
-        let sources = self.sources(context);
+        // The rules and the checks in code run in the schema's evaluation.
+        self.evaluated(context, |sources, matcher| {
+            self.validate_in(value, context, sources, matcher)
+        })
+    }
+
+    fn validate_in(
+        &self,
+        value: &Value,
+        context: Option<&Context>,
+        sources: &Sources,
+        matcher: Matcher<'_>,
+    ) -> ValidationResult {
         let store = self.store();
         let mut run = Run::new(
             &self.inner.key,
-            &sources,
+            sources,
             self.inner.core.translate.as_ref(),
             store,
+            matcher,
         );
         let located = self.apply_rules(value, &mut run);
         let checks = if located.is_some() {
@@ -191,9 +204,10 @@ impl SchemaHandle {
                 if let Some(code) = code {
                     let reporting = Run::new(
                         &self.inner.key,
-                        &sources,
+                        sources,
                         self.inner.core.translate.as_ref(),
                         store,
+                        matcher,
                     );
                     issues.extend(self.report_check(reporting, &located, code, check, target_path));
                 }
@@ -219,15 +233,17 @@ impl SchemaHandle {
 
     /// The schema's own rules, without checks in code.
     pub fn validate_rules(&self, value: &Value, context: Option<&Context>) -> ValidationResult {
-        let sources = self.sources(context);
-        let mut run = Run::new(
-            &self.inner.key,
-            &sources,
-            self.inner.core.translate.as_ref(),
-            self.store(),
-        );
-        self.apply_rules(value, &mut run);
-        ValidationResult { issues: run.issues }
+        self.evaluated(context, |sources, matcher| {
+            let mut run = Run::new(
+                &self.inner.key,
+                sources,
+                self.inner.core.translate.as_ref(),
+                self.store(),
+                matcher,
+            );
+            self.apply_rules(value, &mut run);
+            ValidationResult { issues: run.issues }
+        })
     }
 
     /// Whether the handle has checks in code.
@@ -402,8 +418,14 @@ impl SchemaHandle {
         }))
     }
 
-    fn sources(&self, given: Option<&Context>) -> Sources {
-        // A view's context, with one given to the call merged over it.
+    /// Runs the body with the sources and matcher of the schema's package evaluation, so
+    /// modules see it and its conditions read the context they leave. A view's context
+    /// comes first, with one given to the call merged over it.
+    fn evaluated<T>(
+        &self,
+        given: Option<&Context>,
+        body: impl FnOnce(&Sources, Matcher<'_>) -> T,
+    ) -> T {
         let mut merged = self
             .inner
             .view
@@ -411,12 +433,16 @@ impl SchemaHandle {
             .map(|view| view.context.clone())
             .unwrap_or_default();
         merged.extend(given.cloned().unwrap_or_default());
-        let f = self.store().f.clone();
-        Sources {
-            form: Arc::clone(&self.inner.form),
-            app: Arc::clone(&self.inner.core.messages),
-            info: MessageInfo::new(move || f.get_context(Some(&merged))),
-        }
+        self.store()
+            .evaluate(&self.inner.key, Some(&merged), |context, matcher| {
+                let context = context.clone();
+                let sources = Sources {
+                    form: Arc::clone(&self.inner.form),
+                    app: Arc::clone(&self.inner.core.messages),
+                    info: MessageInfo::new(move || context.clone()),
+                };
+                body(&sources, matcher)
+            })
     }
 
     fn check_info(&self, context: Option<&Context>) -> CheckInfo {
@@ -428,7 +454,7 @@ impl SchemaHandle {
             .unwrap_or(Value::Null);
         CheckInfo {
             input,
-            context: self.sources(context).info.context().clone(),
+            context: self.evaluated(context, |sources, _| sources.info.context().clone()),
         }
     }
 
@@ -479,7 +505,7 @@ impl SchemaHandle {
                 value.clone(),
             )),
             start: view.start,
-            adjust: views::adjuster(store, run.sources.info.context().clone(), &self.inner.key),
+            adjust: views::adjuster(run.matcher),
         };
         let field = store::locate(store, &node, &self.inner.steps, &[], &[], Some(&walk))?;
         Some(Located {
@@ -586,17 +612,18 @@ impl SchemaHandle {
         let Some((_, validate)) = store.resolve(&self.inner.key) else {
             return Vec::new();
         };
-        let sources = self.sources(given);
-        let mut run = Run::new(&self.inner.key, &sources, None, store);
-        validate(
-            input,
-            &mut run,
-            &Position {
-                path: Vec::new(),
-                lookup: Lookup::default(),
-            },
-        );
-        run.issues
+        self.evaluated(given, |sources, matcher| {
+            let mut run = Run::new(&self.inner.key, sources, None, store, matcher);
+            validate(
+                input,
+                &mut run,
+                &Position {
+                    path: Vec::new(),
+                    lookup: Lookup::default(),
+                },
+            );
+            run.issues
+        })
     }
 
     fn report_check(
@@ -698,21 +725,20 @@ impl SchemaHandle {
             let field = store::locate(store, &root, &self.inner.steps, &[], &[], None)?;
             return Some((field.node, field.required));
         };
-        let adjust = views::adjuster(
-            store,
-            store.f.get_context(Some(&view.context)),
-            &self.inner.key,
-        );
-        let walk = Walk {
-            value: Some(view.values.clone()),
-            start: view.start,
-            adjust: Arc::clone(&adjust),
-        };
-        let field = store::locate(store, &root, &self.inner.steps, &[], &[], Some(&walk))?;
-        Some((
-            views::resolve_tree(&field.node, field.value.as_ref(), &adjust, store, &[]),
-            field.required,
-        ))
+        // A view's mutations match in the schema's evaluation, with the view's context.
+        store.evaluate(&self.inner.key, Some(&view.context), |_, matcher| {
+            let adjust = views::adjuster(matcher);
+            let walk = Walk {
+                value: Some(view.values.clone()),
+                start: view.start,
+                adjust: std::rc::Rc::clone(&adjust),
+            };
+            let field = store::locate(store, &root, &self.inner.steps, &[], &[], Some(&walk))?;
+            Some((
+                views::resolve_tree(&field.node, field.value.as_ref(), &adjust, store, &[]),
+                field.required,
+            ))
+        })
     }
 
     /// What a member derives from the node, kept until the datafile changes.

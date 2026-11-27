@@ -1,9 +1,9 @@
 //! match_conditions on the module API, as the JavaScript SDK's moduleConditions.spec.ts pins it.
 
 use featurevisor::{
-    context, create_featurevisor, ConditionReader, DatafileInput, Diagnostic, EvaluateOptions,
-    Evaluation, EvaluationDependency, EvaluationType, FeaturevisorModule, FeaturevisorOptions,
-    MatchConditionsOptions, ModuleApi,
+    context, create_featurevisor, AttributeValue, ConditionReader, DatafileInput, Diagnostic,
+    EvaluateOptions, Evaluation, EvaluationDependency, EvaluationType, FeaturevisorModule,
+    FeaturevisorOptions, MatchConditionsOptions, ModuleApi, PackageEvaluationRequest,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -32,6 +32,45 @@ impl FeaturevisorModule for Observer {
 
     fn after_evaluation(&self, evaluation: Evaluation, options: &EvaluateOptions) -> Evaluation {
         self.0.lock().unwrap().push((
+            evaluation.feature_key.clone(),
+            options.dependency_of.clone(),
+        ));
+        evaluation
+    }
+}
+
+/// A module that adds context, as one reading a request's country would, and notes what it sees.
+struct Geo {
+    before: Arc<Mutex<Vec<String>>>,
+    after: Seen,
+}
+
+impl FeaturevisorModule for Geo {
+    fn name(&self) -> Option<&str> {
+        Some("geo")
+    }
+
+    fn before_evaluation(&self, mut options: EvaluateOptions) -> EvaluateOptions {
+        if let Some(entry) = options.entry() {
+            let country = match options.context.get("country") {
+                Some(AttributeValue::String(country)) => country.clone(),
+                _ => String::new(),
+            };
+            self.before.lock().unwrap().push(format!(
+                "{} {} {}",
+                entry.kind,
+                entry.key.clone().unwrap_or_default(),
+                country
+            ));
+        }
+        options
+            .context
+            .insert("country".into(), AttributeValue::String("nl".into()));
+        options
+    }
+
+    fn after_evaluation(&self, evaluation: Evaluation, options: &EvaluateOptions) -> Evaluation {
+        self.after.lock().unwrap().push((
             evaluation.feature_key.clone(),
             options.dependency_of.clone(),
         ));
@@ -178,6 +217,46 @@ fn gives_feature_leaves_to_modules_as_dependencies_of_the_packages_entry() {
     assert_eq!(parent.evaluation_type, EvaluationType::Entry);
     assert_eq!(parent.feature_key, None);
     assert_eq!(parent.variable_key, None);
+    let entry = parent.entry.as_ref().unwrap();
+    assert_eq!(entry.kind, "schema");
+    assert_eq!(entry.key.as_deref(), Some("signUp"));
+}
+
+#[test]
+fn evaluates_the_entry_with_the_modules_a_getter_runs_and_answers_in_one_session() {
+    let before = Arc::new(Mutex::new(Vec::new()));
+    let after = Arc::new(Mutex::new(Vec::new()));
+    let (api, _) = setup(vec![Arc::new(Geo {
+        before: Arc::clone(&before),
+        after: Arc::clone(&after),
+    })]);
+    let readers = HashMap::new();
+    let request =
+        PackageEvaluationRequest::new("schema", "signUp").with_context(context!("country" => "de"));
+
+    let result = api.evaluate(&request, |scope| {
+        (
+            scope.context().get("country").cloned(),
+            scope.match_conditions(&json!("dutch"), &readers),
+            scope.match_conditions(&json!([{ "feature": "paid" }]), &readers),
+            scope.match_conditions(&json!("payingDutch"), &readers),
+        )
+    });
+
+    assert_eq!(
+        result,
+        (Some(AttributeValue::String("nl".into())), true, true, true)
+    );
+    assert_eq!(
+        *before.lock().unwrap(),
+        vec!["schema signUp de".to_string()]
+    );
+    // The feature is read once in the evaluation's session, for the entry.
+    let after = after.lock().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0, "paid");
+    let parent = after[0].1.as_ref().unwrap();
+    assert_eq!(parent.evaluation_type, EvaluationType::Entry);
     let entry = parent.entry.as_ref().unwrap();
     assert_eq!(entry.kind, "schema");
     assert_eq!(entry.key.as_deref(), Some("signUp"));

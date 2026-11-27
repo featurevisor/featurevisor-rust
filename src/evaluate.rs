@@ -841,6 +841,38 @@ fn restore_internal_options(options: &mut EvaluateOptions, previous: &EvaluateOp
     options.call_context = previous.call_context.clone();
 }
 
+impl EvaluateOptions {
+    /// The package's entry, such as schema `signUp`, when the evaluation is a
+    /// package's own, made by [`crate::ModuleApi::evaluate`], with an
+    /// [`EvaluationType::Entry`] type.
+    pub fn entry(&self) -> Option<&DependencyEntry> {
+        self.entry.as_ref()
+    }
+}
+
+/// Every module's `before_evaluation` in registration order, as a getter runs them,
+/// for a package's own entry, keeping what each module's options would otherwise lose.
+pub(crate) fn before_modules(mut options: EvaluateOptions) -> Result<EvaluateOptions, String> {
+    let modules = Arc::clone(&options.modules);
+    for module in modules.iter() {
+        let previous = options.clone();
+        options = callback(|| module.before_evaluation(module_options(&options)))
+            .map_err(|error| error.to_string())?;
+        restore_internal_options(&mut options, &previous);
+        options.evaluation_type = previous.evaluation_type;
+        options.entry = previous.entry.clone();
+    }
+    if !modules.is_empty() {
+        if let Some(refresh) = &options.live_state {
+            let current = refresh();
+            options.sticky_features = current.sticky_features;
+            options.sticky_variables = current.sticky_variables;
+            options.data = current.data;
+        }
+    }
+    Ok(options)
+}
+
 pub(crate) fn evaluate_with_modules(options: EvaluateOptions) -> Evaluation {
     // Grow only when needed, without moving callbacks off the calling thread.
     stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {

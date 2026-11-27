@@ -11,7 +11,10 @@ use crate::events::{
     StickyFeaturesSetDetails,
 };
 use crate::helpers::panic_message;
-use crate::modules::{FeaturevisorModule, MatchConditionsOptions, ModuleApi, ModuleSubscription};
+use crate::modules::{
+    ConditionReader, FeaturevisorModule, MatchConditionsOptions, ModuleApi, ModuleSubscription,
+    PackageEvaluationRequest, PackageEvaluationScope,
+};
 use crate::sections::Sections;
 use crate::types::{
     Context, DatafileContent, DatafileInput, EvaluatedFeatures, EvaluatedVariables, Feature,
@@ -225,9 +228,20 @@ impl Featurevisor {
         let instance_for_entry = self.downgrade();
         let instance_for_keys = self.downgrade();
         let instance_for_conditions = self.downgrade();
+        let instance_for_evaluate = self.downgrade();
         let module_name = name.clone();
         let conditions_module_name = name.clone();
+        let evaluate_module_name = name.clone();
         ModuleApi {
+            evaluate: Arc::new(move |request, body| match instance_for_evaluate.upgrade() {
+                Some(instance) => {
+                    instance.evaluate_package(request, body, id, evaluate_module_name.clone())
+                }
+                None => body(&PackageEvaluationScope::new(
+                    request.context.clone().unwrap_or_default(),
+                    &|_, _| false,
+                )),
+            }),
             get_entry: Arc::new(move |section, key| {
                 instance_for_entry
                     .upgrade()
@@ -276,6 +290,77 @@ impl Featurevisor {
             .lock()
             .map(|inner| Arc::clone(&inner.sections))
             .unwrap_or_default()
+    }
+
+    /// A package's own entry, evaluated with the module phases a getter runs before
+    /// evaluating, its body answering conditions in one dependency session.
+    fn evaluate_package(
+        &self,
+        request: &PackageEvaluationRequest,
+        body: &mut dyn FnMut(&PackageEvaluationScope<'_>),
+        module_id: u64,
+        module_name: Option<String>,
+    ) {
+        let mut options =
+            self.evaluate_options(EvaluationType::Entry, "", request.context.as_ref(), None);
+        options.entry = Some(crate::evaluate::DependencyEntry {
+            kind: request.kind.clone(),
+            key: Some(request.key.clone()),
+        });
+        let evaluated = match crate::evaluate::before_modules(options.clone()) {
+            Ok(evaluated) => evaluated,
+            Err(error) => {
+                self.report_package_error(
+                    "beforeEvaluation failed",
+                    error,
+                    request,
+                    module_id,
+                    module_name.clone(),
+                );
+                options
+            }
+        };
+        let matcher = |conditions: &JsonValue, readers: &HashMap<String, ConditionReader>| {
+            let failure = match catch_unwind(AssertUnwindSafe(|| {
+                crate::package_conditions::matches(conditions, &evaluated, readers)
+            })) {
+                Ok(Ok(matched)) => return matched,
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => panic_message(error.as_ref()),
+            };
+            self.report_package_error(
+                "matchConditions failed",
+                failure,
+                request,
+                module_id,
+                module_name.clone(),
+            );
+            false
+        };
+        body(&PackageEvaluationScope::new(
+            evaluated.context.clone(),
+            &matcher,
+        ));
+    }
+
+    fn report_package_error(
+        &self,
+        message: &str,
+        failure: String,
+        request: &PackageEvaluationRequest,
+        module_id: u64,
+        module_name: Option<String>,
+    ) {
+        let mut diagnostic = Diagnostic::new(LogLevel::Error, "evaluation_error", message);
+        diagnostic.module = module_name;
+        diagnostic.original_error = Some(failure);
+        diagnostic
+            .details
+            .insert("type".into(), JsonValue::String(request.kind.clone()));
+        diagnostic
+            .details
+            .insert("key".into(), JsonValue::String(request.key.clone()));
+        self.report_diagnostic(diagnostic, Some(module_id));
     }
 
     /// Answers a package's conditions for a module, in one dependency session whose root is the package's entry.

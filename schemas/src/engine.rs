@@ -8,7 +8,7 @@ use crate::store::Store;
 use crate::values;
 use crate::Translator;
 use featurevisor::{
-    apply_variable_operations, get_portable_timestamp, is_valid_version, Context,
+    apply_variable_operations, get_portable_timestamp, is_valid_version, ConditionReader,
     VariableMutationOperation, VariableValue,
 };
 use serde_json::{Map, Value};
@@ -27,7 +27,12 @@ pub(crate) struct Run<'a> {
     pub shape: usize,
     // How many references the walk follows at this point, which only a value nested as deep can need.
     pub depth: usize,
+    // Answers conditions in the schema's package evaluation, with the context its modules leave.
+    pub matcher: Matcher<'a>,
 }
+
+/// Answers a schema's conditions in its package evaluation, with input leaves reading the value at the node.
+pub(crate) type Matcher<'a> = &'a dyn Fn(&Value, &ConditionReader) -> bool;
 
 impl<'a> Run<'a> {
     pub(crate) fn new(
@@ -35,12 +40,14 @@ impl<'a> Run<'a> {
         sources: &'a Sources,
         translate: Option<&'a Translator>,
         store: &'a Store,
+        matcher: Matcher<'a>,
     ) -> Self {
         Self {
             schema,
             sources,
             translate,
             store,
+            matcher,
             issues: Vec::new(),
             trial: false,
             failed: false,
@@ -951,13 +958,7 @@ pub(crate) fn has_mutations(node: &Value) -> bool {
 }
 
 /// Which of a node's mutations match the value at it, as an id such as "0,2,".
-pub(crate) fn matching_mutations(
-    node: &Value,
-    value: &Value,
-    context: &Context,
-    store: &Store,
-    schema: &str,
-) -> String {
+pub(crate) fn matching_mutations(node: &Value, value: &Value, matcher: Matcher<'_>) -> String {
     // input reads the value at this node, so a mutation in address reads the address's own fields.
     let reader = input_reader(value);
     values::list(node, "mutations")
@@ -965,11 +966,9 @@ pub(crate) fn matching_mutations(
         .flatten()
         .enumerate()
         .filter(|(_, mutation)| {
-            store.match_conditions(
+            matcher(
                 values::child(mutation, "conditions").unwrap_or(&Value::Null),
-                context,
                 &reader,
-                schema,
             )
         })
         .map(|(index, _)| format!("{index},"))
@@ -1021,13 +1020,7 @@ fn compile_mutations(node: &Value) -> Validator {
         .unwrap_or_default();
     let variants: Mutex<HashMap<String, Arc<Variant>>> = Mutex::new(HashMap::new());
     Arc::new(move |value, run, at| {
-        let id = matching_mutations(
-            &node,
-            value,
-            run.sources.info.context(),
-            run.store,
-            run.schema,
-        );
+        let id = matching_mutations(&node, value, run.matcher);
         let cached = variants
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1119,11 +1112,9 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
         let reader = input_reader(value);
         for entry in &entries {
             if !entry.is_object()
-                || !run.store.match_conditions(
+                || !(run.matcher)(
                     values::child(entry, "conditions").unwrap_or(&Value::Null),
-                    run.sources.info.context(),
                     &reader,
-                    run.schema,
                 )
             {
                 continue;
