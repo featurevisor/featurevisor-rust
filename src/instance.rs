@@ -93,6 +93,23 @@ struct Inner {
     state_generation: u64,
 }
 
+impl Inner {
+    /// Whether a diagnostic of the level reaches anyone: `on_diagnostic` or a module's handler.
+    fn receives_diagnostic(&self, level: LogLevel) -> bool {
+        (self.on_diagnostic.is_some() && self.log_level.allows(level))
+            || self
+                .subscriptions
+                .iter()
+                .any(|subscription| subscription.log_level.allows(level))
+    }
+
+    /// Whether an event's details reach anyone: a listener, or a receiver of the diagnostic
+    /// the SDK reports with them, at its level.
+    fn receives_event(&self, event: EventName, level: LogLevel) -> bool {
+        self.emitter.has_listeners(event) || self.receives_diagnostic(level)
+    }
+}
+
 type Snapshot = (
     Arc<DatafileContent>,
     Context,
@@ -495,13 +512,10 @@ impl Featurevisor {
         // Check current subscriptions, since callbacks can change them during
         // an evaluation. No lock is held while constructing or delivering it.
         level == LogLevel::Error
-            || self.inner.lock().is_ok_and(|inner| {
-                (inner.on_diagnostic.is_some() && inner.log_level.allows(level))
-                    || inner
-                        .subscriptions
-                        .iter()
-                        .any(|s| s.log_level.allows(level))
-            })
+            || self
+                .inner
+                .lock()
+                .is_ok_and(|inner| inner.receives_diagnostic(level))
     }
 
     pub(crate) fn normalized_getter_value(&self, evaluation: &Evaluation) -> Option<VariableValue> {
@@ -566,7 +580,16 @@ impl Featurevisor {
             } else {
                 inner.condition_cache.partial(&incoming, &previous)
             };
-            let touched = incoming_entities(&incoming);
+            // Only a datafile_set listener or an info diagnostic receiver reads the details,
+            // so only then are they and the dependency closure worked out. Without them the
+            // index is dropped, and the next update that is read builds it again from the
+            // datafile it has.
+            let wants_details = inner.receives_event(EventName::DatafileSet, LogLevel::Info);
+            let touched = if wants_details {
+                incoming_entities(&incoming)
+            } else {
+                Vec::new()
+            };
             // Sections live beside the datafile, by entry, so modules read them without copying.
             let incoming_sections = std::mem::take(&mut incoming.sections);
             let sections = Arc::new(if replace {
@@ -579,14 +602,20 @@ impl Featurevisor {
             } else {
                 merge_datafile(&previous, incoming)
             };
-            let mut details = datafile_details(
-                &previous,
-                &next,
-                replace,
-                &touched,
-                &mut inner.dependency_index,
-            );
-            details.sections = Sections::changed(&inner.sections, &sections);
+            let details = if wants_details {
+                let mut details = datafile_details(
+                    &previous,
+                    &next,
+                    replace,
+                    &touched,
+                    &mut inner.dependency_index,
+                );
+                details.sections = Sections::changed(&inner.sections, &sections);
+                Some(details)
+            } else {
+                inner.dependency_index = None;
+                None
+            };
             inner.sections = sections;
             inner.datafile = Arc::new(next);
             inner.state_generation += 1;
@@ -601,14 +630,16 @@ impl Featurevisor {
         for error in errors {
             self.report_diagnostic(error, None);
         }
-        let mut diagnostic = Diagnostic::new(LogLevel::Info, "datafile_set", "Datafile set");
-        diagnostic.details = serde_json::to_value(&details)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .map(|value| value.into_iter().collect())
-            .unwrap_or_default();
-        self.report_diagnostic(diagnostic, None);
-        emitter.emit(EventName::DatafileSet, EventDetails::DatafileSet(details));
+        if let Some(details) = details {
+            let mut diagnostic = Diagnostic::new(LogLevel::Info, "datafile_set", "Datafile set");
+            diagnostic.details = serde_json::to_value(&details)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .map(|value| value.into_iter().collect())
+                .unwrap_or_default();
+            self.report_diagnostic(diagnostic, None);
+            emitter.emit(EventName::DatafileSet, EventDetails::DatafileSet(details));
+        }
         true
     }
 
@@ -754,13 +785,7 @@ impl Featurevisor {
             }
             // Only a listener or a debug diagnostic receiver reads the changed keys, so only
             // then are they worked out.
-            let wants_keys = inner.emitter.has_listeners(EventName::ContextSet)
-                || (inner.on_diagnostic.is_some() && inner.log_level.allows(LogLevel::Debug))
-                || inner
-                    .subscriptions
-                    .iter()
-                    .any(|subscription| subscription.log_level.allows(LogLevel::Debug));
-            let keys = if wants_keys {
+            let keys = if inner.receives_event(EventName::ContextSet, LogLevel::Debug) {
                 crate::events::changed_context_keys(&inner.context, &context, !replace)
             } else {
                 Vec::new()
@@ -2187,6 +2212,31 @@ mod tests {
     }
 
     #[test]
+    fn datafile_set_details_nobody_reads_drop_the_index() {
+        let datafile = |revision: &str, hash: &str| {
+            DatafileInput::Json(
+                serde_json::json!({
+                    "schemaVersion": "4", "revision": revision,
+                    "segments": {"nl": {"conditions": {"attribute": "country", "operator": "equals", "value": "nl"}}},
+                    "features": {"flag": {"hash": hash, "bucketBy": "userId", "conditions": "nl", "traffic": []}}
+                })
+                .to_string(),
+            )
+        };
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(datafile("1", "a")),
+            log_level: Some(LogLevel::Fatal),
+            ..Default::default()
+        });
+        let listener = f.on(EventName::DatafileSet, Arc::new(|_: &EventDetails| {}));
+        assert!(f.set_datafile(datafile("2", "b"), false));
+        assert!(f.inner.lock().unwrap().dependency_index.is_some());
+        listener();
+        assert!(f.set_datafile(datafile("3", "c"), false));
+        assert!(f.inner.lock().unwrap().dependency_index.is_none());
+    }
+
+    #[test]
     fn equal_incoming_definitions_reset_diagnostics_but_retain_edges() {
         for schema in ["2", "4"] {
             for replaced in [false, true] {
@@ -2209,6 +2259,8 @@ mod tests {
                     log_level: Some(LogLevel::Error),
                     ..Default::default()
                 });
+                // The index exists for datafile_set details, which a listener reads.
+                let _listener = f.on(EventName::DatafileSet, Arc::new(|_: &EventDetails| {}));
                 assert!(f.set_datafile(make("initial"), replaced));
                 assert!(f.inner.lock().unwrap().dependency_index.is_none());
                 for revision in ["one", "two", "three"] {
@@ -2438,6 +2490,8 @@ mod tests {
                 log_level: Some(LogLevel::Error),
                 ..Default::default()
             });
+            // The index exists for datafile_set details, which a listener reads.
+            let _listener = f.on(EventName::DatafileSet, Arc::new(|_: &EventDetails| {}));
             assert!(f.inner.lock().unwrap().dependency_index.is_none());
             for n in 0..5 {
                 assert!(f.set_datafile(DatafileInput::Json(serde_json::json!({"schemaVersion":"4","revision":n.to_string(),"features":{},"segments":{},"variables":{
@@ -2486,6 +2540,8 @@ mod tests {
                 let errors = errors.clone();
                 move |d:&Diagnostic| {if d.code=="conditions_parse_error" {errors.fetch_add(1,Ordering::SeqCst);}}
             })),..Default::default()});
+        // The index exists for datafile_set details, which a listener reads.
+        let _listener = f.on(EventName::DatafileSet, Arc::new(|_: &EventDetails| {}));
         let old = f.live_state();
         let mut writers = Vec::new();
         for n in 0..20 {
