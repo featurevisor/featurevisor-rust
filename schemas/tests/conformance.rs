@@ -227,7 +227,7 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
     for (name, handle) in handles {
         let wanted = &expected["members"][name];
         assert_eq!(handle.path(), wanted["path"].as_str().unwrap(), "{name}");
-        let field_keys = handle.field_keys();
+        let field_keys: Vec<String> = handle.fields().iter().map(|field| field.name()).collect();
         let wanted_keys: Vec<String> = serde_json::from_value(wanted["fieldKeys"].clone()).unwrap();
         // Maps keep no key order here, so field keys follow an order annotation, then key order.
         if handle.annotations().contains_key("order") {

@@ -288,7 +288,6 @@ fn runs_refinements_after_the_rules_where_they_found_nothing() {
             ..Default::default()
         },
     );
-    assert!(sign_up.has_checks());
     assert!(sign_up.validate(&valid(), None).is_valid());
     let result = sign_up.validate(&json!({ "username": "taken", "password": "long enough", "confirm": "other", "city": "Utrecht" }), None);
     assert_eq!(codes(&result.issues), ["refine", "refine", "refineError"]);
@@ -307,12 +306,6 @@ fn runs_refinements_after_the_rules_where_they_found_nothing() {
         None,
     );
     assert_eq!(codes(&held.issues), ["minLength", "minLength"]);
-    assert!(sign_up
-        .validate_rules(
-            &json!({ "username": "taken", "password": "long enough" }),
-            None
-        )
-        .is_valid());
     // A check that panics reports refineError too.
     let panicking = Schemas::new(&f).get_with(
         "signUp",
@@ -546,7 +539,10 @@ fn rules_change_with_the_context_and_the_input() {
         schemas
             .get("profile")
             .with_input(&json!({}), Some(&context!("country" => "nl")))
-            .field_keys(),
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .collect::<Vec<_>>(),
         ["postcode"]
     );
 }

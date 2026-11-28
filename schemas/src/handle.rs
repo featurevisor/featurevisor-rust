@@ -231,26 +231,6 @@ impl SchemaHandle {
         T::deserialize(value).map_err(ParseError::Deserialize)
     }
 
-    /// The schema's own rules, without checks in code.
-    pub fn validate_rules(&self, value: &Value, context: Option<&Context>) -> ValidationResult {
-        self.evaluated(context, |sources, matcher| {
-            let mut run = Run::new(
-                &self.inner.key,
-                sources,
-                self.inner.core.translate.as_ref(),
-                self.store(),
-                matcher,
-            );
-            self.apply_rules(value, &mut run);
-            ValidationResult { issues: run.issues }
-        })
-    }
-
-    /// Whether the handle has checks in code.
-    pub fn has_checks(&self) -> bool {
-        !self.checks().is_empty()
-    }
-
     /// The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`.
     pub fn at(&self, path: &str) -> SchemaHandle {
         self.handle(path.to_string(), || paths::parse(path))
@@ -259,7 +239,7 @@ impl SchemaHandle {
     /// The handle for one of an object's fields by its key, the same handle `at`
     /// gives when the key reads as itself, and its own for a key such as `a.b`,
     /// `*` or `2024`, which a path would read otherwise.
-    pub fn child(&self, key: &str) -> SchemaHandle {
+    fn child(&self, key: &str) -> SchemaHandle {
         let plain = key.chars().next().is_some_and(|first| {
             !matches!(first, '.' | '[' | ']' | '*') && !first.is_ascii_digit()
         }) && !key.contains(['.', '[', ']']);
@@ -303,7 +283,7 @@ impl SchemaHandle {
     }
 
     /// The keys of an object's fields: those its `order` annotation lists, then the rest in key order.
-    pub fn field_keys(&self) -> Vec<String> {
+    fn field_keys(&self) -> Vec<String> {
         self.derive("fieldKeys", Vec::new(), |node, _| {
             derived::field_keys(node, self.store())
         })
