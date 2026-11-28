@@ -931,7 +931,10 @@ impl Featurevisor {
                 name,
                 module: Arc::clone(&module),
             });
-            Arc::make_mut(&mut inner.module_snapshot).push(Arc::clone(&module));
+            // Evaluations run only the modules that take part in them.
+            if module.takes_part_in_evaluations() {
+                Arc::make_mut(&mut inner.module_snapshot).push(Arc::clone(&module));
+            }
             inner.state_generation += 1;
         }
         let instance = self.downgrade();
@@ -951,7 +954,8 @@ impl Featurevisor {
         let module = self.inner.lock().ok().and_then(|mut inner| {
             let index = inner.modules.iter().position(|module| module.id == id)?;
             let record = inner.modules.remove(index);
-            Arc::make_mut(&mut inner.module_snapshot).remove(index);
+            Arc::make_mut(&mut inner.module_snapshot)
+                .retain(|module| !Arc::ptr_eq(module, &record.module));
             inner.state_generation += 1;
             Some((record.module, record.name))
         });
@@ -993,6 +997,7 @@ impl Featurevisor {
                         inner
                             .modules
                             .iter()
+                            .filter(|record| record.module.takes_part_in_evaluations())
                             .map(|record| Arc::clone(&record.module))
                             .collect(),
                     );

@@ -3,15 +3,55 @@
 //! answered here, and every other leaf by the instance's engine.
 
 use crate::conditions::condition_is_matched;
+use crate::diagnostics::{Diagnostic, LogLevel};
 use crate::evaluate::{unified_conditions, EvaluateOptions, EvaluationError};
 use crate::modules::ConditionReader;
 use crate::types::{AttributeValue, Context, PlainCondition};
 use serde_json::{Map, Value as JsonValue};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const OWN_LEAVES: [&str; 3] = ["attribute", "variable", "feature"];
 
 type Readers = HashMap<String, ConditionReader>;
+
+/// JSON text parsed once per text for the current datafile. Text that does not
+/// parse is reported on every call, as JavaScript does, and never kept.
+fn parsed(text: &str, trimmed: &str, options: &EvaluateOptions) -> Option<Arc<JsonValue>> {
+    let cache = &options.data.condition_cache.package;
+    if let Some(parsed) = cache
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(text)
+    {
+        return Some(Arc::clone(parsed));
+    }
+    match serde_json::from_str::<JsonValue>(trimmed) {
+        Ok(parsed) => {
+            let parsed = Arc::new(parsed);
+            let mut cache = cache.write().unwrap_or_else(|error| error.into_inner());
+            // Text a package makes up at run time cannot grow the cache without bound.
+            if cache.len() >= 1000 {
+                cache.clear();
+            }
+            cache.insert(text.to_string(), Arc::clone(&parsed));
+            Some(parsed)
+        }
+        Err(error) => {
+            let mut diagnostic = Diagnostic::new(
+                LogLevel::Error,
+                "conditions_parse_error",
+                "Error parsing conditions",
+            );
+            diagnostic.original_error = Some(error.to_string());
+            diagnostic
+                .details
+                .insert("conditions".into(), JsonValue::String(text.to_string()));
+            (options.report)(diagnostic);
+            None
+        }
+    }
+}
 
 pub(crate) fn matches(
     conditions: &JsonValue,
@@ -26,9 +66,9 @@ pub(crate) fn matches(
             // Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
             let trimmed = text.trim_start();
             if trimmed.starts_with(['{', '[', '"']) {
-                return match serde_json::from_str::<JsonValue>(trimmed) {
-                    Ok(parsed) => matches(&parsed, options, readers),
-                    Err(_) => Ok(false),
+                return match parsed(text, trimmed, options) {
+                    Some(parsed) => matches(&parsed, options, readers),
+                    None => Ok(false),
                 };
             }
             unified_conditions(conditions, options)

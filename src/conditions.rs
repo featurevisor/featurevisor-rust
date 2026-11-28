@@ -26,6 +26,10 @@ pub(crate) struct ConditionCache {
     #[cfg(test)]
     parsed: RwLock<HashMap<String, Arc<Result<Condition, String>>>>,
     pub(crate) entities: Mutex<crate::normalize::EntityCache>,
+    /// A package's conditions as Core writes them, JSON text, parsed once per
+    /// text for the datafile this cache belongs to.
+    pub(crate) package:
+        std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<JsonValue>>>,
 }
 
 impl ConditionCache {
@@ -43,6 +47,7 @@ impl ConditionCache {
             #[cfg(test)]
             parsed: RwLock::default(),
             entities: Mutex::new(entities),
+            package: std::sync::RwLock::default(),
         }
     }
     #[cfg(test)]

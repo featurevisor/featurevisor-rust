@@ -123,6 +123,14 @@ pub trait FeaturevisorModule: Send + Sync {
     /// Sets up the module and optionally registers diagnostic subscriptions.
     fn setup(&self, _api: &ModuleApi) {}
 
+    /// Whether evaluations run the module's hooks. A module that implements none,
+    /// such as a package that only reads the datafile in `setup`, returns `false`,
+    /// so evaluations skip it and cost what they cost without it. The default is
+    /// `true`, since an implementation cannot see which hooks it overrides.
+    fn takes_part_in_evaluations(&self) -> bool {
+        true
+    }
+
     /// Transforms options before any feature or global variable evaluation.
     fn before_evaluation(&self, options: EvaluateOptions) -> EvaluateOptions {
         options

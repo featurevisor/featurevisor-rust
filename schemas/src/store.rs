@@ -30,6 +30,11 @@ impl FeaturevisorModule for SchemasModule {
     fn setup(&self, api: &ModuleApi) {
         *self.api.lock().unwrap_or_else(|error| error.into_inner()) = Some(api.clone());
     }
+
+    // No hooks, so evaluations skip the module and cost what they did without it.
+    fn takes_part_in_evaluations(&self) -> bool {
+        false
+    }
 }
 
 struct Compiled {
@@ -49,7 +54,6 @@ impl Store {
     pub(crate) fn new(f: &Featurevisor) -> Option<Self> {
         let captured = Arc::new(Mutex::new(None));
         // Only one module on an instance can hold the package's name, so later stores register unnamed.
-        // A module without evaluation hooks costs evaluations nothing.
         let named = !f.has_module(NAME);
         let remove = f
             .add_module(Arc::new(SchemasModule {
