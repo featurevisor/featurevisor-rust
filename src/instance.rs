@@ -744,7 +744,7 @@ impl Featurevisor {
 
     /// Updates the stored context, either merging with or replacing it.
     pub fn set_context(&self, context: Context, replace: bool) {
-        let (context, emitter) = {
+        let (context, keys, emitter) = {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
                 Err(_) => return,
@@ -752,19 +752,34 @@ impl Featurevisor {
             if inner.closed {
                 return;
             }
+            // Only a listener or a debug diagnostic receiver reads the changed keys, so only
+            // then are they worked out.
+            let wants_keys = inner.emitter.has_listeners(EventName::ContextSet)
+                || (inner.on_diagnostic.is_some() && inner.log_level.allows(LogLevel::Debug))
+                || inner
+                    .subscriptions
+                    .iter()
+                    .any(|subscription| subscription.log_level.allows(LogLevel::Debug));
+            let keys = if wants_keys {
+                crate::events::changed_context_keys(&inner.context, &context, !replace)
+            } else {
+                Vec::new()
+            };
             if replace {
                 inner.context = context;
             } else {
                 inner.context.extend(context);
             }
             inner.state_generation += 1;
-            (inner.context.clone(), inner.emitter.clone())
+            (inner.context.clone(), keys, inner.emitter.clone())
         };
+        let keys_value = JsonValue::Array(keys.iter().cloned().map(JsonValue::String).collect());
         emitter.emit(
             EventName::ContextSet,
             EventDetails::ContextSet(ContextSetDetails {
                 context: context.clone(),
                 replaced: replace,
+                keys,
             }),
         );
         let mut diagnostic = Diagnostic::new(
@@ -783,6 +798,7 @@ impl Featurevisor {
         diagnostic
             .details
             .insert("replaced".to_string(), JsonValue::Bool(replace));
+        diagnostic.details.insert("keys".to_string(), keys_value);
         self.report_diagnostic(diagnostic, None);
     }
 
@@ -1831,14 +1847,18 @@ fn datafile_details(
     }
     let mut features: Vec<_> = features.into_iter().collect();
     let mut variables: Vec<_> = variables.into_iter().collect();
+    // Propagation adds features and variables only, so these are the changed definitions.
+    let mut segments: Vec<_> = segments.into_iter().collect();
     features.sort();
     variables.sort();
+    segments.sort();
     DatafileSetDetails {
         revision: next.revision.clone(),
         previous_revision: previous.revision.clone(),
         revision_changed: previous.revision != next.revision,
         features,
         variables,
+        segments,
         replaced,
         sections: HashMap::new(),
     }

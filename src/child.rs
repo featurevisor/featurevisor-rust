@@ -118,7 +118,7 @@ impl FeaturevisorChild {
 
     /// Updates the child context, either merging with or replacing its stored context.
     pub fn set_context(&self, context: Context, replace: bool) {
-        let (context, emitter) = {
+        let (context, keys, emitter) = {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
                 Err(_) => return,
@@ -126,19 +126,26 @@ impl FeaturevisorChild {
             if inner.closed {
                 return;
             }
+            // Only a listener reads the changed keys, so only then are they worked out.
+            let keys = if inner.emitter.has_listeners(EventName::ContextSet) {
+                crate::events::changed_context_keys(&inner.context, &context, !replace)
+            } else {
+                Vec::new()
+            };
             if replace {
                 inner.context = context;
             } else {
                 inner.context.extend(context);
             }
             inner.state_generation += 1;
-            (inner.context.clone(), inner.emitter.clone())
+            (inner.context.clone(), keys, inner.emitter.clone())
         };
         emitter.emit(
             EventName::ContextSet,
             EventDetails::ContextSet(ContextSetDetails {
                 context,
                 replaced: replace,
+                keys,
             }),
         );
     }

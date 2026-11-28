@@ -22,7 +22,7 @@ The Featurevisor Rust SDK evaluates flags, variations and variables in Rust appl
   - [Refresh on an interval](#refresh-on-an-interval)
 - [Child instances](#child-instances)
 - [Events](#events)
-  - [`datafile_set`](#datafile-set)
+  - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
   - [`sticky_features_set`](#sticky_features_set)
   - [`sticky_variables_set`](#sticky_variables_set)
@@ -402,19 +402,63 @@ use featurevisor::{EventDetails, EventName};
 
 let unsubscribe = f.on(EventName::DatafileSet, Arc::new(|details: &EventDetails| {
     if let EventDetails::DatafileSet(set) = details {
-        // set.revision, set.previous_revision, set.replaced,
-        // set.features and set.variables: evaluate them again
+        // set.revision, set.previous_revision, set.revision_changed, set.replaced,
+        // set.features, set.variables and set.segments
+        // evaluate the listed features and variables again
     }
 }));
 
 unsubscribe();
 ```
 
-`DatafileSetDetails` is `#[non_exhaustive]`, so read its fields rather than build it. `replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
+`DatafileSetDetails` is `#[non_exhaustive]`, so read its fields rather than build it. `replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
+
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `["netherlands"]`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
 
 ### `context_set`
 
-Emitted by `set_context`, with `EventDetails::ContextSet` holding the new `context` and `replaced`.
+Emitted by `set_context`:
+
+```rust
+let unsubscribe = f.on(EventName::ContextSet, Arc::new(|details: &EventDetails| {
+    if let EventDetails::ContextSet(set) = details {
+        // set.context is the new instance context
+        // set.keys lists the top level keys whose values changed
+    }
+}));
+```
+
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `{"userId": "user-4", "country": "nl"}`:
+
+```rust
+use featurevisor::{AttributeValue, Context};
+
+f.set_context(
+    Context::from([("country".to_string(), AttributeValue::from("de"))]),
+    false,
+);
+// keys: ["country"]
+
+f.set_context(
+    Context::from([
+        ("country".to_string(), AttributeValue::from("de")),
+        ("plan".to_string(), AttributeValue::from("paid")),
+    ]),
+    false,
+);
+// keys: ["plan"]
+
+f.set_context(
+    Context::from([
+        ("userId".to_string(), AttributeValue::from("user-4")),
+        ("country".to_string(), AttributeValue::from("de")),
+    ]),
+    true,
+);
+// keys: ["plan"]
+```
+
+A replace also lists the keys it removed, as `plan` above. Objects and arrays compare item by item, and numbers by value, so `Integer(30)` and `Double(30.0)` are the same. `keys` is sorted. `ContextSetDetails` is `#[non_exhaustive]` too.
 
 ### `sticky_features_set`
 
