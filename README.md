@@ -606,6 +606,8 @@ impl FeaturevisorModule for AuditModule {
 
 `before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one.
 
+`before_evaluation` also runs when a [schema](#schemas) validates, with `EvaluateOptions::entry()` naming the schema, its `kind` `schema` and its `key`, instead of a feature key, so context it adds reaches the schema's conditions too. `after_evaluation` does not run then, since a validation's result is not an evaluation. Check `entry()` before reading the keys.
+
 The trait cannot tell which methods a module overrides, so every module takes part in evaluations. One that only sets up, such as a package's, returns `false` from `takes_part_in_evaluations`, and evaluations skip it and cost what they did without it.
 
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
