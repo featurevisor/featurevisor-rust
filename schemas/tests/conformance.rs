@@ -220,6 +220,8 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
         ("displayName", sign_up.at("displayName")),
         ("taxId", sign_up.at("taxId")),
         ("businessTaxId", business.at("taxId")),
+        ("newsletter", sign_up.at("newsletter")),
+        ("businessNewsletter", business.at("newsletter")),
         ("business", business.clone()),
         ("checkout", schemas.get("checkout")),
         ("register", schemas.get("register")),
