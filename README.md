@@ -42,10 +42,10 @@ The Featurevisor Rust SDK evaluates flags, variations and variables in Rust appl
   - [Get a handle](#get-a-handle)
   - [Read constraints and choices](#read-constraints-and-choices)
   - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
   - [Choose the messages](#choose-the-messages)
   - [Check in code](#check-in-code)
   - [Options from your application](#options-from-your-application)
-  - [Follow the values typed so far](#follow-the-values-typed-so-far)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
   - [Patterns](#patterns)
@@ -678,13 +678,13 @@ It holds no copy of the schemas. Every call reads the datafile `f` has now, so a
 ### Validate a value
 
 ```rust
-let sign_up = serde_json::json!({
+let value = serde_json::json!({
     "email": "user-1@example.com",
     "displayName": "A",
     "country": "nl",
 });
 
-let result = s.validate("signUp", &sign_up, None);
+let result = s.validate("signUp", &value, None);
 
 if !result.is_valid() {
     // show result.issues beside the form's fields
@@ -738,21 +738,21 @@ if !result.is_valid() {
 let sign_up = s.get("signUp");
 ```
 
-A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the service.
+A handle is one schema as an object your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. It is stable, and reads the current datafile whenever it is used, so keep one for the life of the service.
 
-| Member                                          | What it is                                                                         |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `validate`, `is_valid`, `parse`                 | As on `s`, without the key                                                         |
-| `at(path)`                                      | The handle of one field, such as `at("displayName")`                               |
-| `fields()`                                      | An object's fields' handles, in [order](#read-annotations), each with its `name()` |
-| `constraints()`, `field_constraints()`          | HTML validation attributes, [below](#read-constraints-and-choices)                 |
-| `options()`, `field_options()`, `option(value)` | Its choices, and one of them by value                                              |
-| `kind()`                                        | What its rules make the field, such as `Some("select")`                            |
-| `annotations()`                                 | Its [annotations](#read-annotations)                                               |
-| `with_input(&input, context)`                   | The same handle with an [input](#follow-the-values-typed-so-far)                   |
-| `reads()`                                       | The fields its rules' conditions read                                              |
-| `subscribe(listener)`                           | A call when a [new datafile](#listen-for-changes) changes the schema               |
-| `key()`, `path()`, `name()`                     | The schema's key, and the field's path and own name                                |
+| Member                                          | What it is                                                                                                   |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `validate`, `is_valid`, `parse`                 | As on `s`, without the key                                                                                   |
+| `at(path)`                                      | The handle of one field, such as `at("displayName")`                                                         |
+| `fields()`                                      | An object's fields' handles, in [order](#read-annotations), each with its `name()`                           |
+| `constraints()`, `field_constraints()`          | HTML validation attributes, by field path from `field_constraints()`, [below](#read-constraints-and-choices) |
+| `options()`, `field_options()`, `option(value)` | Its choices, by field path from `field_options()`, and one choice by value                                   |
+| `kind()`                                        | What its rules make the field, such as `Some("select")`                                                      |
+| `annotations()`                                 | Its [annotations](#read-annotations)                                                                         |
+| `with_input(&input, context)`                   | The same handle with an [input](#follow-the-values-typed-so-far)                                             |
+| `reads()`                                       | The fields its rules' conditions read                                                                        |
+| `subscribe(listener)`                           | A call when a [new datafile](#listen-for-changes) changes the schema                                         |
+| `key()`, `path()`, `name()`                     | The schema's key, and the field's path and own name                                                          |
 
 `at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
@@ -799,6 +799,22 @@ sign_up.fields().iter().map(|field| field.path()).collect::<Vec<_>>();
 
 `default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
 
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `with_input(&input, context)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```rust
+let values = serde_json::json!({
+    "accountType": "business",
+    "country": "nl",
+});
+
+sign_up.at("taxId").constraints().required;                         // false
+sign_up.with_input(&values, None).at("taxId").constraints().required; // true
+```
+
+Every member follows the input, at every depth. Make one where you render rather than keeping one. `reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
 ### Choose the messages
 
 `SchemasOptions` words every schema's issues, per code, as a template or a function with `Message::function`:
@@ -820,11 +836,11 @@ let s = Schemas::with_options(&f, SchemasOptions {
 3. The application's, from `SchemasOptions`.
 4. The default, in English.
 
-`translate` on `SchemasOptions` gets each issue, with the message chosen, and returns what the issue says, or `None` to keep it. Keep the text in your translation system, and let schemas and messages hold keys, such as `errors.required`, which `translate` turns into text.
+`translate` on `SchemasOptions` gets each issue, with the message chosen, and returns what the issue says, or `None` to keep it. With translations, schemas and messages hold keys, such as `errors.required`, and `translate` turns each into text.
 
 ### Check in code
 
-Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions::refine`, each a `Refinement` with a key, a path and a check:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions::refine`, each a `Refinement` with a key, a path and a check, and a message and `reads` as it needs them:
 
 ```rust
 use featurevisor_schemas::{HandleOptions, Refinement};
@@ -842,8 +858,9 @@ let result = sign_up.validate(&value, None);
 
 - A check gets the value at its path, and a `CheckInfo` with the whole `input` and the `context`. It returns `Ok(true)` when the value passes.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
+- With an empty path, the check gets the whole value, and runs only when the value has no issue at all. `.reads(["items"])` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns an error or panics gives `refineError`, and validation fails closed.
-- Checks run in order, synchronously. `.reads(["country"])` names fields a check reads, so it waits for them to pass.
+- Checks run in order, synchronously.
 
 ### Options from your application
 
@@ -871,22 +888,6 @@ let suggestions = city.search("am", None)?;
 - `search` returns choices as `SchemaOption`s. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `is_searchable()` says whether a field has one.
 - `lookup` returns what the source says about a value, `Some` with its fields when found, or `None` when there is none. A handle's `lookup(&value, None)` returns the schema's own choice first, then the source's.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
-
-### Follow the values typed so far
-
-A handle's constraints and choices describe the schema's own rules, which no condition changes. `with_input(&input, context)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
-
-```rust
-let values = serde_json::json!({
-    "accountType": "business",
-    "country": "nl",
-});
-
-sign_up.at("taxId").constraints().required;                         // false
-sign_up.with_input(&values, None).at("taxId").constraints().required; // true
-```
-
-Every member follows the input, at every depth. `reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
 
 ### Validate on the server
 

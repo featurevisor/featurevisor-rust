@@ -138,27 +138,23 @@ pub(crate) fn report(
     at: &Position,
     code: &str,
     mut params: Map<String, Value>,
-    path: Option<Vec<PathPart>>,
-    found: Option<&Lookup>,
     own: Option<&str>,
 ) {
     run.failed = true;
-    let path = path.unwrap_or_else(|| at.path.clone());
     if SHAPE_CODES.contains(&code) {
-        run.shapes.push(path.clone());
+        run.shapes.push(at.path.clone());
     }
     if run.trial {
         return;
     }
-    let found = found.unwrap_or(&at.lookup);
     // The field's title, so a message can say {title} is required.
-    if let Some(title) = &found.title {
+    if let Some(title) = &at.lookup.title {
         params.insert("title".into(), Value::String(title.clone()));
     }
-    let message = messages::choose(code, &params, &path, found, run.sources, own);
+    let message = messages::choose(code, &params, &at.path, &at.lookup, run.sources, own);
     let mut issue = Issue {
         message,
-        path,
+        path: at.path.clone(),
         code: code.to_string(),
         params,
         schema: run.schema.to_string(),
@@ -338,8 +334,24 @@ fn compile_const_list(node: &Value) -> Validator {
             .collect();
         let mut found = params([("options", Value::Array(options))]);
         put_titles(&mut found, &entries);
-        report(run, at, "enum", found, None, None, None);
+        report(run, at, "enum", found, None);
     })
+}
+
+/// The branch that takes each kind of value, when every branch can say what it takes and no kind repeats across them.
+fn select_branch(branches: &[Value], store: &Store) -> Option<Vec<(String, usize)>> {
+    let mut select: Vec<(String, usize)> = Vec::new();
+    for (index, branch) in branches.iter().enumerate() {
+        let kinds = resolve_node(branch, store).and_then(|resolved| branch_kinds(&resolved))?;
+        for kind in kinds {
+            match select.iter().find(|(known, _)| *known == kind) {
+                Some((_, other)) if *other != index => return None,
+                Some(_) => {}
+                None => select.push((kind, index)),
+            }
+        }
+    }
+    Some(select)
 }
 
 fn compile_one_of(node: &Value, store: &Store) -> Validator {
@@ -351,36 +363,31 @@ fn compile_one_of(node: &Value, store: &Store) -> Validator {
         .iter()
         .map(|branch| compile_node(branch, store))
         .collect();
+    // Without a reference among the branches, what each takes cannot change, so it is worked out once.
+    let fixed = branch_nodes
+        .iter()
+        .all(|branch| values::string(branch, "schema").is_none())
+        .then(|| select_branch(&branch_nodes, store));
     Arc::new(move |value, run, at| {
-        // The kinds each branch takes, read each time, since a branch's reference can resolve to another schema.
-        let kinds: Option<Vec<Vec<String>>> = branch_nodes
-            .iter()
-            .map(|branch| {
-                resolve_node(branch, run.store).and_then(|resolved| branch_kinds(&resolved))
-            })
-            .collect();
-        let disjoint = kinds.as_ref().filter(|kinds| {
-            kinds.iter().enumerate().all(|(index, set)| {
-                kinds.iter().enumerate().all(|(other_index, other)| {
-                    other_index == index || set.iter().all(|kind| !other.contains(kind))
-                })
-            })
-        });
-        if let Some(kinds) = disjoint {
+        // Read each time otherwise, since a branch's reference can resolve to another schema.
+        let current;
+        let select = match &fixed {
+            Some(select) => select.as_ref(),
+            None => {
+                current = select_branch(&branch_nodes, run.store);
+                current.as_ref()
+            }
+        };
+        if let Some(select) = select {
             // The value's type selects a branch, whose own issues are the ones reported.
             let kind = values::kind_of(value);
-            match kinds
-                .iter()
-                .position(|set| set.iter().any(|item| item == kind))
-            {
-                Some(selected) => branches[selected](value, run, at),
+            match select.iter().find(|(known, _)| known == kind) {
+                Some((_, selected)) => branches[*selected](value, run, at),
                 None => report(
                     run,
                     at,
                     "oneOf",
                     params([("matches", Value::from(0))]),
-                    None,
-                    None,
                     None,
                 ),
             }
@@ -400,8 +407,6 @@ fn compile_one_of(node: &Value, store: &Store) -> Validator {
                 at,
                 "oneOf",
                 params([("matches", Value::from(matches))]),
-                None,
-                None,
                 None,
             );
         }
@@ -425,16 +430,12 @@ fn compile_string(node: &Value) -> Validator {
                 "format",
                 params([("format", Value::from("date-time"))]),
                 None,
-                None,
-                None,
             ),
             Some("semver") if !is_valid_version(text) => report(
                 run,
                 at,
                 "format",
                 params([("format", Value::from("semver"))]),
-                None,
-                None,
                 None,
             ),
             _ => {}
@@ -454,8 +455,6 @@ fn compile_string(node: &Value) -> Validator {
                         ("length", Value::from(length)),
                     ]),
                     None,
-                    None,
-                    None,
                 );
             }
             if let Some(maximum) = max_length
@@ -471,8 +470,6 @@ fn compile_string(node: &Value) -> Validator {
                         ("length", Value::from(length)),
                     ]),
                     None,
-                    None,
-                    None,
                 );
             }
         }
@@ -487,8 +484,6 @@ fn compile_string(node: &Value) -> Validator {
                         "pattern",
                         params([("pattern", Value::from(source.as_str()))]),
                         None,
-                        None,
-                        None,
                     );
                 }
                 Some(regex) if !regex.is_match(text) => report(
@@ -496,8 +491,6 @@ fn compile_string(node: &Value) -> Validator {
                     at,
                     "pattern",
                     params([("pattern", Value::from(source.as_str()))]),
-                    None,
-                    None,
                     None,
                 ),
                 _ => {}
@@ -526,8 +519,6 @@ fn compile_number(node: &Value) -> Validator {
                     ("value", value.clone()),
                 ]),
                 None,
-                None,
-                None,
             );
         }
         if let Some(maximum) = maximum
@@ -542,8 +533,6 @@ fn compile_number(node: &Value) -> Validator {
                     ("maximum", Value::Number(maximum.clone())),
                     ("value", value.clone()),
                 ]),
-                None,
-                None,
                 None,
             );
         }
@@ -573,8 +562,6 @@ fn compile_array(node: &Value, store: &Store) -> Validator {
                     ("count", Value::from(count)),
                 ]),
                 None,
-                None,
-                None,
             );
         }
         if let Some(maximum) = max_items
@@ -590,8 +577,6 @@ fn compile_array(node: &Value, store: &Store) -> Validator {
                     ("count", Value::from(count)),
                 ]),
                 None,
-                None,
-                None,
             );
         }
         if unique {
@@ -603,8 +588,6 @@ fn compile_array(node: &Value, store: &Store) -> Validator {
                     at,
                     "uniqueItems",
                     params([("index", Value::from(repeated))]),
-                    None,
-                    None,
                     None,
                 );
             }
@@ -623,13 +606,26 @@ fn compile_array(node: &Value, store: &Store) -> Validator {
                         ("received", Value::from(values::kind_of(item))),
                     ]),
                     None,
-                    None,
-                    None,
                 ),
                 None => {}
             }
         }
     })
+}
+
+/// Where a key an object has no field for sits, worded by the object's messages, without a title of its own.
+fn untitled(at: &Position, key: &str) -> Position {
+    let mut path = at.path.clone();
+    path.push(PathPart::Key(key.to_string()));
+    Position {
+        path,
+        lookup: lookup(
+            at.lookup.mpath.clone(),
+            at.lookup.scopes.clone(),
+            None,
+            None,
+        ),
+    }
 }
 
 fn compile_object(node: &Value, store: &Store) -> Validator {
@@ -681,14 +677,15 @@ fn compile_object(node: &Value, store: &Store) -> Validator {
                     .and_then(|field| title_of(field, run.store));
                 let mut path = at.path.clone();
                 path.push(PathPart::Key(key.clone()));
-                let found = lookup(mpath, scopes, title, None);
+                let missing = Position {
+                    path,
+                    lookup: lookup(mpath, scopes, title, None),
+                };
                 report(
                     run,
-                    at,
+                    &missing,
                     "required",
                     params([("key", Value::from(key.as_str()))]),
-                    Some(path),
-                    Some(&found),
                     None,
                 );
             }
@@ -702,44 +699,23 @@ fn compile_object(node: &Value, store: &Store) -> Validator {
                 additional(child, run, &at.child(PathPart::Key(key.clone()), "*"));
             } else if properties.is_some() || closed {
                 // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
-                let mut path = at.path.clone();
-                path.push(PathPart::Key(key.clone()));
-                let found = lookup(
-                    at.lookup.mpath.clone(),
-                    at.lookup.scopes.clone(),
-                    None,
-                    None,
-                );
                 report(
                     run,
-                    at,
+                    &untitled(at, key),
                     "additionalProperties",
                     params([("key", Value::from(key.as_str()))]),
-                    Some(path),
-                    Some(&found),
                     None,
                 );
             } else if !values::is_primitive(child) {
                 // Without properties or additionalProperties, an object is flat.
-                let mut path = at.path.clone();
-                path.push(PathPart::Key(key.clone()));
-                let found = lookup(
-                    at.lookup.mpath.clone(),
-                    at.lookup.scopes.clone(),
-                    None,
-                    None,
-                );
-                let found_params = params([
-                    ("type", Value::from("primitive")),
-                    ("received", Value::from(values::kind_of(child))),
-                ]);
                 report(
                     run,
-                    at,
+                    &untitled(at, key),
                     "type",
-                    found_params,
-                    Some(path),
-                    Some(&found),
+                    params([
+                        ("type", Value::from("primitive")),
+                        ("received", Value::from(values::kind_of(child))),
+                    ]),
                     None,
                 );
             }
@@ -764,7 +740,7 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
         return Arc::new(move |value, run, at| {
             if run.depth >= MAX_REFERENCE_DEPTH {
                 run.store.reference_too_deep(run.schema);
-                report(run, at, "refineError", Map::new(), None, None, None);
+                report(run, at, "refineError", Map::new(), None);
                 return;
             }
             match run.store.resolve(&reference) {
@@ -778,8 +754,6 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
                     at,
                     "schemaNotFound",
                     params([("schema", Value::from(reference.as_str()))]),
-                    None,
-                    None,
                     None,
                 ),
             }
@@ -799,8 +773,6 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
                     at,
                     "const",
                     params([("const", constant.clone())]),
-                    None,
-                    None,
                     None,
                 );
             } else if let Some(typed) = &typed {
@@ -822,7 +794,7 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
             }
             let mut found = params([("options", Value::Array(options.clone()))]);
             put_titles(&mut found, &entries);
-            report(run, at, "enum", found, None, None, None);
+            report(run, at, "enum", found, None);
         });
     }
     compile_typed(node, store)
@@ -851,8 +823,6 @@ fn compile_typed(node: &Value, store: &Store) -> Validator {
                     ("type", Value::from(kind)),
                     ("received", Value::from(values::kind_of(value))),
                 ]),
-                None,
-                None,
                 None,
             );
             return;
@@ -1056,7 +1026,7 @@ fn compile_mutations(node: &Value) -> Validator {
             // Operations the interpreter refuses fail closed: no value can be shown to meet rules nobody can read.
             run.store
                 .mutation_failed(run.schema, variant.failure.as_deref().unwrap_or(""));
-            report(run, at, "refineError", Map::new(), None, None, None);
+            report(run, at, "refineError", Map::new(), None);
             return;
         };
         let start = run.issues.len();
@@ -1074,22 +1044,29 @@ fn compile_mutations(node: &Value) -> Validator {
                 .get(at.path.len()..)
                 .unwrap_or(&[])
                 .to_vec();
-            let (rule, whole) = rule_of(&variant.rules, &relative, &run.issues[position].code);
+            // An issue entry's issue sits at its own path, so the mutation is one that changed `issues`.
+            let refine = run.issues[position].code == "refine";
+            let (rule, whole) = if refine {
+                (Vec::new(), false)
+            } else {
+                rule_of(&variant.rules, &relative, &run.issues[position].code)
+            };
+            let sets = |path: &[Value]| {
+                if refine {
+                    path.iter().any(|part| part.as_str() == Some("issues"))
+                } else {
+                    reaches(path, &rule, whole)
+                }
+            };
             for &index in variant.matched.iter().rev() {
                 let mutation = &mutations[index];
-                let paths: Vec<&[Value]> = values::list(mutation, "operations")
+                if values::list(mutation, "operations")
                     .into_iter()
                     .flatten()
-                    .map(|operation| values::list(operation, "path").map_or(&[][..], Vec::as_slice))
-                    .collect();
-                let sets = if run.issues[position].code == "refine" {
-                    paths
-                        .iter()
-                        .any(|path| path.iter().any(|part| part.as_str() == Some("issues")))
-                } else {
-                    paths.iter().any(|path| reaches(path, &rule, whole))
-                };
-                if sets {
+                    .any(|operation| {
+                        sets(values::list(operation, "path").map_or(&[][..], Vec::as_slice))
+                    })
+                {
                     run.issues[position].mutation =
                         values::string(mutation, "key").map(str::to_string);
                     break;
@@ -1125,11 +1102,7 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
                 .unwrap_or_default()];
             crate::views::inputs_of(
                 values::child(entry, "conditions").unwrap_or(&Value::Null),
-                &mut |read| {
-                    if let Some(read) = read.as_str() {
-                        own.push(read.split('.').map(str::to_string).collect());
-                    }
-                },
+                &mut |read| own.push(read.split('.').map(str::to_string).collect()),
             );
             own
         })
@@ -1160,13 +1133,11 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
             {
                 continue;
             }
-            let parts: Vec<String> = values::string(entry, "path")
-                .filter(|path| !path.is_empty())
-                .map(|path| path.split('.').map(str::to_string).collect())
-                .unwrap_or_default();
+            // The entry's own path, read once with the fields it waits for.
+            let parts = &waits[index][0];
             let mut scopes = at.lookup.scopes.clone();
             let mut field: Option<Value> = Some(node.clone());
-            for (index, part) in parts.iter().enumerate() {
+            for (depth, part) in parts.iter().enumerate() {
                 field = field
                     .as_ref()
                     .and_then(|field| resolve_node(field, run.store))
@@ -1177,7 +1148,7 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
                     });
                 own_scopes(
                     field.as_ref(),
-                    at.lookup.mpath.len() + index + 1,
+                    at.lookup.mpath.len() + depth + 1,
                     run.store,
                     &mut scopes,
                     &mut Vec::new(),
@@ -1192,22 +1163,17 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
             path.extend(parts.iter().map(|part| PathPart::Key(part.clone())));
             let mut mpath = at.lookup.mpath.clone();
             mpath.extend(parts.iter().cloned());
-            let found = lookup(
-                mpath,
-                scopes,
-                title,
-                values::string(entry, "message").map(str::to_string),
-            );
+            let target = Position {
+                path,
+                lookup: lookup(
+                    mpath,
+                    scopes,
+                    title,
+                    values::string(entry, "message").map(str::to_string),
+                ),
+            };
             let key = values::child(entry, "key").cloned().unwrap_or(Value::Null);
-            report(
-                run,
-                at,
-                "refine",
-                params([("refine", key)]),
-                Some(path),
-                Some(&found),
-                None,
-            );
+            report(run, &target, "refine", params([("refine", key)]), None);
         }
     })
 }

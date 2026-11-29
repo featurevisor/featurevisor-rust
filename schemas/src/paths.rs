@@ -61,11 +61,12 @@ pub(crate) fn index_of(text: &str) -> Option<usize> {
     valid.then(|| text.parse().ok()).flatten()
 }
 
-fn step(text: &str) -> Step {
+/// What a token of a path means: every value, an index, or else the key, which is the token without its quotes in brackets.
+fn step(text: &str, key: &str) -> Step {
     if text == "*" {
         return Step::Values;
     }
-    index_of(text).map_or_else(|| Step::Key(text.to_string()), Step::Index)
+    index_of(text).map_or_else(|| Step::Key(key.to_string()), Step::Index)
 }
 
 /// A number after a dot or in brackets is an index, so items.0 and items[0] are the same.
@@ -77,14 +78,14 @@ pub(crate) fn parse(path: &str) -> Vec<Step> {
         match character {
             '.' => {
                 if !key.is_empty() {
-                    steps.push(step(&key));
+                    steps.push(step(&key, &key));
                 }
                 key.clear();
                 rest = &rest[1..];
             }
             '[' => {
                 if !key.is_empty() {
-                    steps.push(step(&key));
+                    steps.push(step(&key, &key));
                 }
                 key.clear();
                 let (inside, after) = match rest[1..].find(']') {
@@ -93,16 +94,13 @@ pub(crate) fn parse(path: &str) -> Vec<Step> {
                 };
                 steps.push(if inside.is_empty() {
                     Step::Items
-                } else if inside == "*" {
-                    Step::Values
-                } else if let Some(index) = index_of(inside) {
-                    Step::Index(index)
                 } else {
+                    // Classified before the quotes come off, so ["0"] stays the key 0.
                     let unquoted = inside.strip_prefix('"').unwrap_or(inside);
                     let unquoted = unquoted.strip_prefix('\'').unwrap_or(unquoted);
                     let unquoted = unquoted.strip_suffix('"').unwrap_or(unquoted);
                     let unquoted = unquoted.strip_suffix('\'').unwrap_or(unquoted);
-                    Step::Key(unquoted.to_string())
+                    step(inside, unquoted)
                 });
                 rest = after;
             }
@@ -113,7 +111,7 @@ pub(crate) fn parse(path: &str) -> Vec<Step> {
         }
     }
     if !key.is_empty() {
-        steps.push(step(&key));
+        steps.push(step(&key, &key));
     }
     steps
 }

@@ -133,7 +133,7 @@ pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Val
 }
 
 /// Calls back with the input paths conditions read, in input and valueFrom, through every group.
-pub(crate) fn inputs_of(conditions: &Value, found: &mut dyn FnMut(&Value)) {
+pub(crate) fn inputs_of(conditions: &Value, found: &mut dyn FnMut(&str)) {
     if let Value::String(text) = conditions {
         let text = text.trim();
         if text.starts_with(['{', '[', '"']) {
@@ -152,11 +152,11 @@ pub(crate) fn inputs_of(conditions: &Value, found: &mut dyn FnMut(&Value)) {
     if !conditions.is_object() {
         return;
     }
-    if let Some(input) = values::child(conditions, "input") {
+    if let Some(input) = values::string(conditions, "input") {
         found(input);
     }
     if let Some(input) =
-        values::child(conditions, "valueFrom").and_then(|source| values::child(source, "input"))
+        values::child(conditions, "valueFrom").and_then(|source| values::string(source, "input"))
     {
         found(input);
     }
@@ -186,11 +186,9 @@ pub(crate) fn reads_of(node: Option<&Value>, store: &Store) -> Vec<String> {
                 inputs_of(
                     values::child(entry, "conditions").unwrap_or(&Value::Null),
                     &mut |path| {
-                        if let Some(path) = path.as_str() {
-                            let joined = join(at, path);
-                            if !reads.contains(&joined) {
-                                reads.push(joined);
-                            }
+                        let joined = join(at, path);
+                        if !reads.contains(&joined) {
+                            reads.push(joined);
                         }
                     },
                 );

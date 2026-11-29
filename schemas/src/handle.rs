@@ -240,9 +240,10 @@ impl SchemaHandle {
     /// gives when the key reads as itself, and its own for a key such as `a.b`,
     /// `*` or `2024`, which a path would read otherwise.
     fn child(&self, key: &str) -> SchemaHandle {
-        let plain = key.chars().next().is_some_and(|first| {
-            !matches!(first, '.' | '[' | ']' | '*') && !first.is_ascii_digit()
-        }) && !key.contains(['.', '[', ']']);
+        let plain = !key.is_empty()
+            && key != "*"
+            && paths::index_of(key).is_none()
+            && !key.contains(['.', '[', ']']);
         if plain {
             return self.at(key);
         }
@@ -507,7 +508,7 @@ impl SchemaHandle {
                 path: Vec::new(),
                 lookup: Lookup::default(),
             };
-            engine::report(run, &at, "schemaNotFound", params, None, None, None);
+            engine::report(run, &at, "schemaNotFound", params, None);
             return None;
         };
         (located.validate)(
@@ -642,24 +643,13 @@ impl SchemaHandle {
             "optionSource"
         };
         params.insert(name.into(), Value::from(check.key.as_str()));
-        let at = Position {
-            path: path.clone(),
-            lookup: lookup.clone(),
-        };
+        let at = Position { path, lookup };
         let own = if code == "refineError" {
             None
         } else {
             check.message.as_deref()
         };
-        engine::report(
-            &mut reporting,
-            &at,
-            code,
-            params,
-            Some(path),
-            Some(&lookup),
-            own,
-        );
+        engine::report(&mut reporting, &at, code, params, own);
         reporting.issues
     }
 
@@ -842,4 +832,55 @@ fn is_blocked(
                 .iter()
                 .any(|issue| paths::matches_steps(&issue.path, read))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Schemas;
+    use featurevisor::{create_featurevisor, DatafileInput, FeaturevisorOptions};
+    use std::sync::Arc;
+
+    // A key that starts with a digit but is not an index reads as itself in a path,
+    // so fields and at give one handle for it, as they do for any other such key.
+    #[test]
+    fn a_field_named_like_a_digit_led_key_is_the_handle_at_gives() {
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(
+                r#"{"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{},"schemas":{"account":{"hash":"a1","type":"object","properties":{"2fa":{"type":"boolean"},"2024":{"type":"string"},"a.b":{"type":"string"}}}}}"#.to_string(),
+            )),
+            ..Default::default()
+        });
+        let account = Schemas::new(&f).get("account");
+        for field in account.fields() {
+            match field.name().as_str() {
+                "2fa" => assert!(Arc::ptr_eq(&field.inner, &account.at("2fa").inner)),
+                // Keys a path would read otherwise keep handles of their own.
+                _ => assert!(!Arc::ptr_eq(&field.inner, &account.at(&field.name()).inner)),
+            }
+        }
+        assert_eq!(account.fields().len(), 3);
+    }
+
+    // The store keeps a compiled validator per entry, so a datafile that leaves a schema's
+    // entry as it was compiles nothing again, and one that changes it compiles once.
+    #[test]
+    fn a_datafile_change_keeps_the_validators_of_unchanged_entries() {
+        let file = |revision: &str, other: &str, kept: &str| {
+            DatafileInput::Json(format!(
+                r#"{{"schemaVersion":"4","revision":"{revision}","segments":{{}},"features":{{}},"variables":{{}},"schemas":{{{kept}"other":{{"hash":"{other}","type":"string"}}}}}}"#
+            ))
+        };
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(file("1", "o1", r#""kept":{"hash":"k1","type":"string"},"#)),
+            ..Default::default()
+        });
+        let s = Schemas::new(&f);
+        let store = Arc::clone(&s.get("kept").inner.core.store);
+        let first = store.resolve("kept").unwrap().1;
+        let other = store.resolve("other").unwrap().1;
+        // A merged datafile that does not list an entry leaves its object as it was.
+        f.set_datafile(file("2", "o2", ""), false);
+        assert!(Arc::ptr_eq(&first, &store.resolve("kept").unwrap().1));
+        assert!(!Arc::ptr_eq(&other, &store.resolve("other").unwrap().1));
+    }
 }
