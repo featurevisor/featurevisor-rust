@@ -343,10 +343,12 @@ pub(crate) fn field_keys(node: Option<&Value>, store: &Store) -> Vec<String> {
             }
         }
     }
-    let rest: Vec<String> = keys
+    // The rest in name order, by code point, as every SDK orders them: bytes of UTF-8 sort so.
+    let mut rest: Vec<String> = keys
         .into_iter()
         .filter(|key| !first.contains(key))
         .collect();
+    rest.sort();
     first.extend(rest);
     first
 }

@@ -105,9 +105,10 @@ fn gives_the_context_a_module_adds_to_mutations_issue_entries_and_views_as_it_gi
             .collect::<Vec<_>>()
     };
 
+    // The entry about the name reads no field, so a missing VAT number does not hold it back.
     assert_eq!(
         at(&s.validate("signUp", &json!({ "name": "Ada" }), None).issues),
-        vec!["required taxId"]
+        vec!["required taxId", "refine name"]
     );
     assert_eq!(
         at(&s

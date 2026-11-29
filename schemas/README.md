@@ -2,6 +2,8 @@
 
 This crate validates data against the [schemas](https://featurevisor.com/docs/schemas/) a Featurevisor datafile carries, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
 
+Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+
 ## Installation
 
 ```toml

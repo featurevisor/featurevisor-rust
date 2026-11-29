@@ -24,7 +24,8 @@ pub(crate) struct Run<'a> {
     pub issues: Vec<Issue>,
     pub trial: bool,
     pub failed: bool,
-    pub shape: usize,
+    // The paths of the issues of shape found so far, which hold back the issues entries that read them.
+    pub shapes: Vec<Vec<PathPart>>,
     // How many references the walk follows at this point, which only a value nested as deep can need.
     pub depth: usize,
     // Answers conditions in the schema's package evaluation, with the context its modules leave.
@@ -51,7 +52,7 @@ impl<'a> Run<'a> {
             issues: Vec::new(),
             trial: false,
             failed: false,
-            shape: 0,
+            shapes: Vec::new(),
             depth: 0,
         }
     }
@@ -61,6 +62,7 @@ impl<'a> Run<'a> {
             issues: Vec::new(),
             trial: true,
             failed: false,
+            shapes: Vec::new(),
             ..*self
         }
     }
@@ -141,13 +143,13 @@ pub(crate) fn report(
     own: Option<&str>,
 ) {
     run.failed = true;
+    let path = path.unwrap_or_else(|| at.path.clone());
     if SHAPE_CODES.contains(&code) {
-        run.shape += 1;
+        run.shapes.push(path.clone());
     }
     if run.trial {
         return;
     }
-    let path = path.unwrap_or_else(|| at.path.clone());
     let found = found.unwrap_or(&at.lookup);
     // The field's title, so a message can say {title} is required.
     if let Some(title) = &found.title {
@@ -1097,20 +1099,59 @@ fn compile_mutations(node: &Value) -> Validator {
     })
 }
 
-/// An object's issues: after its own rules, unless an issue of shape sits
-/// anywhere inside it, each entry whose conditions match reports its issue at
-/// its path, with that field's title and the messages around it.
+/// Whether `inner`, a path relative to an object, is `outer` or a path inside it.
+fn at_or_inside(inner: &[PathPart], outer: &[String]) -> bool {
+    inner.len() >= outer.len()
+        && outer
+            .iter()
+            .zip(inner)
+            .all(|(part, own)| own.to_string() == *part)
+}
+
+/// An object's issues: after its own rules, each entry whose conditions match
+/// reports its issue at its path, with that field's title and the messages
+/// around it. An entry waits while an issue of shape sits at or inside its path,
+/// or anywhere in the object for an entry without one, as a check in code does,
+/// or at or inside a field its conditions read.
 fn compile_issues(node: &Value, rules: Validator) -> Validator {
     let node = node.clone();
     let entries = values::list(&node, "issues").cloned().unwrap_or_default();
+    let waits: Vec<Vec<Vec<String>>> = entries
+        .iter()
+        .map(|entry| {
+            let mut own: Vec<Vec<String>> = vec![values::string(entry, "path")
+                .filter(|path| !path.is_empty())
+                .map(|path| path.split('.').map(str::to_string).collect())
+                .unwrap_or_default()];
+            crate::views::inputs_of(
+                values::child(entry, "conditions").unwrap_or(&Value::Null),
+                &mut |read| {
+                    if let Some(read) = read.as_str() {
+                        own.push(read.split('.').map(str::to_string).collect());
+                    }
+                },
+            );
+            own
+        })
+        .collect();
     Arc::new(move |value, run, at| {
-        let shape = run.shape;
+        let before = run.shapes.len();
         rules(value, run, at);
-        if run.shape != shape || !value.is_object() {
+        if !value.is_object() {
             return;
         }
+        let shapes_found: Vec<Vec<PathPart>> = run.shapes[before..]
+            .iter()
+            .map(|path| path[at.path.len().min(path.len())..].to_vec())
+            .collect();
         let reader = input_reader(value);
-        for entry in &entries {
+        for (index, entry) in entries.iter().enumerate() {
+            if shapes_found
+                .iter()
+                .any(|path| waits[index].iter().any(|wait| at_or_inside(path, wait)))
+            {
+                continue;
+            }
             if !entry.is_object()
                 || !(run.matcher)(
                     values::child(entry, "conditions").unwrap_or(&Value::Null),

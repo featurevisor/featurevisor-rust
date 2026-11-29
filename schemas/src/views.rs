@@ -133,7 +133,7 @@ pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Val
 }
 
 /// Calls back with the input paths conditions read, in input and valueFrom, through every group.
-fn inputs_of(conditions: &Value, found: &mut dyn FnMut(&Value)) {
+pub(crate) fn inputs_of(conditions: &Value, found: &mut dyn FnMut(&Value)) {
     if let Value::String(text) = conditions {
         let text = text.trim();
         if text.starts_with(['{', '[', '"']) {

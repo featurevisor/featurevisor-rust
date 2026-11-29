@@ -225,21 +225,15 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
         ("business", business.clone()),
         ("checkout", schemas.get("checkout")),
         ("register", schemas.get("register")),
+        ("profile", schemas.get("profile")),
     ];
     for (name, handle) in handles {
         let wanted = &expected["members"][name];
         assert_eq!(handle.path(), wanted["path"].as_str().unwrap(), "{name}");
         let field_keys: Vec<String> = handle.fields().iter().map(|field| field.name()).collect();
         let wanted_keys: Vec<String> = serde_json::from_value(wanted["fieldKeys"].clone()).unwrap();
-        // Maps keep no key order here, so field keys follow an order annotation, then key order.
-        if handle.annotations().contains_key("order") {
-            assert_eq!(field_keys, wanted_keys, "{name}");
-        } else {
-            let (mut actual, mut wanted_sorted) = (field_keys.clone(), wanted_keys.clone());
-            actual.sort();
-            wanted_sorted.sort();
-            assert_eq!(actual, wanted_sorted, "{name}");
-        }
+        // Fields an order leaves out come in name order by code point, in every SDK.
+        assert_eq!(field_keys, wanted_keys, "{name}");
         assert_eq!(
             handle.kind().map(Value::from).unwrap_or(Value::Null),
             wanted["kind"],
