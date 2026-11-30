@@ -119,7 +119,7 @@ fn gives_the_context_a_module_adds_to_mutations_issue_entries_and_views_as_it_gi
     assert!(
         s.get("signUp")
             .with_input(&json!({}), None)
-            .at("taxId")
+            .field("taxId")
             .constraints()
             .required
     );
@@ -336,9 +336,9 @@ fn looks_up_values_and_suggests_choices_from_option_sources() {
                 .map(|title| Map::from_iter([("title".to_string(), Value::from(*title))])))
         });
     let sign_up = Schemas::new(&f).get_with("signUp", HandleOptions::new().option_source(source));
-    let city = sign_up.at("city");
+    let city = sign_up.field("city");
     assert!(city.is_searchable());
-    assert!(!sign_up.at("username").is_searchable());
+    assert!(!sign_up.field("username").is_searchable());
     let suggestions = city.search("ut", None).unwrap();
     assert_eq!(
         suggestions
@@ -359,7 +359,7 @@ fn looks_up_values_and_suggests_choices_from_option_sources() {
     // The schema's own choices come first.
     assert_eq!(
         sign_up
-            .at("country")
+            .field("country")
             .lookup(&json!("nl"), None)
             .unwrap()
             .unwrap()
@@ -444,7 +444,7 @@ fn reports_a_missing_schema_or_field_as_an_issue_once() {
     );
     let field = schemas
         .get("signUp")
-        .at("address.city")
+        .field("address.city")
         .validate(&json!("x"), None);
     assert_eq!(
         Value::Object(field.issues[0].params.clone()),
@@ -466,13 +466,13 @@ fn reads_the_current_datafile_and_tells_when_a_schema_changes() {
     let changes = Arc::new(Mutex::new(0));
     let counted = Arc::clone(&changes);
     let stop = sign_up.subscribe(move || *counted.lock().unwrap() += 1);
-    assert_eq!(sign_up.at("username").constraints().min_length, Some(3));
+    assert_eq!(sign_up.field("username").constraints().min_length, Some(3));
     // A datafile that leaves the schema alone changes nothing.
     f.set_datafile(datafile("2", "{}"), false);
     assert_eq!(*changes.lock().unwrap(), 0);
     f.set_datafile(datafile("3", r#"{"signUp":{"hash":"s2","type":"object","properties":{"username":{"type":"string","minLength":5}}}}"#), false);
     assert_eq!(*changes.lock().unwrap(), 1);
-    assert_eq!(sign_up.at("username").constraints().min_length, Some(5));
+    assert_eq!(sign_up.field("username").constraints().min_length, Some(5));
     assert_eq!(
         codes(&sign_up.validate(&json!({ "username": "ada" }), None).issues),
         ["minLength"]
@@ -691,7 +691,7 @@ fn a_missing_field_is_not_a_missing_schema() {
     let schemas = Schemas::new(&f);
     let result = schemas
         .get("signUp")
-        .at("nothing")
+        .field("nothing")
         .validate(&json!("x"), None);
     assert_eq!(codes(&result.issues), ["schemaNotFound"]);
     assert_eq!(result.issues[0].params["field"], "nothing");
@@ -741,7 +741,7 @@ fn a_view_follows_the_context_after_it_is_made() {
     let name = Schemas::new(&f)
         .get("account")
         .with_input(&json!({}), None)
-        .at("name");
+        .field("name");
     assert!(!name.constraints().required);
     let mut country = featurevisor::Context::new();
     country.insert("country".into(), AttributeValue::String("nl".into()));

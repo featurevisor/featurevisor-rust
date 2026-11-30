@@ -745,7 +745,7 @@ A handle is one schema as an object your code holds: it validates, and describes
 | Member                                          | What it is                                                                                                   |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `validate`, `is_valid`, `parse`                 | As on `s`, without the key                                                                                   |
-| `at(path)`                                      | The handle of one field, such as `at("displayName")`                                                         |
+| `field(path)`                                   | The handle of one field, such as `field("displayName")`                                                      |
 | `fields()`                                      | An object's fields' handles, in [order](#read-annotations), each with its `name()`                           |
 | `constraints()`, `field_constraints()`          | HTML validation attributes, by field path from `field_constraints()`, [below](#read-constraints-and-choices) |
 | `options()`, `field_options()`, `option(value)` | Its choices, by field path from `field_options()`, and one choice by value                                   |
@@ -756,14 +756,14 @@ A handle is one schema as an object your code holds: it validates, and describes
 | `subscribe(listener)`                           | A call when a [new datafile](#listen-for-changes) changes the schema                                         |
 | `key()`, `path()`, `name()`                     | The schema's key, and the field's path and own name                                                          |
 
-`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
 ### Read constraints and choices
 
 `constraints()` are named after HTML attributes:
 
 ```rust
-let constraints = sign_up.at("displayName").constraints();
+let constraints = sign_up.field("displayName").constraints();
 // required: true, min_length: Some(2), max_length: Some(40)
 
 constraints.attributes();
@@ -779,7 +779,7 @@ constraints.attributes();
 `options()` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(value)` finds one, for showing a value saved earlier:
 
 ```rust
-let country = sign_up.at("country");
+let country = sign_up.field("country");
 
 country.options();                                          // nl, de and be
 country.option(&"nl".into()).and_then(|o| o.title().map(String::from)); // Some("Netherlands")
@@ -811,8 +811,8 @@ let values = serde_json::json!({
     "country": "nl",
 });
 
-sign_up.at("taxId").constraints().required;                         // false
-sign_up.with_input(&values, None).at("taxId").constraints().required; // true
+sign_up.field("taxId").constraints().required;                         // false
+sign_up.with_input(&values, None).field("taxId").constraints().required; // true
 ```
 
 Every member follows the input, at every depth. Make one where you render rather than keeping one. `reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
@@ -877,7 +877,7 @@ let cities = OptionSource::new("cities", "city")
     .message("Choose a city from the list");
 
 let sign_up = s.get_with("signUp", HandleOptions::new().option_source(cities));
-let city = sign_up.with_input(&serde_json::json!({ "country": "nl" }), None).at("city");
+let city = sign_up.with_input(&serde_json::json!({ "country": "nl" }), None).field("city");
 
 let suggestions = city.search("am", None)?;
 // Amsterdam and Amersfoort
@@ -916,7 +916,7 @@ A rule changed in your project reaches the browser and the server at their next 
 `subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns an `Unsubscribe` that stops it:
 
 ```rust
-let stop = s.get("signUp").at("country").subscribe(|| render_choices());
+let stop = s.get("signUp").field("country").subscribe(|| render_choices());
 ```
 
 A datafile whose schema is unchanged calls nothing. `s.close()` stops every listener the instance started and removes its module from the Featurevisor instance.

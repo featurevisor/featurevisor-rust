@@ -256,11 +256,11 @@ impl SchemaHandle {
     }
 
     /// The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`.
-    pub fn at(&self, path: &str) -> SchemaHandle {
+    pub fn field(&self, path: &str) -> SchemaHandle {
         self.handle(path.to_string(), || paths::parse(path))
     }
 
-    /// The handle for one of an object's fields by its key, the same handle `at`
+    /// The handle for one of an object's fields by its key, the same handle `field`
     /// gives when the key reads as itself, and its own for a key such as `a.b`,
     /// `*` or `2024`, which a path would read otherwise.
     fn child(&self, key: &str) -> SchemaHandle {
@@ -269,7 +269,7 @@ impl SchemaHandle {
             && paths::index_of(key).is_none()
             && !key.contains(['.', '[', ']']);
         if plain {
-            return self.at(key);
+            return self.field(key);
         }
         self.handle(format!("\u{0}{key}"), || vec![Step::Key(key.to_string())])
     }
@@ -899,9 +899,12 @@ mod tests {
         let account = Schemas::new(&f).get("account");
         for field in account.fields() {
             match field.name().as_str() {
-                "2fa" => assert!(Arc::ptr_eq(&field.inner, &account.at("2fa").inner)),
+                "2fa" => assert!(Arc::ptr_eq(&field.inner, &account.field("2fa").inner)),
                 // Keys a path would read otherwise keep handles of their own.
-                _ => assert!(!Arc::ptr_eq(&field.inner, &account.at(&field.name()).inner)),
+                _ => assert!(!Arc::ptr_eq(
+                    &field.inner,
+                    &account.field(&field.name()).inner
+                )),
             }
         }
         assert_eq!(account.fields().len(), 3);

@@ -222,12 +222,12 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
     let business = sign_up.with_input(&json!({ "accountType": "business" }), None);
     let handles = [
         ("signUp", sign_up.clone()),
-        ("accountType", sign_up.at("accountType")),
-        ("displayName", sign_up.at("displayName")),
-        ("taxId", sign_up.at("taxId")),
-        ("businessTaxId", business.at("taxId")),
-        ("newsletter", sign_up.at("newsletter")),
-        ("businessNewsletter", business.at("newsletter")),
+        ("accountType", sign_up.field("accountType")),
+        ("displayName", sign_up.field("displayName")),
+        ("taxId", sign_up.field("taxId")),
+        ("businessTaxId", business.field("taxId")),
+        ("newsletter", sign_up.field("newsletter")),
+        ("businessNewsletter", business.field("newsletter")),
         ("business", business.clone()),
         ("checkout", schemas.get("checkout")),
         ("register", schemas.get("register")),
