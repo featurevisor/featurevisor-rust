@@ -65,7 +65,7 @@ The Featurevisor Rust SDK evaluates flags, variations and variables in Rust appl
 
 ```toml
 [dependencies]
-featurevisor = "2.0"
+featurevisor = "3.0"
 ```
 
 The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --precise 0.1.26` if dependency resolution selects a `psm` release that needs a newer compiler. Upgrading an existing application? Follow the [Rust migration guide](https://featurevisor.com/docs/migrations/v4/rust/).
@@ -73,7 +73,7 @@ The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --p
 The [CLI](#cli-usage) is behind the `cli` feature:
 
 ```toml
-featurevisor = { version = "2.0", features = ["cli"] }
+featurevisor = { version = "3.0", features = ["cli"] }
 ```
 
 ## Create an instance
@@ -663,8 +663,8 @@ They are a separate crate, released with the same version as the SDK:
 
 ```toml
 [dependencies]
-featurevisor = "2.0"
-featurevisor-schemas = "2.0"
+featurevisor = "3.0"
+featurevisor-schemas = "3.0"
 ```
 
 Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
@@ -945,8 +945,8 @@ The provider supports the official OpenFeature Rust SDK 0.3.0 and requires Rust 
 
 ```toml
 [dependencies]
-featurevisor = "2.0"
-featurevisor-openfeature = "2.0"
+featurevisor = "3.0"
+featurevisor-openfeature = "3.0"
 open-feature = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
