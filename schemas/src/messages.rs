@@ -13,6 +13,7 @@ pub type MessageFn = Arc<dyn Fn(&Map<String, Value>, &MessageInfo) -> String + S
 
 /// A message: text with placeholders such as `{title} is required`, or a callable.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Message {
     /// Text with `{name}` placeholders filled from the issue's params. `{{` and `}}` write braces.
     Text(String),

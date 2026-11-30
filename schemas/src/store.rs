@@ -7,11 +7,12 @@ use crate::messages::Scope;
 use crate::paths::Step;
 use crate::values;
 use featurevisor::{
-    ConditionReader, Context, Diagnostic, Featurevisor, FeaturevisorModule, LogLevel, ModuleApi,
-    PackageEvaluationRequest, Unsubscribe,
+    ConditionReader, Context, Diagnostic, EventName, Featurevisor, FeaturevisorModule, LogLevel,
+    ModuleApi, PackageEvaluationRequest, Unsubscribe,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SECTION: &str = "schemas";
@@ -47,7 +48,12 @@ pub(crate) struct Store {
     pub(crate) api: ModuleApi,
     remove: Mutex<Option<Unsubscribe>>,
     compiled: Mutex<HashMap<String, Compiled>>,
-    reported: Mutex<HashSet<String>>,
+    /// What was reported for the datafile of a revision, dropped for a new one.
+    reported: Mutex<(String, HashSet<String>)>,
+    /// How often the instance's context or sticky values changed, counted from the first view on.
+    context_changes: Arc<AtomicU64>,
+    watching: Mutex<Vec<Unsubscribe>>,
+    closed: AtomicBool,
 }
 
 impl Store {
@@ -75,11 +81,24 @@ impl Store {
             api,
             remove: Mutex::new(Some(remove)),
             compiled: Mutex::new(HashMap::new()),
-            reported: Mutex::new(HashSet::new()),
+            reported: Mutex::new((String::new(), HashSet::new())),
+            context_changes: Arc::new(AtomicU64::new(0)),
+            watching: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let watching: Vec<Unsubscribe> = self
+            .watching
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain(..)
+            .collect();
+        for stop in watching {
+            stop();
+        }
         if let Some(remove) = self
             .remove
             .lock()
@@ -88,6 +107,32 @@ impl Store {
         {
             remove();
         }
+    }
+
+    /// A number that changes when the instance's context or sticky values do, which a view's
+    /// conditions read. It listens from the first call on, so an instance without a view never
+    /// makes the SDK work out what changed.
+    pub(crate) fn context_version(&self) -> u64 {
+        let mut watching = self
+            .watching
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if watching.is_empty() && !self.closed.load(Ordering::SeqCst) {
+            for event in [
+                EventName::ContextSet,
+                EventName::StickyFeaturesSet,
+                EventName::StickyVariablesSet,
+            ] {
+                let changes = Arc::clone(&self.context_changes);
+                watching.push(self.f.on(
+                    event,
+                    Arc::new(move |_| {
+                        changes.fetch_add(1, Ordering::SeqCst);
+                    }),
+                ));
+            }
+        }
+        self.context_changes.load(Ordering::SeqCst)
     }
 
     pub(crate) fn entry(&self, key: &str) -> Option<Arc<Value>> {
@@ -165,11 +210,17 @@ impl Store {
         })
     }
 
+    /// Whether this is the first time of an id for the current datafile revision.
     fn once(&self, id: String) -> bool {
-        self.reported
+        let revision = self.api.get_revision();
+        let mut reported = self
+            .reported
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(id)
+            .unwrap_or_else(|error| error.into_inner());
+        if reported.0 != revision {
+            *reported = (revision, HashSet::new());
+        }
+        reported.1.insert(id)
     }
 
     fn report(
@@ -224,7 +275,7 @@ impl Store {
     pub(crate) fn reference_too_deep(&self, schema: &str) {
         if self.once(format!("depth {schema}")) {
             let message = format!(
-                "Schema {} follows references more than 128 deep, so it fails the value. A schema that references itself must read deeper into the value each time.",
+                "Schema {} fails the value closed, since the value is nested more than 128 references deep.",
                 values::quote(schema)
             );
             self.report(
@@ -237,7 +288,26 @@ impl Store {
         }
     }
 
-    /// Reports schema_not_found once per key.
+    /// A check in code, or an option source's lookup, that returned an error or panicked, so
+    /// the value it checks fails closed. Reported once per schema and check key.
+    pub(crate) fn check_failed(&self, schema: &str, check: &str, path: &str, error: &str) {
+        if self.once(format!("check {schema}\u{0}{check}")) {
+            let message = format!(
+                "Check {} of schema {} threw or rejected, so the value it checks fails closed.",
+                values::quote(check),
+                values::quote(schema)
+            );
+            self.report(
+                LogLevel::Error,
+                "schema_check_error",
+                message,
+                json!({ "schemaKey": schema, "check": check, "path": path }),
+                Some(error),
+            );
+        }
+    }
+
+    /// Reports schema_not_found once per key and datafile revision.
     pub(crate) fn report_missing(&self, key: &str) {
         if self.once(format!("missing {key}")) {
             let message = format!(
@@ -327,13 +397,14 @@ pub(crate) fn locate(
         required = false;
         match step {
             Step::Key(key) => {
+                // A key `required` lists is required whatever `properties` holds.
+                required = values::list(&resolved, "required")
+                    .is_some_and(|listed| listed.iter().any(|item| item.as_str() == Some(key)));
                 if let Some(property) =
                     values::map(&resolved, "properties").and_then(|properties| properties.get(key))
                 {
                     node = property.clone();
                     mpath.push(key.clone());
-                    required = values::list(&resolved, "required")
-                        .is_some_and(|listed| listed.iter().any(|item| item.as_str() == Some(key)));
                 } else {
                     node = values::child(&resolved, "additionalProperties")
                         .filter(|additional| additional.is_object())?

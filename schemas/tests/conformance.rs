@@ -54,7 +54,13 @@ fn context_of(value: &Value) -> Context {
 }
 
 fn read(path: &str) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    let text = std::fs::read_to_string(path).unwrap();
+    // The fixture nests a value deeper than serde_json reads by default.
+    let mut reader = serde_json::Deserializer::from_str(&text);
+    reader.disable_recursion_limit();
+    let value = serde::Deserialize::deserialize(&mut reader).unwrap();
+    reader.end().unwrap();
+    value
 }
 
 #[test]

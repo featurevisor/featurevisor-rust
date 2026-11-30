@@ -103,9 +103,11 @@ const SHAPE_CODES: [&str; 8] = [
     "format",
 ];
 const TYPES: [&str; 6] = ["string", "integer", "number", "boolean", "array", "object"];
-/// References a walk follows inside one another. Only a schema that references
-/// itself without reading deeper into the value gets this far, and a stack
-/// overflow would abort the process, so the walk fails closed there.
+/// The most references a validation follows inside one another, which limits how
+/// deep a value can nest through them: a tree whose nodes each reference the tree's
+/// schema can be 128 levels deep. A loop of references at one value, which lint
+/// rejects, reaches the limit too. Past it, and before a stack overflow could abort
+/// the process, the walk fails closed.
 const MAX_REFERENCE_DEPTH: usize = 128;
 
 pub(crate) fn lookup(
@@ -152,20 +154,51 @@ pub(crate) fn report(
         params.insert("title".into(), Value::String(title.clone()));
     }
     let message = messages::choose(code, &params, &at.path, &at.lookup, run.sources, own);
-    let mut issue = Issue {
+    run.issues.push(Issue {
         message,
         path: at.path.clone(),
         code: code.to_string(),
         params,
         schema: run.schema.to_string(),
         mutation: None,
+    });
+}
+
+/// Hands each issue from an index on to the application's translator, the last step of its
+/// wording, once mutations have named theirs, so a translator sees `mutation` too.
+pub(crate) fn translate(run: &mut Run<'_>, from: usize) {
+    let Some(translate) = run.translate else {
+        return;
     };
-    if let Some(translate) = run.translate {
-        if let Some(translated) = translate(&issue, &run.sources.info) {
+    for issue in run.issues.iter_mut().skip(from) {
+        if let Some(translated) = translate(issue, &run.sources.info) {
             issue.message = translated;
         }
     }
-    run.issues.push(issue);
+}
+
+/// Where a missing field's issue sits: at the field, worded by the messages for that field, with its title.
+pub(crate) fn missing_field(
+    at: &Position,
+    key: &str,
+    field: Option<&Value>,
+    store: &Store,
+) -> Position {
+    let mut mpath = at.lookup.mpath.clone();
+    mpath.push(key.to_string());
+    let mut scopes = at.lookup.scopes.clone();
+    own_scopes(field, mpath.len(), store, &mut scopes, &mut Vec::new());
+    let mut path = at.path.clone();
+    path.push(PathPart::Key(key.to_string()));
+    Position {
+        path,
+        lookup: lookup(
+            mpath,
+            scopes,
+            field.and_then(|field| title_of(field, store)),
+            None,
+        ),
+    }
 }
 
 /// A node's annotations, over those of the schema it references, so the reference's own win.
@@ -256,6 +289,12 @@ pub(crate) fn own_scopes(
 
 /// The node a reference resolves to, through any chain of references.
 pub(crate) fn resolve_node(node: &Value, store: &Store) -> Option<Arc<Value>> {
+    resolve_keyed(node, store).map(|(resolved, _)| resolved)
+}
+
+/// The node a reference resolves to, with the key of the schema it is the entry of, none for a node
+/// that references nothing. A walk that describes a schema stops at a key already on its way.
+pub(crate) fn resolve_keyed(node: &Value, store: &Store) -> Option<(Arc<Value>, Option<String>)> {
     let mut seen: Vec<String> = Vec::new();
     let mut current = Arc::new(node.clone());
     loop {
@@ -263,7 +302,7 @@ pub(crate) fn resolve_node(node: &Value, store: &Store) -> Option<Arc<Value>> {
             return None;
         }
         let Some(key) = values::string(&current, "schema").map(str::to_string) else {
-            return Some(current);
+            return Some((current, seen.last().cloned()));
         };
         if seen.contains(&key) {
             return None;
@@ -656,39 +695,21 @@ fn compile_object(node: &Value, store: &Store) -> Validator {
         let Some(object) = value.as_object() else {
             return;
         };
-        if let Some(properties) = &properties {
-            for key in &required {
-                if object.contains_key(key) {
-                    continue;
-                }
-                // A missing key's issue is at the key, worded by the messages for that field, with its title.
-                let mut mpath = at.lookup.mpath.clone();
-                mpath.push(key.clone());
-                let mut scopes = at.lookup.scopes.clone();
-                own_scopes(
-                    properties.get(key),
-                    mpath.len(),
-                    run.store,
-                    &mut scopes,
-                    &mut Vec::new(),
-                );
-                let title = properties
-                    .get(key)
-                    .and_then(|field| title_of(field, run.store));
-                let mut path = at.path.clone();
-                path.push(PathPart::Key(key.clone()));
-                let missing = Position {
-                    path,
-                    lookup: lookup(mpath, scopes, title, None),
-                };
-                report(
-                    run,
-                    &missing,
-                    "required",
-                    params([("key", Value::from(key.as_str()))]),
-                    None,
-                );
+        // Each key `required` lists must be there, whatever `properties` holds.
+        for key in &required {
+            if object.contains_key(key) {
+                continue;
             }
+            let field = properties
+                .as_ref()
+                .and_then(|properties| properties.get(key));
+            report(
+                run,
+                &missing_field(at, key, field, run.store),
+                "required",
+                params([("key", Value::from(key.as_str()))]),
+                None,
+            );
         }
         for (key, child) in object {
             if let Some(validate) = compiled.get(key) {
@@ -731,7 +752,7 @@ fn type_matches(kind: &str, value: &Value) -> bool {
         "boolean" => value.is_boolean(),
         "array" => value.is_array(),
         "object" => value.is_object(),
-        _ => true,
+        _ => false,
     }
 }
 
@@ -802,30 +823,42 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
 
 /// A node's rules by its type: the type itself, then the keywords that type takes.
 fn compile_typed(node: &Value, store: &Store) -> Validator {
-    let kind = values::string(node, "type").map(str::to_string);
+    // A type the package does not know, such as `null` or `"date"`, fails every value.
+    let declared = values::child(node, "type").cloned();
+    let kind = declared
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let known = kind.as_deref().is_some_and(|kind| TYPES.contains(&kind));
-    let applies = |own: &[&str]| kind.as_deref().map_or(true, |kind| own.contains(&kind));
+    let applies = |own: &[&str]| match (&declared, kind.as_deref()) {
+        (None, _) => true,
+        (Some(_), Some(kind)) => own.contains(&kind),
+        (Some(_), None) => false,
+    };
     // With a type, only its own keywords can apply, so only they are compiled.
     let string = applies(&["string"]).then(|| compile_string(node));
     let number = applies(&["integer", "number"]).then(|| compile_number(node));
     let array = applies(&["array"]).then(|| compile_array(node, store));
     let object = applies(&["object"]).then(|| compile_object(node, store));
     Arc::new(move |value, run, at| {
-        if let Some(kind) = kind
-            .as_deref()
-            .filter(|kind| known && !type_matches(kind, value))
-        {
-            report(
-                run,
-                at,
-                "type",
-                params([
-                    ("type", Value::from(kind)),
-                    ("received", Value::from(values::kind_of(value))),
-                ]),
-                None,
-            );
-            return;
+        if let Some(declared) = &declared {
+            let matches = known
+                && kind
+                    .as_deref()
+                    .is_some_and(|kind| type_matches(kind, value));
+            if !matches {
+                report(
+                    run,
+                    at,
+                    "type",
+                    params([
+                        ("type", declared.clone()),
+                        ("received", Value::from(values::kind_of(value))),
+                    ]),
+                    None,
+                );
+                return;
+            }
         }
         let validate = match value {
             Value::String(_) => &string,

@@ -211,18 +211,14 @@ fn words_issues_from_the_form_the_application_and_the_translator() {
     let (f, _) = instance();
     let schemas = Schemas::with_options(
         &f,
-        SchemasOptions {
-            messages: HashMap::from([
-                ("required".to_string(), Message::from("{title} is needed")),
-                (
-                    "minLength".to_string(),
-                    Message::function(|params: &Map<String, Value>, _| {
-                        format!("At least {}", params["minLength"])
-                    }),
-                ),
-            ]),
-            ..Default::default()
-        },
+        SchemasOptions::new()
+            .message("required", "{title} is needed")
+            .message(
+                "minLength",
+                Message::function(|params: &Map<String, Value>, _| {
+                    format!("At least {}", params["minLength"])
+                }),
+            ),
     );
     let mut messages: Vec<String> = schemas
         .validate("signUp", &json!({ "password": "x" }), None)
@@ -234,16 +230,11 @@ fn words_issues_from_the_form_the_application_and_the_translator() {
     assert_eq!(messages, ["At least 8", "Username is needed"]);
     let form = schemas.get_with(
         "signUp",
-        HandleOptions {
-            messages: HashMap::from([(
-                "password".to_string(),
-                HashMap::from([(
-                    "minLength".to_string(),
-                    Message::from("Use {minLength} characters or more"),
-                )]),
-            )]),
-            ..Default::default()
-        },
+        HandleOptions::new().message(
+            "password",
+            "minLength",
+            "Use {minLength} characters or more",
+        ),
     );
     let mut messages: Vec<String> = form
         .validate(&json!({ "password": "x" }), None)
@@ -257,10 +248,7 @@ fn words_issues_from_the_form_the_application_and_the_translator() {
         Arc::new(|issue, _| (issue.code == "required").then(|| "Vereist".to_string()));
     let translated = Schemas::with_options(
         &f,
-        SchemasOptions {
-            translate: Some(translate),
-            ..Default::default()
-        },
+        SchemasOptions::new().translate(move |issue, info| translate(issue, info)),
     );
     assert_eq!(
         translated
@@ -276,18 +264,20 @@ fn runs_refinements_after_the_rules_where_they_found_nothing() {
     let (f, _) = instance();
     let sign_up = Schemas::new(&f).get_with(
         "signUp",
-        HandleOptions {
-            refine: vec![
+        HandleOptions::new()
+            .refine(
                 Refinement::new("passwordsMatch", "confirm", |value, info| {
                     Ok(Some(value) == info.read("password"))
                 })
                 .reads(["password"])
                 .message("Passwords must match"),
-                Refinement::new("usernameFree", "username", |value, _| Ok(value != "taken")),
-                Refinement::new("unreachable", "city", |_, _| Err("service down".into())),
-            ],
-            ..Default::default()
-        },
+            )
+            .refine(Refinement::new("usernameFree", "username", |value, _| {
+                Ok(value != "taken")
+            }))
+            .refine(Refinement::new("unreachable", "city", |_, _| {
+                Err("service down".into())
+            })),
     );
     assert!(sign_up.validate(&valid(), None).is_valid());
     let result = sign_up.validate(&json!({ "username": "taken", "password": "long enough", "confirm": "other", "city": "Utrecht" }), None);
@@ -310,12 +300,9 @@ fn runs_refinements_after_the_rules_where_they_found_nothing() {
     // A check that panics reports refineError too.
     let panicking = Schemas::new(&f).get_with(
         "signUp",
-        HandleOptions {
-            refine: vec![Refinement::new("broken", "username", |_, _| {
-                panic!("broken check")
-            })],
-            ..Default::default()
-        },
+        HandleOptions::new().refine(Refinement::new("broken", "username", |_, _| {
+            panic!("broken check")
+        })),
     );
     assert_eq!(
         codes(&panicking.validate(&valid(), None).issues),
@@ -348,13 +335,7 @@ fn looks_up_values_and_suggests_choices_from_option_sources() {
                 .and_then(|value| looked.get(value))
                 .map(|title| Map::from_iter([("title".to_string(), Value::from(*title))])))
         });
-    let sign_up = Schemas::new(&f).get_with(
-        "signUp",
-        HandleOptions {
-            option_sources: vec![source],
-            ..Default::default()
-        },
-    );
+    let sign_up = Schemas::new(&f).get_with("signUp", HandleOptions::new().option_source(source));
     let city = sign_up.at("city");
     assert!(city.is_searchable());
     assert!(!sign_up.at("username").is_searchable());
@@ -641,4 +622,167 @@ fn a_schema_that_references_itself_follows_the_value_and_fails_closed_in_a_loop(
             .count(),
         1
     );
+}
+
+fn full_diagnostics(schemas: &str) -> (Featurevisor, Arc<Mutex<Vec<Diagnostic>>>) {
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&found);
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile("1", schemas)),
+        log_level: Some(LogLevel::Warn),
+        on_diagnostic: Some(Arc::new(move |diagnostic: &Diagnostic| {
+            seen.lock().unwrap().push(diagnostic.clone())
+        })),
+        ..Default::default()
+    });
+    (f, found)
+}
+
+#[test]
+fn a_failing_check_reports_schema_check_error_once_per_revision() {
+    let (f, found) = full_diagnostics(SCHEMAS);
+    let sign_up = Schemas::new(&f).get_with(
+        "signUp",
+        HandleOptions::new()
+            .refine(Refinement::new("down", "city", |_, _| {
+                Err("service down".into())
+            }))
+            .refine(Refinement::new("boom", "username", |_, _| panic!("boom"))),
+    );
+    let value = json!({ "username": "ada", "password": "long enough", "city": "Utrecht" });
+    for _ in 0..2 {
+        assert_eq!(
+            codes(&sign_up.validate(&value, None).issues),
+            ["refineError", "refineError"]
+        );
+    }
+    let reported = |name: &str| {
+        found
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == name)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let errors = reported("schema_check_error");
+    assert_eq!(errors.len(), 2);
+    let down = errors
+        .iter()
+        .find(|d| d.details["check"] == "down")
+        .unwrap();
+    assert_eq!(
+        down.message,
+        r#"Check "down" of schema "signUp" threw or rejected, so the value it checks fails closed."#
+    );
+    assert_eq!(down.level, LogLevel::Error);
+    assert_eq!(down.details["schemaKey"], "signUp");
+    assert_eq!(down.details["path"], "city");
+    assert_eq!(down.original_error.as_deref(), Some("service down"));
+    // A new datafile revision reports again.
+    f.set_datafile(datafile("2", SCHEMAS), false);
+    sign_up.validate(&value, None);
+    assert_eq!(reported("schema_check_error").len(), 4);
+}
+
+#[test]
+fn a_missing_field_is_not_a_missing_schema() {
+    let (f, found) = full_diagnostics(SCHEMAS);
+    let schemas = Schemas::new(&f);
+    let result = schemas
+        .get("signUp")
+        .at("nothing")
+        .validate(&json!("x"), None);
+    assert_eq!(codes(&result.issues), ["schemaNotFound"]);
+    assert_eq!(result.issues[0].params["field"], "nothing");
+    assert!(found
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|d| d.code != "schema_not_found"));
+    schemas.get("absent").validate(&json!("x"), None);
+    schemas.get("absent").validate(&json!("x"), None);
+    let missing = found
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|d| d.code == "schema_not_found")
+        .count();
+    assert_eq!(missing, 1);
+}
+
+#[test]
+fn the_translator_runs_last_and_sees_the_mutation() {
+    let schemas = r#"{"account":{"hash":"a1","type":"object",
+        "properties":{"name":{"type":"string"}},
+        "mutations":[{"key":"needsName","conditions":{"attribute":"country","operator":"equals","value":"nl"},
+          "operations":[{"op":"appendUnique","path":["required"],"value":"name"}]}]}}"#;
+    let (f, _) = full_diagnostics(schemas);
+    let mut country = featurevisor::Context::new();
+    country.insert("country".into(), AttributeValue::String("nl".into()));
+    f.set_context(country, false);
+    let s = Schemas::with_options(
+        &f,
+        SchemasOptions::new().translate(|issue, _| issue.mutation.clone()),
+    );
+    assert_eq!(
+        s.validate("account", &json!({}), None).issues[0].message,
+        "needsName"
+    );
+}
+
+#[test]
+fn a_view_follows_the_context_after_it_is_made() {
+    let schemas = r#"{"account":{"hash":"a1","type":"object",
+        "properties":{"name":{"type":"string"}},
+        "mutations":[{"key":"needsName","conditions":{"attribute":"country","operator":"equals","value":"nl"},
+          "operations":[{"op":"appendUnique","path":["required"],"value":"name"}]}]}}"#;
+    let (f, _) = full_diagnostics(schemas);
+    let name = Schemas::new(&f)
+        .get("account")
+        .with_input(&json!({}), None)
+        .at("name");
+    assert!(!name.constraints().required);
+    let mut country = featurevisor::Context::new();
+    country.insert("country".into(), AttributeValue::String("nl".into()));
+    f.set_context(country, false);
+    assert!(name.constraints().required);
+}
+
+#[test]
+fn an_unknown_type_fails_every_value() {
+    let (f, _) =
+        full_diagnostics(r#"{"odd":{"hash":"o1","type":"date"},"nul":{"hash":"n1","type":null}}"#);
+    let schemas = Schemas::new(&f);
+    for key in ["odd", "nul"] {
+        for value in [json!("x"), json!(1), json!({})] {
+            assert_eq!(codes(&schemas.validate(key, &value, None).issues), ["type"]);
+        }
+    }
+}
+
+#[test]
+fn a_schema_used_twice_keeps_its_constraints_for_each_field() {
+    let (f, _) = full_diagnostics(
+        r#"{"address":{"hash":"a1","type":"object","properties":{"city":{"type":"string","minLength":2}},"required":["city"]},
+            "checkout":{"hash":"c1","type":"object","properties":{"billing":{"schema":"address"},"shipping":{"schema":"address"}}},
+            "tree":{"hash":"t1","type":"object","properties":{"child":{"schema":"tree"},"name":{"type":"string"}}}}"#,
+    );
+    let schemas = Schemas::new(&f);
+    let constraints = schemas.get("checkout").field_constraints();
+    assert_eq!(constraints["billing.city"].min_length, Some(2));
+    assert_eq!(constraints["shipping.city"].min_length, Some(2));
+    // A schema that comes back to itself stops the walk.
+    assert_eq!(schemas.get("tree").field_constraints().len(), 2);
+    let list = Schemas::new(&f);
+    assert!(list.get("tree").kind().is_some());
+}
+
+#[test]
+fn asking_for_a_key_the_datafile_lacks_keeps_no_handle() {
+    let (f, _) = full_diagnostics(SCHEMAS);
+    let schemas = Schemas::new(&f);
+    schemas.get("absent");
+    assert!(!schemas.contains("absent"));
+    assert_eq!(format!("{:?}", schemas), format!("{:?}", Schemas::new(&f)));
 }

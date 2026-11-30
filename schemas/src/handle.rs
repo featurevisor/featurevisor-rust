@@ -32,6 +32,8 @@ enum CheckKind {
 
 struct Check {
     key: String,
+    /// The path as the refinement or source wrote it.
+    written: String,
     message: Option<String>,
     kind: CheckKind,
     steps: Vec<Step>,
@@ -50,6 +52,8 @@ type FieldCache = Option<(Option<String>, Validator, Value, Lookup)>;
 struct Memo {
     version: Option<String>,
     revision: String,
+    /// A view's memo also ends when the instance's context or sticky values change.
+    context: Option<u64>,
     made: HashMap<&'static str, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -152,6 +156,8 @@ impl SchemaHandle {
             matcher,
         );
         let located = self.apply_rules(value, &mut run);
+        // Last, once mutations have named their issues.
+        engine::translate(&mut run, 0);
         let checks = if located.is_some() {
             self.checks()
         } else {
@@ -199,7 +205,25 @@ impl SchemaHandle {
                         CheckKind::Refine(_) => "refine",
                         CheckKind::Lookup(_) => "enum",
                     }),
-                    Ok(Err(_)) | Err(_) => Some("refineError"),
+                    // A check that fails or panics fails closed, and says why once per datafile.
+                    Ok(Err(error)) => {
+                        store.check_failed(
+                            &self.inner.key,
+                            &check.key,
+                            &check.written,
+                            &error.to_string(),
+                        );
+                        Some("refineError")
+                    }
+                    Err(panic) => {
+                        let error = panic
+                            .downcast_ref::<&str>()
+                            .map(|text| text.to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "the check panicked".to_string());
+                        store.check_failed(&self.inner.key, &check.key, &check.written, &error);
+                        Some("refineError")
+                    }
                 };
                 if let Some(code) = code {
                     let reporting = Run::new(
@@ -268,6 +292,14 @@ impl SchemaHandle {
         )
     }
 
+    /// The schema's key for the handle of the schema itself, whose node is its entry.
+    fn own_key(&self) -> Option<&str> {
+        self.inner
+            .steps
+            .is_empty()
+            .then_some(self.inner.key.as_str())
+    }
+
     /// The fields, relative to this handle, that its mutations' and issues' conditions read.
     pub fn reads(&self) -> Vec<String> {
         self.derive("reads", Vec::new(), |_, _| {
@@ -308,7 +340,7 @@ impl SchemaHandle {
     /// An object's fields' constraints by dot path, such as `address.city`.
     pub fn field_constraints(&self) -> BTreeMap<String, Constraints> {
         self.derive("fieldConstraints", BTreeMap::new(), |node, _| {
-            derived::field_constraints(node, self.store())
+            derived::field_constraints(node, self.own_key(), self.store())
         })
     }
 
@@ -322,7 +354,7 @@ impl SchemaHandle {
     /// An object's fields' choices by dot path, for the fields that list some.
     pub fn field_options(&self) -> BTreeMap<String, Vec<SchemaOption>> {
         self.derive("fieldOptions", BTreeMap::new(), |node, _| {
-            derived::field_options(node, self.store())
+            derived::field_options(node, self.own_key(), self.store())
         })
     }
 
@@ -335,7 +367,9 @@ impl SchemaHandle {
 
     /// What the rules make the field, such as `text`, `select` or `date-time`, or None for a oneOf of shapes.
     pub fn kind(&self) -> Option<String> {
-        self.derive("kind", None, |node, _| derived::kind(node, self.store(), 0))
+        self.derive("kind", None, |node, _| {
+            derived::kind(node, self.store(), 0, &[])
+        })
     }
 
     /// Whether an option source suggests choices for this field.
@@ -498,7 +532,10 @@ impl SchemaHandle {
 
     fn apply_rules(&self, value: &Value, run: &mut Run<'_>) -> Option<Located> {
         let Some(located) = self.locate(value, run) else {
-            self.store().report_missing(&self.inner.key);
+            // A field the schema lacks is not a schema the datafile lacks.
+            if self.store().entry(&self.inner.key).is_none() {
+                self.store().report_missing(&self.inner.key);
+            }
             let mut params = Map::new();
             params.insert("schema".into(), Value::from(self.inner.key.as_str()));
             if !self.inner.steps.is_empty() {
@@ -537,6 +574,7 @@ impl SchemaHandle {
                 if own.is_empty() {
                     result.push(Check {
                         key: key.to_string(),
+                        written: path.to_string(),
                         message: message.clone(),
                         kind,
                         steps: owner,
@@ -559,6 +597,7 @@ impl SchemaHandle {
                 let steps = owner[own.len()..].to_vec();
                 result.push(Check {
                     key: key.to_string(),
+                    written: path.to_string(),
                     message: message.clone(),
                     kind,
                     steps,
@@ -650,6 +689,7 @@ impl SchemaHandle {
             check.message.as_deref()
         };
         engine::report(&mut reporting, &at, code, params, own);
+        engine::translate(&mut reporting, 0);
         reporting.issues
     }
 
@@ -711,7 +751,8 @@ impl SchemaHandle {
         })
     }
 
-    /// What a member derives from the node, kept until the datafile changes.
+    /// What a member derives from the node, kept until the datafile changes, and for a view until
+    /// the instance's context or sticky values change too, since its mutations' conditions read them.
     fn derive<T: Clone + Send + Sync + 'static>(
         &self,
         kind: &'static str,
@@ -724,15 +765,17 @@ impl SchemaHandle {
         }
         let version = store.version(&self.inner.key);
         let revision = store.api.get_revision();
+        let context = self.inner.view.as_ref().map(|_| store.context_version());
         {
             let mut memo = lock(&self.inner.memo);
-            let fresh = memo
-                .as_ref()
-                .is_some_and(|memo| memo.version == version && memo.revision == revision);
+            let fresh = memo.as_ref().is_some_and(|memo| {
+                memo.version == version && memo.revision == revision && memo.context == context
+            });
             if !fresh {
                 *memo = Some(Memo {
                     version: version.clone(),
                     revision: revision.clone(),
+                    context,
                     made: HashMap::new(),
                 });
             }
@@ -750,7 +793,10 @@ impl SchemaHandle {
             described.as_ref().is_some_and(|(_, required)| *required),
         );
         let mut memo = lock(&self.inner.memo);
-        if let Some(memo) = memo.as_mut().filter(|memo| memo.version == version) {
+        if let Some(memo) = memo
+            .as_mut()
+            .filter(|memo| memo.version == version && memo.context == context)
+        {
             memo.made.insert(kind, Arc::new(made.clone()));
         }
         made

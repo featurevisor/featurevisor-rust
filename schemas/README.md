@@ -29,6 +29,8 @@ if !result.is_valid() {
 let sign_up: SignUp = schemas.parse("signUp", &body, None)?;
 ```
 
+`SchemasOptions` and `HandleOptions` are built with `new()` and their methods. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them, and a check that returns an error or panics reports one `schema_check_error` diagnostic per schema and check key. A key `required` lists is required without `properties` too, and a check's input in a field's handle is the field's value. Rust has no "no value" for a field's handle, since `null` is a value.
+
 Handles describe a schema's fields for rendering a form, and checks in code run after the rules. See the [Rust SDK documentation](https://featurevisor.com/docs/sdks/rust/#schemas) for handles, messages, refinements and option sources.
 
 ## License

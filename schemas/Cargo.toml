@@ -26,6 +26,10 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[dev-dependencies]
+# The conformance fixture nests a value 129 arrays deep, past serde_json's default limit.
+serde_json = { version = "1", features = ["unbounded_depth"] }
+
 [[bin]]
 name = "featurevisor"
 path = "src/bin/featurevisor.rs"

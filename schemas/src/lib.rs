@@ -65,6 +65,7 @@ pub type CheckError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The application's wording of issues.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct SchemasOptions {
     /// Messages by issue code, such as `required`, under the form's and the schema's own.
     pub messages: HashMap<String, Message>,
@@ -72,8 +73,31 @@ pub struct SchemasOptions {
     pub translate: Option<Translator>,
 }
 
+impl SchemasOptions {
+    /// Options with the default English messages and no translator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The application's message for an issue code, such as `required`, under the form's and the schema's own.
+    pub fn message(mut self, code: impl Into<String>, message: impl Into<Message>) -> Self {
+        self.messages.insert(code.into(), message.into());
+        self
+    }
+
+    /// Words every issue, such as through the application's translations.
+    pub fn translate(
+        mut self,
+        translate: impl Fn(&Issue, &MessageInfo) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.translate = Some(Arc::new(translate));
+        self
+    }
+}
+
 /// What a form adds to a schema's handle.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct HandleOptions {
     /// The form's messages by field path, then by issue code, over every other.
     pub messages: HashMap<String, HashMap<String, Message>>,
@@ -81,6 +105,39 @@ pub struct HandleOptions {
     pub refine: Vec<Refinement>,
     /// Choices for fields from the application.
     pub option_sources: Vec<OptionSource>,
+}
+
+impl HandleOptions {
+    /// Options with no messages, checks or sources.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The form's message for an issue code at a field path, over every other.
+    pub fn message(
+        mut self,
+        path: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<Message>,
+    ) -> Self {
+        self.messages
+            .entry(path.into())
+            .or_default()
+            .insert(code.into(), message.into());
+        self
+    }
+
+    /// A check in code, run in order after the rules.
+    pub fn refine(mut self, refinement: Refinement) -> Self {
+        self.refine.push(refinement);
+        self
+    }
+
+    /// Choices for a field from the application.
+    pub fn option_source(mut self, source: OptionSource) -> Self {
+        self.option_sources.push(source);
+        self
+    }
 }
 
 pub(crate) struct Core {
@@ -182,20 +239,26 @@ impl Schemas {
         })
     }
 
-    /// A schema's handle, the same one for the same key.
+    /// A schema's handle, the same one for the same key. A key the datafile lacks gets a handle
+    /// that is not kept, which reports the missing schema when used.
     pub fn get(&self, key: &str) -> SchemaHandle {
-        self.handles
+        let mut handles = self
+            .handles
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(key.to_string())
-            .or_insert_with(|| {
-                SchemaHandle::new(
-                    Arc::clone(&self.core),
-                    key,
-                    Arc::new(HandleOptions::default()),
-                )
-            })
-            .clone()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(handle) = handles.get(key) {
+            return handle.clone();
+        }
+        let handle = SchemaHandle::new(
+            Arc::clone(&self.core),
+            key,
+            Arc::new(HandleOptions::default()),
+        );
+        // Only for a key the datafile has, so asking for keys it lacks keeps nothing.
+        if self.core.store.entry(key).is_some() {
+            handles.insert(key.to_string(), handle.clone());
+        }
+        handle
     }
 
     /// A schema's handle with a form's messages, refinements and option sources.

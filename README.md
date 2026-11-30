@@ -822,16 +822,12 @@ Every member follows the input, at every depth. Make one where you render rather
 `SchemasOptions` words every schema's issues, per code, as a template or a function with `Message::function`:
 
 ```rust
-use featurevisor_schemas::{Message, SchemasOptions};
-use std::collections::HashMap;
+use featurevisor_schemas::SchemasOptions;
 
-let s = Schemas::with_options(&f, SchemasOptions {
-    messages: HashMap::from([("required".to_string(), Message::from("This field is required"))]),
-    ..Default::default()
-});
+let s = Schemas::with_options(&f, SchemasOptions::new().message("required", "This field is required"));
 ```
 
-`HandleOptions { messages, .. }` with `s.get_with` words one form, by field and code. For each issue, the first of these that words it wins:
+`SchemasOptions` and `HandleOptions` are built with `new()` and their methods, since they may gain fields. `HandleOptions::new().message("password", "minLength", "...")` with `s.get_with` words one form, by field and code. For each issue, the first of these that words it wins:
 
 1. A check in code's own message, then the form's.
 2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
@@ -847,13 +843,15 @@ Some checks need your application, such as whether a display name is taken. Give
 ```rust
 use featurevisor_schemas::{HandleOptions, Refinement};
 
-let sign_up = s.get_with("signUp", HandleOptions {
-    refine: vec![Refinement::new("nameAvailable", "displayName", |value, _info| {
-        Ok(names.is_available(value.as_str().unwrap_or_default()))
-    })
-    .message("That display name is taken")],
-    ..Default::default()
-});
+let sign_up = s.get_with(
+    "signUp",
+    HandleOptions::new().refine(
+        Refinement::new("nameAvailable", "displayName", |value, _info| {
+            Ok(names.is_available(value.as_str().unwrap_or_default()))
+        })
+        .message("That display name is taken"),
+    ),
+);
 
 let result = sign_up.validate(&value, None);
 ```
@@ -861,7 +859,8 @@ let result = sign_up.validate(&value, None);
 - A check gets the value at its path, and a `CheckInfo` with the whole `input` and the `context`. It returns `Ok(true)` when the value passes.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - With an empty path, the check gets the whole value, and runs only when the value has no issue at all. `.reads(["items"])` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
-- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns an error or panics gives `refineError`, and validation fails closed.
+- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns an error or panics gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic per schema and check key says why, with `schemaKey`, `check` and `path` in its details.
+- In the handle of a field, a check's `input` is the field's value. In a view made from the schema's root with `with_input`, it is the whole input with the field's value in its place.
 - Checks run in order, synchronously.
 
 ### Options from your application
@@ -877,10 +876,7 @@ let cities = OptionSource::new("cities", "city")
     .lookup(|city, info| Ok(city_index.find(&info.input["country"], city)))
     .message("Choose a city from the list");
 
-let sign_up = s.get_with("signUp", HandleOptions {
-    option_sources: vec![cities],
-    ..Default::default()
-});
+let sign_up = s.get_with("signUp", HandleOptions::new().option_source(cities));
 let city = sign_up.with_input(&serde_json::json!({ "country": "nl" }), None).at("city");
 
 let suggestions = city.search("am", None)?;
@@ -927,7 +923,9 @@ A datafile whose schema is unchanged calls nothing. `s.close()` stops every list
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, or that the `regex` crate cannot compile, such as one with lookbehind, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, or that the `regex` crate cannot compile, such as one with lookbehind, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a check that returns an error or panics, with `schema_check_error`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed with `refineError` and one `schema_reference_depth` diagnostic. Each of these diagnostics is reported once per datafile revision.
+
+A key `required` lists is required whether or not the object has `properties`, so an object with `additionalProperties` only reports each missing key as `required`, and an unknown `type` fails every value with a `type` issue. Rust has no "no value" for a field's handle, since `validate` takes a JSON value and `null` is one, so a field validated alone is never read as absent.
 
 ## Close
 
@@ -1028,9 +1026,9 @@ Install the optional CLI with Cargo, from `featurevisor-schemas` so schema specs
 cargo install featurevisor-schemas --version "^2.0" --features cli
 ```
 
-`cargo install featurevisor --features cli` installs the same CLI without schemas, where each schema spec case fails asking for them. Both binaries are named `featurevisor`, so in this repository build them one package at a time, as `make build` does.
+`cargo install featurevisor --features cli` installs the same CLI without schemas, where each schema spec case fails asking for them. Both binaries are named `featurevisor`, so in this repository build them one package at a time. `make build` does not build the one with schema specs, so use `cargo build -p featurevisor-schemas --features cli` for it.
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0

@@ -8,6 +8,7 @@ use std::fmt;
 
 /// One problem with a value, with what an application needs to word it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Issue {
     /// The issue worded, such as `Value at "email" is required.`.
     pub message: String,
@@ -47,6 +48,7 @@ impl fmt::Display for Issue {
 /// Issues' messages grouped by field, in the shape of Zod's flattenError.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct FlattenedIssues {
     /// Messages about the value as a whole.
     pub form_errors: Vec<String>,
@@ -74,6 +76,7 @@ impl FlattenedIssues {
 
 /// What validating a value found: its issues, none when it passes.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ValidationResult {
     /// The issues found, in the order the rules and checks reported them.
     pub issues: Vec<Issue>,
@@ -91,7 +94,7 @@ impl ValidationResult {
     }
 
     /// Ok when the value passed, or the issues as a [`ValidationError`].
-    pub fn into_result(self, schema: &str) -> Result<(), ValidationError> {
+    pub(crate) fn into_result(self, schema: &str) -> Result<(), ValidationError> {
         if self.is_valid() {
             Ok(())
         } else {
@@ -105,6 +108,7 @@ impl ValidationResult {
 
 /// A value that failed its schema, with the issues found.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ValidationError {
     /// The schema's key.
     pub schema: String,
@@ -139,6 +143,7 @@ impl std::error::Error for ValidationError {}
 /// Why [`parse`](crate::SchemaHandle::parse) gave no value: the value failed its schema, or
 /// passed it but does not deserialize into the type asked for.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ParseError {
     /// The value failed its schema.
     Invalid(ValidationError),

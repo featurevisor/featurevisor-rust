@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 
 /// What a check in code gets besides the value at its path: the whole input and the context.
+#[non_exhaustive]
 pub struct CheckInfo {
     /// The whole input, or nothing for a field's handle outside a view.
     pub input: Value,
@@ -16,6 +17,11 @@ pub struct CheckInfo {
 }
 
 impl CheckInfo {
+    /// What a check gets, for calling a check of your own in a test.
+    pub fn new(input: Value, context: Context) -> Self {
+        Self { input, context }
+    }
+
     /// The value at a path in the input, such as `password` or `items.0.name`.
     pub fn read(&self, path: &str) -> Option<&Value> {
         let mut current = &self.input;
@@ -54,6 +60,7 @@ pub type LookupFn =
 /// .message("Passwords must match");
 /// ```
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Refinement {
     /// The refinement's key, which its issue names in `params.refine`.
     pub key: String,
@@ -100,6 +107,7 @@ impl Refinement {
 /// service: search suggests them as a person types, and lookup checks a value
 /// when validating, reporting `enum` when it finds nothing.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct OptionSource {
     /// The source's key, which its issue names in `params.optionSource`.
     pub key: String,
