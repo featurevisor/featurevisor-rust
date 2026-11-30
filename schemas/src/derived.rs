@@ -1,0 +1,463 @@
+//! What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
+
+use crate::engine;
+use crate::store::Store;
+use crate::values;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+/// A backstop for walks that follow a chain of branches, which also stop at a schema on their way.
+const MAX_DEPTH: usize = 64;
+
+/// The HTML validation attributes a field's rules imply, None where the rules set none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Constraints {
+    /// Whether the object the field sits in requires it, and an empty value fails it.
+    pub required: bool,
+    /// A string's least length, in characters.
+    pub min_length: Option<u64>,
+    /// A string's greatest length, in characters.
+    pub max_length: Option<u64>,
+    /// A number's least value.
+    pub min: Option<f64>,
+    /// A number's greatest value.
+    pub max: Option<f64>,
+    /// 1 for an integer.
+    pub step: Option<u64>,
+    /// Whether the field holds a list.
+    pub multiple: bool,
+}
+
+impl Constraints {
+    /// The constraints as HTML attributes, only those set, such as `required` and `maxlength`.
+    pub fn attributes(&self) -> Vec<(&'static str, String)> {
+        let mut attributes = Vec::new();
+        if self.required {
+            attributes.push(("required", String::new()));
+        }
+        if let Some(value) = self.min_length {
+            attributes.push(("minlength", value.to_string()));
+        }
+        if let Some(value) = self.max_length {
+            attributes.push(("maxlength", value.to_string()));
+        }
+        if let Some(value) = self.min {
+            attributes.push(("min", value.to_string()));
+        }
+        if let Some(value) = self.max {
+            attributes.push(("max", value.to_string()));
+        }
+        if let Some(value) = self.step {
+            attributes.push(("step", value.to_string()));
+        }
+        if self.multiple {
+            attributes.push(("multiple", String::new()));
+        }
+        attributes
+    }
+}
+
+/// A choice a field allows, as its value with what the schema or a source says about it, such as its title.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SchemaOption {
+    /// The choice's value.
+    pub value: Value,
+    /// What the schema or the source says about the choice, its value included.
+    pub fields: Map<String, Value>,
+}
+
+impl SchemaOption {
+    /// A choice of a value, with nothing said about it yet.
+    pub fn new(value: impl Into<Value>) -> Self {
+        let value = value.into();
+        let mut fields = Map::new();
+        fields.insert("value".into(), value.clone());
+        Self { value, fields }
+    }
+
+    /// The same choice with a field said about it, such as its title.
+    pub fn with(mut self, name: &str, field: impl Into<Value>) -> Self {
+        self.fields.insert(name.to_string(), field.into());
+        self.fields.insert("value".into(), self.value.clone());
+        self
+    }
+
+    pub(crate) fn from_entry(value: Value, entry: Option<&Map<String, Value>>) -> Self {
+        let mut fields = entry.cloned().unwrap_or_default();
+        fields.insert("value".into(), value.clone());
+        Self { value, fields }
+    }
+
+    /// Its title, when the schema or the source gives one.
+    pub fn title(&self) -> Option<&str> {
+        self.fields.get("title").and_then(Value::as_str)
+    }
+}
+
+impl Serialize for SchemaOption {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.fields.serialize(serializer)
+    }
+}
+
+fn non_null_branch(node: &Value, store: &Store) -> Option<Value> {
+    let Some(branches) = values::list(node, "oneOf") else {
+        return Some(node.clone());
+    };
+    let branches: Vec<_> = branches
+        .iter()
+        .filter_map(|branch| engine::resolve_node(branch, store))
+        .filter(|branch| values::child(branch, "const") != Some(&Value::Null))
+        .collect();
+    (branches.len() == 1).then(|| (*branches[0]).clone())
+}
+
+fn is_object_node(node: &Value) -> bool {
+    node.is_object()
+        && (values::string(node, "type") == Some("object")
+            || (!values::has(node, "type") && values::map(node, "properties").is_some()))
+}
+
+fn takes_null(node: &Value, store: &Store, depth: usize) -> bool {
+    let Some(resolved) = engine::resolve_node(node, store).filter(|_| depth <= MAX_DEPTH) else {
+        return false;
+    };
+    if let Some(constant) = values::child(&resolved, "const") {
+        return constant.is_null();
+    }
+    if let Some(options) = values::list(&resolved, "enum") {
+        return options.iter().any(Value::is_null);
+    }
+    values::list(&resolved, "oneOf").is_some_and(|branches| {
+        branches
+            .iter()
+            .any(|branch| takes_null(branch, store, depth + 1))
+    })
+}
+
+fn is_boolean_choice(values: Option<&[Value]>) -> bool {
+    values.is_some_and(|values| {
+        values.iter().any(Value::is_boolean)
+            && values
+                .iter()
+                .all(|value| value.is_boolean() || value.is_null())
+    })
+}
+
+fn empty_fails(rules: &Value, store: &Store) -> bool {
+    match values::string(rules, "type") {
+        Some("boolean") => false,
+        Some("array") => values::number(rules, "minItems")
+            .and_then(|minimum| minimum.as_f64())
+            .is_some_and(|minimum| minimum > 0.0),
+        _ => {
+            let choices = values_of(rules, store);
+            !is_boolean_choice(choices.as_deref())
+                || !choices.unwrap_or_default().contains(&Value::Bool(false))
+        }
+    }
+}
+
+pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -> Constraints {
+    let resolved = node.and_then(|node| engine::resolve_node(node, store));
+    let rules = resolved
+        .as_ref()
+        .and_then(|resolved| non_null_branch(resolved, store));
+    let takes = resolved
+        .as_ref()
+        .is_some_and(|resolved| takes_null(resolved, store, 0));
+    let is_required = required
+        && !takes
+        && rules
+            .as_ref()
+            .map_or(true, |rules| empty_fails(rules, store));
+    let Some(rules) = rules else {
+        return Constraints {
+            required: is_required,
+            ..Default::default()
+        };
+    };
+    let number = |key: &str| values::number(&rules, key).and_then(|number| number.as_f64());
+    match values::string(&rules, "type") {
+        Some("string") => Constraints {
+            required: is_required,
+            min_length: number("minLength").map(|value| value as u64),
+            max_length: number("maxLength").map(|value| value as u64),
+            ..Default::default()
+        },
+        Some(kind @ ("integer" | "number")) => Constraints {
+            required: is_required,
+            min: number("minimum"),
+            max: number("maximum"),
+            step: (kind == "integer").then_some(1),
+            ..Default::default()
+        },
+        kind => Constraints {
+            required: is_required,
+            multiple: kind == Some("array"),
+            ..Default::default()
+        },
+    }
+}
+
+/// Walks an object's fields at every depth, through references. A schema that comes back
+/// to itself along the current path stops the walk there, while one used by two fields,
+/// such as an address, is walked for each.
+fn collect_objects(
+    node: Option<&Value>,
+    own: Option<&str>,
+    store: &Store,
+    visit: &mut dyn FnMut(&str, &Value, bool),
+) {
+    fn collect(
+        current: &Value,
+        prefix: &str,
+        ancestors: &[String],
+        store: &Store,
+        visit: &mut dyn FnMut(&str, &Value, bool),
+    ) {
+        let Some(properties) = values::map(current, "properties") else {
+            return;
+        };
+        let required = values::list(current, "required");
+        for (key, child) in properties {
+            let path = format!("{prefix}{key}");
+            visit(
+                &path,
+                child,
+                required
+                    .is_some_and(|required| required.iter().any(|item| item.as_str() == Some(key))),
+            );
+            if let Some((resolved, schema)) =
+                engine::resolve_keyed(child, store).filter(|(resolved, _)| is_object_node(resolved))
+            {
+                let mut path_of = ancestors.to_vec();
+                if let Some(schema) = schema {
+                    if ancestors.contains(&schema) {
+                        continue;
+                    }
+                    path_of.push(schema);
+                }
+                collect(&resolved, &format!("{path}."), &path_of, store, visit);
+            }
+        }
+    }
+    if let Some((resolved, schema)) = node
+        .and_then(|node| engine::resolve_keyed(node, store))
+        .filter(|(resolved, _)| is_object_node(resolved))
+    {
+        // A schema's own handle starts on its entry, which is on the way already.
+        let start: Vec<String> = schema.into_iter().chain(own.map(str::to_string)).collect();
+        collect(&resolved, "", &start, store, visit);
+    }
+}
+
+pub(crate) fn field_constraints(
+    node: Option<&Value>,
+    own: Option<&str>,
+    store: &Store,
+) -> BTreeMap<String, Constraints> {
+    let mut result = BTreeMap::new();
+    collect_objects(node, own, store, &mut |path, child, required| {
+        result.insert(path.to_string(), constraints(Some(child), required, store));
+    });
+    result
+}
+
+/// The choices a node lists. `ancestors` holds the schemas on the way, so a loop stops
+/// while two branches naming one schema both count.
+fn choices(
+    node: &Value,
+    store: &Store,
+    branch: bool,
+    depth: usize,
+    ancestors: &[String],
+) -> Option<Vec<SchemaOption>> {
+    let (resolved, schema) = engine::resolve_keyed(node, store).filter(|_| depth <= MAX_DEPTH)?;
+    let mut on_the_way = ancestors.to_vec();
+    if let Some(schema) = schema {
+        if ancestors.contains(&schema) {
+            return None;
+        }
+        on_the_way.push(schema);
+    }
+    if let Some(options) = values::list(&resolved, "enum") {
+        return Some(
+            options
+                .iter()
+                .map(|value| {
+                    SchemaOption::from_entry(value.clone(), engine::option_entry(&resolved, value))
+                })
+                .collect(),
+        );
+    }
+    if let Some(constant) = values::child(&resolved, "const") {
+        let annotations = branch
+            .then(|| engine::annotations_of(node, store, &mut Vec::new()))
+            .flatten();
+        return Some(vec![SchemaOption::from_entry(
+            constant.clone(),
+            annotations.as_ref(),
+        )]);
+    }
+    if let Some(branches) = values::list(&resolved, "oneOf") {
+        // Only a list of choices gives its branches' annotations to the choices. Any other branch's are a field's.
+        let listed = engine::is_const_list(&resolved, store);
+        let mut result: Vec<SchemaOption> = Vec::new();
+        for each in branches {
+            for option in choices(each, store, listed, depth + 1, &on_the_way)? {
+                if !result
+                    .iter()
+                    .any(|other| values::same(&other.value, &option.value))
+                {
+                    result.push(option);
+                }
+            }
+        }
+        return Some(result);
+    }
+    if values::string(&resolved, "type") == Some("array") {
+        if let Some(items) = values::child(&resolved, "items") {
+            return choices(items, store, false, depth + 1, &on_the_way);
+        }
+    }
+    None
+}
+
+fn values_of(node: &Value, store: &Store) -> Option<Vec<Value>> {
+    choices(node, store, false, 0, &[])
+        .map(|options| options.into_iter().map(|option| option.value).collect())
+}
+
+pub(crate) fn options(node: Option<&Value>, store: &Store) -> Vec<SchemaOption> {
+    node.and_then(|node| choices(node, store, false, 0, &[]))
+        .unwrap_or_default()
+}
+
+pub(crate) fn field_options(
+    node: Option<&Value>,
+    own: Option<&str>,
+    store: &Store,
+) -> BTreeMap<String, Vec<SchemaOption>> {
+    let mut result = BTreeMap::new();
+    collect_objects(node, own, store, &mut |path, child, _| {
+        if let Some(found) = choices(child, store, false, 0, &[]) {
+            result.insert(path.to_string(), found);
+        }
+    });
+    result
+}
+
+/// The keys of an object's fields, the ones its order lists first, then the rest in key order.
+pub(crate) fn field_keys(node: Option<&Value>, store: &Store) -> Vec<String> {
+    let Some(node) = node else {
+        return Vec::new();
+    };
+    let Some(resolved) = engine::resolve_node(node, store) else {
+        return Vec::new();
+    };
+    let Some(properties) = values::map(&resolved, "properties") else {
+        return Vec::new();
+    };
+    let keys: Vec<String> = properties.keys().cloned().collect();
+    let annotations = engine::annotations_of(node, store, &mut Vec::new());
+    let mut first: Vec<String> = Vec::new();
+    for key in annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get("order"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(key) = key.as_str().filter(|key| keys.iter().any(|own| own == key)) {
+            if !first.iter().any(|own| own == key) {
+                first.push(key.to_string());
+            }
+        }
+    }
+    // The rest in name order, by code point, as every SDK orders them: bytes of UTF-8 sort so.
+    let mut rest: Vec<String> = keys
+        .into_iter()
+        .filter(|key| !first.contains(key))
+        .collect();
+    rest.sort();
+    first.extend(rest);
+    first
+}
+
+pub(crate) fn annotations(node: Option<&Value>, store: &Store) -> Map<String, Value> {
+    node.and_then(|node| engine::annotations_of(node, store, &mut Vec::new()))
+        .unwrap_or_default()
+}
+
+/// What a node's rules say a field renders as, or None for a oneOf of shapes. `ancestors` holds the
+/// schemas on the way, so one that comes back to itself, such as a list of such lists, stops.
+pub(crate) fn render_as(
+    node: Option<&Value>,
+    store: &Store,
+    depth: usize,
+    ancestors: &[String],
+) -> Option<String> {
+    let (resolved, schema) = node
+        .and_then(|node| engine::resolve_keyed(node, store))
+        .filter(|_| depth <= MAX_DEPTH)?;
+    let mut on_the_way = ancestors.to_vec();
+    if let Some(schema) = schema {
+        if ancestors.contains(&schema) {
+            return None;
+        }
+        on_the_way.push(schema);
+    }
+    if values::list(&resolved, "enum").is_some()
+        || values::has(&resolved, "const")
+        || engine::is_const_list(&resolved, store)
+    {
+        let choices = values_of(&resolved, store);
+        return Some(
+            if is_boolean_choice(choices.as_deref()) {
+                "boolean"
+            } else {
+                "select"
+            }
+            .to_string(),
+        );
+    }
+    if values::list(&resolved, "oneOf").is_some() {
+        // A nullable field is what its other branch is.
+        let rules = non_null_branch(&resolved, store)?;
+        return render_as(Some(&rules), store, depth + 1, &on_the_way);
+    }
+    Some(
+        match values::string(&resolved, "type") {
+            Some("string") => match values::string(&resolved, "format") {
+                Some("date-time") => "date-time",
+                Some("semver") => "version",
+                _ => "text",
+            },
+            Some("array") => {
+                if render_as(
+                    values::child(&resolved, "items"),
+                    store,
+                    depth + 1,
+                    &on_the_way,
+                )
+                .as_deref()
+                    == Some("select")
+                {
+                    "multiselect"
+                } else {
+                    "list"
+                }
+            }
+            Some("integer" | "number") => "number",
+            Some("boolean") => "boolean",
+            _ if is_object_node(&resolved) => "object",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}

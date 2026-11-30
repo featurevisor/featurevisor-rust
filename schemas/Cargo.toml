@@ -1,0 +1,36 @@
+[package]
+name = "featurevisor-schemas"
+version = "3.0.0"
+edition = "2021"
+rust-version = "1.74.0"
+description = "Validate data against the schemas a Featurevisor datafile carries"
+license = "MIT"
+readme = "README.md"
+homepage = "https://featurevisor.com"
+documentation = "https://featurevisor.com/docs/sdks/rust/#schemas"
+repository = "https://github.com/featurevisor/featurevisor-rust"
+authors = ["Fahad Heylaal"]
+keywords = ["featurevisor", "validation", "schemas", "forms", "feature-flags"]
+categories = ["config", "development-tools"]
+exclude = ["/tests"]
+
+[features]
+default = []
+# The featurevisor CLI with schema specs, which validate their values with this crate.
+cli = ["featurevisor/cli", "dep:clap"]
+
+[dependencies]
+featurevisor = { path = "..", version = "=3.0.0" }
+clap = { version = "4.5", features = ["derive"], optional = true }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# The conformance fixture nests a value 129 arrays deep, past serde_json's default limit.
+serde_json = { version = "1", features = ["unbounded_depth"] }
+
+[[bin]]
+name = "featurevisor"
+path = "src/bin/featurevisor.rs"
+required-features = ["cli"]

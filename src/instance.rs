@@ -11,7 +11,11 @@ use crate::events::{
     StickyFeaturesSetDetails,
 };
 use crate::helpers::panic_message;
-use crate::modules::{FeaturevisorModule, ModuleApi, ModuleSubscription};
+use crate::modules::{
+    ConditionReader, FeaturevisorModule, MatchConditionsOptions, ModuleApi, ModuleSubscription,
+    PackageEvaluationRequest, PackageEvaluationScope,
+};
+use crate::sections::Sections;
 use crate::types::{
     Context, DatafileContent, DatafileInput, EvaluatedFeatures, EvaluatedVariables, Feature,
     GlobalVariable, RequiredFeature, Segment, StickyFeatures, StickyVariables, VariableOverride,
@@ -70,6 +74,7 @@ struct ModuleRecord {
 
 struct Inner {
     datafile: Arc<DatafileContent>,
+    sections: Arc<Sections>,
     dependency_index: Option<DatafileDependencyIndex>,
     context: Context,
     sticky_features: Arc<StickyFeatures>,
@@ -86,6 +91,23 @@ struct Inner {
     closed: bool,
     next_module_id: u64,
     state_generation: u64,
+}
+
+impl Inner {
+    /// Whether a diagnostic of the level reaches anyone: `on_diagnostic` or a module's handler.
+    fn receives_diagnostic(&self, level: LogLevel) -> bool {
+        (self.on_diagnostic.is_some() && self.log_level.allows(level))
+            || self
+                .subscriptions
+                .iter()
+                .any(|subscription| subscription.log_level.allows(level))
+    }
+
+    /// Whether an event's details reach anyone: a listener, or a receiver of the diagnostic
+    /// the SDK reports with them, at its level.
+    fn receives_event(&self, event: EventName, level: LogLevel) -> bool {
+        self.emitter.has_listeners(event) || self.receives_diagnostic(level)
+    }
 }
 
 type Snapshot = (
@@ -142,6 +164,7 @@ pub fn create_featurevisor(options: FeaturevisorOptions) -> Featurevisor {
     let instance = Featurevisor {
         inner: Arc::new(Mutex::new(Inner {
             datafile: Arc::new(DatafileContent::default()),
+            sections: Arc::new(Sections::default()),
             context: options.context.unwrap_or_default(),
             sticky_features: Arc::new(options.sticky_features.unwrap_or_default()),
             sticky_variables: Arc::new(options.sticky_variables.unwrap_or_default()),
@@ -219,8 +242,45 @@ impl Featurevisor {
         let instance_for_revision = self.downgrade();
         let instance_for_subscribe = self.downgrade();
         let instance_for_report = self.downgrade();
+        let instance_for_entry = self.downgrade();
+        let instance_for_keys = self.downgrade();
+        let instance_for_conditions = self.downgrade();
+        let instance_for_evaluate = self.downgrade();
         let module_name = name.clone();
+        let conditions_module_name = name.clone();
+        let evaluate_module_name = name.clone();
         ModuleApi {
+            evaluate: Arc::new(move |request, body| match instance_for_evaluate.upgrade() {
+                Some(instance) => {
+                    instance.evaluate_package(request, body, id, evaluate_module_name.clone())
+                }
+                None => body(&PackageEvaluationScope::new(
+                    request.context.clone().unwrap_or_default(),
+                    &|_, _| false,
+                )),
+            }),
+            get_entry: Arc::new(move |section, key| {
+                instance_for_entry
+                    .upgrade()
+                    .and_then(|instance| instance.sections().entry(section, key))
+            }),
+            get_entry_keys: Arc::new(move |section| {
+                instance_for_keys
+                    .upgrade()
+                    .map(|instance| instance.sections().keys(section))
+                    .unwrap_or_default()
+            }),
+            match_conditions: Arc::new(move |conditions, context, options| {
+                instance_for_conditions.upgrade().is_some_and(|instance| {
+                    instance.match_package_conditions(
+                        conditions,
+                        context,
+                        options,
+                        id,
+                        conditions_module_name.clone(),
+                    )
+                })
+            }),
             get_revision: Arc::new(move || {
                 instance_for_revision
                     .upgrade()
@@ -240,6 +300,129 @@ impl Featurevisor {
                 }
             }),
         }
+    }
+
+    fn sections(&self) -> Arc<Sections> {
+        self.inner
+            .lock()
+            .map(|inner| Arc::clone(&inner.sections))
+            .unwrap_or_default()
+    }
+
+    /// A package's own entry, evaluated with the module phases a getter runs before
+    /// evaluating, its body answering conditions in one dependency session.
+    fn evaluate_package(
+        &self,
+        request: &PackageEvaluationRequest,
+        body: &mut dyn FnMut(&PackageEvaluationScope<'_>),
+        module_id: u64,
+        module_name: Option<String>,
+    ) {
+        let mut options =
+            self.evaluate_options(EvaluationType::Entry, "", request.context.as_ref(), None);
+        options.entry = Some(crate::evaluate::DependencyEntry {
+            kind: request.kind.clone(),
+            key: Some(request.key.clone()),
+        });
+        let evaluated = match crate::evaluate::before_modules(options.clone()) {
+            Ok(evaluated) => evaluated,
+            Err(error) => {
+                self.report_package_error(
+                    "beforeEvaluation failed",
+                    error,
+                    request,
+                    module_id,
+                    module_name.clone(),
+                );
+                options
+            }
+        };
+        let matcher = |conditions: &JsonValue, readers: &HashMap<String, ConditionReader>| {
+            let failure = match catch_unwind(AssertUnwindSafe(|| {
+                crate::package_conditions::matches(conditions, &evaluated, readers)
+            })) {
+                Ok(Ok(matched)) => return matched,
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => panic_message(error.as_ref()),
+            };
+            self.report_package_error(
+                "matchConditions failed",
+                failure,
+                request,
+                module_id,
+                module_name.clone(),
+            );
+            false
+        };
+        body(&PackageEvaluationScope::new(
+            evaluated.context.clone(),
+            &matcher,
+        ));
+    }
+
+    fn report_package_error(
+        &self,
+        message: &str,
+        failure: String,
+        request: &PackageEvaluationRequest,
+        module_id: u64,
+        module_name: Option<String>,
+    ) {
+        let mut diagnostic = Diagnostic::new(LogLevel::Error, "evaluation_error", message);
+        diagnostic.module = module_name;
+        diagnostic.original_error = Some(failure);
+        diagnostic
+            .details
+            .insert("type".into(), JsonValue::String(request.kind.clone()));
+        diagnostic
+            .details
+            .insert("key".into(), JsonValue::String(request.key.clone()));
+        self.report_diagnostic(diagnostic, Some(module_id));
+    }
+
+    /// Answers a package's conditions for a module, in one dependency session whose root is the package's entry.
+    fn match_package_conditions(
+        &self,
+        conditions: &JsonValue,
+        context: Option<&Context>,
+        options: &MatchConditionsOptions,
+        module_id: u64,
+        module_name: Option<String>,
+    ) -> bool {
+        let kind = options
+            .kind
+            .clone()
+            .or_else(|| module_name.clone())
+            .unwrap_or_else(|| "package".to_string());
+        let mut evaluate_options = self.evaluate_options(EvaluationType::Entry, "", context, None);
+        evaluate_options.entry = Some(crate::evaluate::DependencyEntry {
+            kind: kind.clone(),
+            key: options.key.clone(),
+        });
+        let failure = match catch_unwind(AssertUnwindSafe(|| {
+            crate::package_conditions::matches(conditions, &evaluate_options, &options.readers)
+        })) {
+            Ok(Ok(matched)) => return matched,
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => panic_message(error.as_ref()),
+        };
+        let mut diagnostic = Diagnostic::new(
+            LogLevel::Error,
+            "evaluation_error",
+            "matchConditions failed",
+        );
+        diagnostic.module = module_name;
+        diagnostic.original_error = Some(failure);
+        diagnostic
+            .details
+            .insert("type".into(), JsonValue::String(kind));
+        if let Some(key) = &options.key {
+            diagnostic
+                .details
+                .insert("key".into(), JsonValue::String(key.clone()));
+        }
+        self.report_diagnostic(diagnostic, Some(module_id));
+        false
     }
 
     fn subscribe_module(
@@ -329,13 +512,10 @@ impl Featurevisor {
         // Check current subscriptions, since callbacks can change them during
         // an evaluation. No lock is held while constructing or delivering it.
         level == LogLevel::Error
-            || self.inner.lock().is_ok_and(|inner| {
-                (inner.on_diagnostic.is_some() && inner.log_level.allows(level))
-                    || inner
-                        .subscriptions
-                        .iter()
-                        .any(|s| s.log_level.allows(level))
-            })
+            || self
+                .inner
+                .lock()
+                .is_ok_and(|inner| inner.receives_diagnostic(level))
     }
 
     pub(crate) fn normalized_getter_value(&self, evaluation: &Evaluation) -> Option<VariableValue> {
@@ -400,19 +580,43 @@ impl Featurevisor {
             } else {
                 inner.condition_cache.partial(&incoming, &previous)
             };
-            let touched = incoming_entities(&incoming);
+            // Only a datafile_set listener or an info diagnostic receiver reads the details,
+            // so only then are they and the dependency closure worked out. Without them the
+            // index is dropped, and the next update that is read builds it again from the
+            // datafile it has.
+            let wants_details = inner.receives_event(EventName::DatafileSet, LogLevel::Info);
+            let touched = if wants_details {
+                incoming_entities(&incoming)
+            } else {
+                Vec::new()
+            };
+            // Sections live beside the datafile, by entry, so modules read them without copying.
+            let incoming_sections = std::mem::take(&mut incoming.sections);
+            let sections = Arc::new(if replace {
+                Sections::from_map(incoming_sections)
+            } else {
+                inner.sections.merged(incoming_sections)
+            });
             let next = if replace {
                 incoming
             } else {
                 merge_datafile(&previous, incoming)
             };
-            let details = datafile_details(
-                &previous,
-                &next,
-                replace,
-                &touched,
-                &mut inner.dependency_index,
-            );
+            let details = if wants_details {
+                let mut details = datafile_details(
+                    &previous,
+                    &next,
+                    replace,
+                    &touched,
+                    &mut inner.dependency_index,
+                );
+                details.sections = Sections::changed(&inner.sections, &sections);
+                Some(details)
+            } else {
+                inner.dependency_index = None;
+                None
+            };
+            inner.sections = sections;
             inner.datafile = Arc::new(next);
             inner.state_generation += 1;
             // Old evaluations retain their own cache and immutable snapshot.
@@ -426,14 +630,16 @@ impl Featurevisor {
         for error in errors {
             self.report_diagnostic(error, None);
         }
-        let mut diagnostic = Diagnostic::new(LogLevel::Info, "datafile_set", "Datafile set");
-        diagnostic.details = serde_json::to_value(&details)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .map(|value| value.into_iter().collect())
-            .unwrap_or_default();
-        self.report_diagnostic(diagnostic, None);
-        emitter.emit(EventName::DatafileSet, EventDetails::DatafileSet(details));
+        if let Some(details) = details {
+            let mut diagnostic = Diagnostic::new(LogLevel::Info, "datafile_set", "Datafile set");
+            diagnostic.details = serde_json::to_value(&details)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .map(|value| value.into_iter().collect())
+                .unwrap_or_default();
+            self.report_diagnostic(diagnostic, None);
+            emitter.emit(EventName::DatafileSet, EventDetails::DatafileSet(details));
+        }
         true
     }
 
@@ -569,7 +775,7 @@ impl Featurevisor {
 
     /// Updates the stored context, either merging with or replacing it.
     pub fn set_context(&self, context: Context, replace: bool) {
-        let (context, emitter) = {
+        let (context, keys, emitter) = {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
                 Err(_) => return,
@@ -577,19 +783,28 @@ impl Featurevisor {
             if inner.closed {
                 return;
             }
+            // Only a listener or a debug diagnostic receiver reads the changed keys, so only
+            // then are they worked out.
+            let keys = if inner.receives_event(EventName::ContextSet, LogLevel::Debug) {
+                crate::events::changed_context_keys(&inner.context, &context, !replace)
+            } else {
+                Vec::new()
+            };
             if replace {
                 inner.context = context;
             } else {
                 inner.context.extend(context);
             }
             inner.state_generation += 1;
-            (inner.context.clone(), inner.emitter.clone())
+            (inner.context.clone(), keys, inner.emitter.clone())
         };
+        let keys_value = JsonValue::Array(keys.iter().cloned().map(JsonValue::String).collect());
         emitter.emit(
             EventName::ContextSet,
             EventDetails::ContextSet(ContextSetDetails {
                 context: context.clone(),
                 replaced: replace,
+                keys,
             }),
         );
         let mut diagnostic = Diagnostic::new(
@@ -608,6 +823,7 @@ impl Featurevisor {
         diagnostic
             .details
             .insert("replaced".to_string(), JsonValue::Bool(replace));
+        diagnostic.details.insert("keys".to_string(), keys_value);
         self.report_diagnostic(diagnostic, None);
     }
 
@@ -756,7 +972,10 @@ impl Featurevisor {
                 name,
                 module: Arc::clone(&module),
             });
-            Arc::make_mut(&mut inner.module_snapshot).push(Arc::clone(&module));
+            // Evaluations run only the modules that take part in them.
+            if module.takes_part_in_evaluations() {
+                Arc::make_mut(&mut inner.module_snapshot).push(Arc::clone(&module));
+            }
             inner.state_generation += 1;
         }
         let instance = self.downgrade();
@@ -776,7 +995,8 @@ impl Featurevisor {
         let module = self.inner.lock().ok().and_then(|mut inner| {
             let index = inner.modules.iter().position(|module| module.id == id)?;
             let record = inner.modules.remove(index);
-            Arc::make_mut(&mut inner.module_snapshot).remove(index);
+            Arc::make_mut(&mut inner.module_snapshot)
+                .retain(|module| !Arc::ptr_eq(module, &record.module));
             inner.state_generation += 1;
             Some((record.module, record.name))
         });
@@ -785,6 +1005,17 @@ impl Featurevisor {
             self.close_module(module, name);
         }
     }
+    /// Whether a module with the supplied name is registered, as a package
+    /// that registers under its own name checks before adding a second.
+    pub fn has_module(&self, name: &str) -> bool {
+        self.inner.lock().is_ok_and(|inner| {
+            inner
+                .modules
+                .iter()
+                .any(|module| module.name.as_deref() == Some(name))
+        })
+    }
+
     /// Removes and closes all modules with the supplied name.
     pub fn remove_module(&self, name: &str) {
         let modules = self
@@ -807,6 +1038,7 @@ impl Featurevisor {
                         inner
                             .modules
                             .iter()
+                            .filter(|record| record.module.takes_part_in_evaluations())
                             .map(|record| Arc::clone(&record.module))
                             .collect(),
                     );
@@ -870,6 +1102,7 @@ impl Featurevisor {
             dependency_of: None,
             dependency_purpose: None,
             synthetic_segment_gate: false,
+            entry: None,
             session: Arc::new(crate::evaluate::EvaluationSession::default()),
             data: live.data,
             modules: live.modules,
@@ -1362,6 +1595,8 @@ fn merge_datafile(previous: &DatafileContent, incoming: DatafileContent) -> Data
         segments: merge_entities(&previous.segments, incoming.segments),
         features: merge_entities(&previous.features, incoming.features),
         variables: merge_entities(&previous.variables, incoming.variables),
+        // Sections live beside the datafile, in the instance's section store.
+        sections: serde_json::Map::new(),
     }
 }
 
@@ -1637,15 +1872,20 @@ fn datafile_details(
     }
     let mut features: Vec<_> = features.into_iter().collect();
     let mut variables: Vec<_> = variables.into_iter().collect();
+    // Propagation adds features and variables only, so these are the changed definitions.
+    let mut segments: Vec<_> = segments.into_iter().collect();
     features.sort();
     variables.sort();
+    segments.sort();
     DatafileSetDetails {
         revision: next.revision.clone(),
         previous_revision: previous.revision.clone(),
         revision_changed: previous.revision != next.revision,
         features,
         variables,
+        segments,
         replaced,
+        sections: HashMap::new(),
     }
 }
 
@@ -1972,6 +2212,31 @@ mod tests {
     }
 
     #[test]
+    fn datafile_set_details_nobody_reads_drop_the_index() {
+        let datafile = |revision: &str, hash: &str| {
+            DatafileInput::Json(
+                serde_json::json!({
+                    "schemaVersion": "4", "revision": revision,
+                    "segments": {"nl": {"conditions": {"attribute": "country", "operator": "equals", "value": "nl"}}},
+                    "features": {"flag": {"hash": hash, "bucketBy": "userId", "conditions": "nl", "traffic": []}}
+                })
+                .to_string(),
+            )
+        };
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(datafile("1", "a")),
+            log_level: Some(LogLevel::Fatal),
+            ..Default::default()
+        });
+        let listener = f.on(EventName::DatafileSet, Arc::new(|_: &EventDetails| {}));
+        assert!(f.set_datafile(datafile("2", "b"), false));
+        assert!(f.inner.lock().unwrap().dependency_index.is_some());
+        listener();
+        assert!(f.set_datafile(datafile("3", "c"), false));
+        assert!(f.inner.lock().unwrap().dependency_index.is_none());
+    }
+
+    #[test]
     fn equal_incoming_definitions_reset_diagnostics_but_retain_edges() {
         for schema in ["2", "4"] {
             for replaced in [false, true] {
@@ -1994,6 +2259,8 @@ mod tests {
                     log_level: Some(LogLevel::Error),
                     ..Default::default()
                 });
+                // The index exists for datafile_set details, which a listener reads.
+                let _listener = f.on(EventName::DatafileSet, Arc::new(|_: &EventDetails| {}));
                 assert!(f.set_datafile(make("initial"), replaced));
                 assert!(f.inner.lock().unwrap().dependency_index.is_none());
                 for revision in ["one", "two", "three"] {
@@ -2223,6 +2490,8 @@ mod tests {
                 log_level: Some(LogLevel::Error),
                 ..Default::default()
             });
+            // The index exists for datafile_set details, which a listener reads.
+            let _listener = f.on(EventName::DatafileSet, Arc::new(|_: &EventDetails| {}));
             assert!(f.inner.lock().unwrap().dependency_index.is_none());
             for n in 0..5 {
                 assert!(f.set_datafile(DatafileInput::Json(serde_json::json!({"schemaVersion":"4","revision":n.to_string(),"features":{},"segments":{},"variables":{
@@ -2271,6 +2540,8 @@ mod tests {
                 let errors = errors.clone();
                 move |d:&Diagnostic| {if d.code=="conditions_parse_error" {errors.fetch_add(1,Ordering::SeqCst);}}
             })),..Default::default()});
+        // The index exists for datafile_set details, which a listener reads.
+        let _listener = f.on(EventName::DatafileSet, Arc::new(|_: &EventDetails| {}));
         let old = f.live_state();
         let mut writers = Vec::new();
         for n in 0..20 {

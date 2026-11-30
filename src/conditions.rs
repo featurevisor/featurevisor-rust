@@ -26,6 +26,10 @@ pub(crate) struct ConditionCache {
     #[cfg(test)]
     parsed: RwLock<HashMap<String, Arc<Result<Condition, String>>>>,
     pub(crate) entities: Mutex<crate::normalize::EntityCache>,
+    /// A package's conditions as Core writes them, JSON text, parsed once per
+    /// text for the datafile this cache belongs to.
+    pub(crate) package:
+        std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<JsonValue>>>,
 }
 
 impl ConditionCache {
@@ -43,6 +47,7 @@ impl ConditionCache {
             #[cfg(test)]
             parsed: RwLock::default(),
             entities: Mutex::new(entities),
+            package: std::sync::RwLock::default(),
         }
     }
     #[cfg(test)]
@@ -150,7 +155,19 @@ impl ConditionCache {
 
 pub(crate) type RegexGetter<'a> = dyn Fn(&str, &str) -> Result<Regex, String> + 'a;
 
-pub(crate) fn normalize_portable_regex(pattern: &str) -> String {
+/// JavaScript's whitespace and line terminators, for `\s`.
+const PORTABLE_SPACES: &str =
+    r"\t\n\x0B\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
+/// Everything else, for `\S` inside a class.
+const PORTABLE_NOT_SPACES: &str = r"\x00-\x08\x0E-\x1F\x21-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{FEFE}\x{FF00}-\x{10FFFF}";
+
+/// A portable pattern in the regex crate's syntax, meaning what it means in
+/// JavaScript with the same flags: `\d` and `\w` are ASCII, `\s` is
+/// JavaScript's whitespace, where the crate's takes U+0085 and misses the BOM,
+/// and without `s` a dot refuses only JavaScript's line terminators. The crate
+/// already ends `$` at the end of the text.
+pub(crate) fn normalize_portable_regex(pattern: &str, flags: &str) -> String {
+    let dot_all = flags.contains('s');
     let mut output = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     let mut in_class = false;
@@ -158,20 +175,25 @@ pub(crate) fn normalize_portable_regex(pattern: &str) -> String {
         if current == '\\' {
             if let Some(code) = chars.next() {
                 let replacement = match (in_class, code) {
-                    (true, 'd') => Some("0-9"),
-                    (true, 'D') => Some(r"\x{0}-\x{2F}\x{3A}-\x{10FFFF}"),
-                    (true, 'w') => Some("A-Za-z0-9_"),
-                    (true, 'W') => {
-                        Some(r"\x{0}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{5E}\x{60}\x{7B}-\x{10FFFF}")
-                    }
-                    (false, 'd') => Some("[0-9]"),
-                    (false, 'D') => Some("[^0-9]"),
-                    (false, 'w') => Some("(?-i:[A-Za-z0-9_])"),
-                    (false, 'W') => Some("(?-i:[^A-Za-z0-9_])"),
+                    (true, 'd') => Some("0-9".to_string()),
+                    (true, 'D') => Some(r"\x{0}-\x{2F}\x{3A}-\x{10FFFF}".to_string()),
+                    (true, 'w') => Some("A-Za-z0-9_".to_string()),
+                    (true, 'W') => Some(
+                        r"\x{0}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{5E}\x{60}\x{7B}-\x{10FFFF}"
+                            .to_string(),
+                    ),
+                    (true, 's') => Some(PORTABLE_SPACES.to_string()),
+                    (true, 'S') => Some(PORTABLE_NOT_SPACES.to_string()),
+                    (false, 'd') => Some("[0-9]".to_string()),
+                    (false, 'D') => Some("[^0-9]".to_string()),
+                    (false, 'w') => Some("(?-i:[A-Za-z0-9_])".to_string()),
+                    (false, 'W') => Some("(?-i:[^A-Za-z0-9_])".to_string()),
+                    (false, 's') => Some(format!("[{PORTABLE_SPACES}]")),
+                    (false, 'S') => Some(format!("[^{PORTABLE_SPACES}]")),
                     _ => None,
                 };
                 if let Some(value) = replacement {
-                    output.push_str(value);
+                    output.push_str(&value);
                 } else {
                     output.push('\\');
                     output.push(code);
@@ -185,6 +207,9 @@ pub(crate) fn normalize_portable_regex(pattern: &str) -> String {
             in_class = true;
         } else if current == ']' && in_class {
             in_class = false;
+        } else if current == '.' && !in_class && !dot_all {
+            output.push_str(r"[^\n\r\x{2028}\x{2029}]");
+            continue;
         }
         output.push(current);
     }
@@ -198,6 +223,12 @@ fn iso_date_regex() -> &'static Regex {
         Regex::new(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})\z")
             .expect("valid ISO date regex")
     })
+}
+
+/// Milliseconds since the epoch of a portable timestamp, as `before` and
+/// `after` read one, such as `2026-01-31T09:00:00Z`, or `None` for a string that is not one.
+pub fn get_portable_timestamp(value: &str) -> Option<i64> {
+    parse_date(value).map(|date| date.timestamp_millis())
 }
 
 fn parse_date(value: &str) -> Option<DateTime<FixedOffset>> {

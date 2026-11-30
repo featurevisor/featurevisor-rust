@@ -16,8 +16,8 @@ fn readme_initialization() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
     let section = readme
-        .split_once("## Initialization\n")
-        .expect("initialization heading")
+        .split_once("## Create an instance\n")
+        .expect("create an instance heading")
         .1
         .split_once("\n### ")
         .expect("end of initialization")

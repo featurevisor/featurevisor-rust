@@ -172,7 +172,7 @@ checksum = "1435fa1053d8b2fbbe9be7e97eca7f33d37b28409959813daefc1446a14247f1"
 
 [[package]]
 name = "featurevisor"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "clap",
@@ -185,13 +185,24 @@ dependencies = [
 
 [[package]]
 name = "featurevisor-openfeature"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "featurevisor",
  "open-feature",
  "serde_json",
  "time",
  "tokio",
+]
+
+[[package]]
+name = "featurevisor-schemas"
+version = "3.0.0"
+dependencies = [
+ "clap",
+ "featurevisor",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

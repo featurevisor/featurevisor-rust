@@ -57,7 +57,7 @@ pub struct TestOptions {
     pub assertion_pattern: Option<String>,
     #[arg(long = "only-failures", alias = "onlyFailures", action = clap::ArgAction::SetTrue)]
     pub only_failures: bool,
-    #[arg(long = "entity-type", alias = "entityType", value_parser = ["feature", "segment", "variable", "scenario"])]
+    #[arg(long = "entity-type", alias = "entityType", value_parser = ["feature", "segment", "variable", "scenario", "schema"])]
     pub entity_type: Option<String>,
     #[arg(long)]
     pub set: Option<String>,

@@ -106,6 +106,10 @@ fn normalize_details(mut details: Value) -> Value {
     let Some(object) = details.as_object_mut() else {
         return details;
     };
+    // The historical stateful cases predate segments and sections in datafile_set,
+    // which the events and sections conformance fixtures pin instead.
+    object.remove("sections");
+    object.remove("segments");
     for key in ["features", "variables"] {
         let Some(Value::Array(values)) = object.get_mut(key) else {
             continue;

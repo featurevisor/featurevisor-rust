@@ -1,51 +1,54 @@
 # Featurevisor Rust SDK <!-- omit in toc -->
 
-Use the Featurevisor Rust SDK to evaluate flags, variations and variables in Rust applications.
-
-The library is synchronous, thread safe, and compatible with Rust 1.74 or newer.
+The Featurevisor Rust SDK evaluates flags, variations and variables in Rust applications, from a datafile it holds in memory. It is synchronous and thread safe.
 
 ## Table of contents <!-- omit in toc -->
 
-- [Installation](#installation)
-- [Initialization](#initialization)
-  - [Public API](#public-api)
-  - [Evaluation types](#evaluation-types)
+- [Install](#install)
+- [Create an instance](#create-an-instance)
+  - [Concurrency](#concurrency)
 - [Context](#context)
-  - [Setting initial context](#setting-initial-context)
-  - [Setting after initialization](#setting-after-initialization)
-  - [Replacing existing context](#replacing-existing-context)
-  - [Manually passing context](#manually-passing-context)
-- [Check if enabled](#check-if-enabled)
-- [Getting variation](#getting-variation)
-- [Getting variables](#getting-variables)
-  - [Getting feature variables](#getting-feature-variables)
-  - [Getting global variables](#getting-global-variables)
-  - [Type specific methods](#type-specific-methods)
-  - [Conditions and overrides](#conditions-and-overrides)
+- [Check a flag](#check-a-flag)
+- [Get a variation](#get-a-variation)
+- [Get a variable](#get-a-variable)
+  - [Typed methods](#typed-methods)
   - [Composed variables](#composed-variables)
-- [Getting evaluations](#getting-evaluations)
-- [Sticky](#sticky)
-  - [Initialize with sticky](#initialize-with-sticky)
-  - [Set sticky afterwards](#set-sticky-afterwards)
-- [Setting datafile](#setting-datafile)
-  - [Merging by default](#merging-by-default)
-  - [Replacing](#replacing)
-  - [Loading datafiles on demand](#loading-datafiles-on-demand)
-  - [Updating datafile](#updating-datafile)
-  - [Interval based update](#interval-based-update)
-- [Diagnostics](#diagnostics)
-  - [Levels](#levels)
-  - [Handler](#handler)
+- [Default values](#default-values)
+- [Evaluate everything at once](#evaluate-everything-at-once)
+  - [Hand results from server to client](#hand-results-from-server-to-client)
+- [Sticky values](#sticky-values)
+- [Update the datafile](#update-the-datafile)
+  - [Merge or replace](#merge-or-replace)
+  - [Refresh on an interval](#refresh-on-an-interval)
+- [Child instances](#child-instances)
 - [Events](#events)
   - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
-  - [`sticky_features_set` and `sticky_variables_set`](#sticky_features_set-and-sticky_variables_set)
+  - [`sticky_features_set`](#sticky_features_set)
+  - [`sticky_variables_set`](#sticky_variables_set)
   - [`error`](#error)
+- [Diagnostics](#diagnostics)
+  - [Evaluation errors](#evaluation-errors)
 - [Evaluation details](#evaluation-details)
+  - [Evaluation reasons](#evaluation-reasons)
 - [Modules](#modules)
-  - [Defining a module](#defining-a-module)
-  - [Registering modules](#registering-modules)
-- [Child instance](#child-instance)
+  - [Dependency evaluations](#dependency-evaluations)
+  - [Register a module](#register-a-module)
+  - [Read the datafile from a module](#read-the-datafile-from-a-module)
+- [Schemas](#schemas)
+  - [Create a schemas instance](#create-a-schemas-instance)
+  - [Validate a value](#validate-a-value)
+  - [Read the issues](#read-the-issues)
+  - [Get a handle](#get-a-handle)
+  - [Read constraints and choices](#read-constraints-and-choices)
+  - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
+  - [Choose the messages](#choose-the-messages)
+  - [Check in code](#check-in-code)
+  - [Options from your application](#options-from-your-application)
+  - [Validate on the server](#validate-on-the-server)
+  - [Listen for changes](#listen-for-changes)
+  - [Patterns](#patterns)
 - [Close](#close)
 - [OpenFeature](#openfeature)
 - [CLI usage](#cli-usage)
@@ -58,28 +61,24 @@ The library is synchronous, thread safe, and compatible with Rust 1.74 or newer.
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
 
-## Installation
-
-Upgrading an existing application? Follow the [Rust migration guide](https://featurevisor.com/docs/migrations/v4/rust/).
-
-Add the SDK to `Cargo.toml`:
+## Install
 
 ```toml
 [dependencies]
-featurevisor = "2.0"
+featurevisor = "3.0"
 ```
 
-On Rust 1.74, run `cargo update -p psm --precise 0.1.26` if dependency resolution selects a `psm` release that requires a newer compiler.
+The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --precise 0.1.26` if dependency resolution selects a `psm` release that needs a newer compiler. Upgrading an existing application? Follow the [Rust migration guide](https://featurevisor.com/docs/migrations/v4/rust/).
 
-The optional command line runner is available with the `cli` feature:
+The [CLI](#cli-usage) is behind the `cli` feature:
 
 ```toml
-featurevisor = { version = "2.0", features = ["cli"] }
+featurevisor = { version = "3.0", features = ["cli"] }
 ```
 
-## Initialization
+## Create an instance
 
-Read a built datafile from `featurevisor-all.json` in your working directory:
+Read a [datafile](https://featurevisor.com/docs/building-datafiles/) and create an instance with it:
 
 ```rust
 use featurevisor::{context, create_featurevisor, DatafileInput, FeaturevisorOptions};
@@ -90,438 +89,853 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         datafile: Some(DatafileInput::Json(datafile)),
         ..Default::default()
     });
-    let context = context! { "userId" => "123" };
+    let context = context! { "userId" => "user-4" };
     println!("{}", f.is_enabled("checkout", Some(&context)));
     f.close();
     Ok(())
 }
 ```
 
-File read errors propagate from `main`. This example closes the instance after evaluation. In a long running application, keep it alive for subsequent evaluations and close it during shutdown.
+This example closes the instance at once. In a long running service, keep it for every evaluation and close it at shutdown. `datafile` takes `DatafileInput::Json` with the text, or `DatafileInput::Content` with a parsed `DatafileContent`. Every option is optional, so an instance can start without a datafile and [receive one later](#update-the-datafile):
 
-Initialization also accepts `DatafileInput::Content(datafile_content)`. Invalid datafiles are rejected without replacing the previous datafile and report a diagnostic with the message `Could not parse datafile`.
+| Option                                | Sets                             |
+| ------------------------------------- | -------------------------------- |
+| `datafile`                            | The datafile to evaluate         |
+| `context`                             | The [instance context](#context) |
+| `sticky_features`, `sticky_variables` | [Sticky values](#sticky-values)  |
+| `log_level`, `on_diagnostic`          | [Diagnostics](#diagnostics)      |
+| `modules`                             | [Modules](#modules)              |
 
-### Public API
+Create one instance and reuse it. On a server that handles many users, give each request a [child instance](#child-instances).
 
-The main API is `create_featurevisor`. Most applications need that function, the `Featurevisor` instance, `FeaturevisorOptions`, and the datafile types.
+### Concurrency
 
-```rust
-use featurevisor::{create_featurevisor, FeaturevisorOptions};
+`Featurevisor` is `Clone`, `Send` and `Sync`, and evaluations are safe from many threads. Apply changes, such as `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module`, `remove_module` and `close`, from one thread at a time, never during evaluations. Callbacks run without internal locks, so they can call the instance again.
 
-let f = create_featurevisor(FeaturevisorOptions::default());
-```
-
-`Featurevisor` is cheaply cloneable and can be shared between threads. Accepted state is published atomically and callbacks run outside mutation locks. A definition already selected can finish using it, while later dependency reads can observe datafile updates made by callbacks. An evaluation is not a transaction pinned to one datafile version.
-
-### Evaluation types
-
-Featurevisor evaluates four kinds of values:
-
-- [**Flag**](#check-if-enabled) (`bool`): whether the feature is enabled or not
-- [**Variation**](#getting-variation) (`String`): the variation of the feature (if any)
-- [**Feature variable**](#getting-feature-variables): a configuration value owned by a feature
-- [**Global variable**](#getting-global-variables): a configuration value evaluated independently of a feature
-
-Every evaluation uses the active datafile and the effective context.
+An evaluation is not pinned to one datafile: a definition already selected finishes with it, and later dependency reads can see an update a callback made. Deep dependency chains grow the stack on the calling thread with `stacker`, so evaluation stays synchronous and keeps thread local context. WebAssembly is unsupported, since it cannot grow the stack.
 
 ## Context
 
-Contexts are maps of attributes used by conditions and bucketing. `AttributeValue` supports strings, integers, doubles, booleans, dates, arrays, objects, and `null`.
+Context is a map of [attribute](https://featurevisor.com/docs/attributes/) values, which the `context!` macro builds. The instance keeps a context of its own, and each evaluation can add to it.
 
-Conditions compare these attributes using the [operators](https://featurevisor.com/docs/operators/), including `empty` and `notEmpty`.
-
-Date comparisons accept portable timestamp strings and `AttributeValue::Date` instants. Offsets must stay within 14 hours and both local and UTC years within 0001 to 9999. Fractions are truncated to milliseconds. Native leap seconds are not accepted.
+Set it when creating the instance:
 
 ```rust
-use featurevisor::{context, AttributeValue, Context};
-
-let context: Context = context! {
-    "userId" => "123",
-    "country" => "nl",
-    "isEmployee" => false,
-};
-```
-
-### Setting initial context
-
-```rust
-let f = featurevisor::create_featurevisor(featurevisor::FeaturevisorOptions {
-    context: Some(context.clone()),
+let f = create_featurevisor(FeaturevisorOptions {
+    datafile: Some(DatafileInput::Json(datafile)),
+    context: Some(context! { "country" => "nl" }),
     ..Default::default()
 });
 ```
 
-### Setting after initialization
+Add to it later with `set_context`, or replace it by passing `true` as the second argument:
 
 ```rust
-f.set_context(context.clone(), false);
+f.set_context(context! { "userId" => "user-4" }, false);
+
+f.set_context(
+    context! {
+        "userId" => "user-2",
+        "country" => "nl",
+    },
+    true,
+);
 ```
 
-The default is to merge the supplied attributes with the stored context.
-
-### Replacing existing context
+Context passed to an evaluation is merged over the instance context for that call only:
 
 ```rust
-f.set_context(context.clone(), true);
+let context = context! {
+    "userId" => "user-4",
+    "country" => "nl",
+};
+
+f.is_enabled("checkout", Some(&context));
 ```
 
-### Manually passing context
+`get_context(None)` returns the instance context, and `get_context(Some(&context! { "country" => "de" }))` shows it merged with extra values without storing them.
+
+## Check a flag
+
+`is_enabled` reads a [flag](https://featurevisor.com/docs/flags/). Dutch users have the new `checkout`:
 
 ```rust
-let is_enabled = f.is_enabled("checkout", Some(&context));
-let variation = f.get_variation("checkout", Some(&context), None);
-let value = f.get_variable("checkout", "bgColor", Some(&context), None);
-```
+let context = context! {
+    "userId" => "user-4",
+    "country" => "nl",
+};
 
-Context passed for one evaluation wins over stored context for matching keys.
-
-## Check if enabled
-
-```rust
-let is_enabled = f.is_enabled("checkout", None);
-if is_enabled {
-    // show the enabled experience
+if f.is_enabled("checkout", Some(&context)) {
+    // show the new checkout
 }
 ```
 
-## Getting variation
+## Get a variation
+
+`get_variation` returns the [variation](https://featurevisor.com/docs/variations/) of a feature, or `None` if the feature is disabled or has none:
 
 ```rust
-if let Some(variation) = f.get_variation("checkout", None, None) {
-    println!("variation: {variation}");
+if f.get_variation("pricing", Some(&context), None).as_deref() == Some("treatment") {
+    // show the new pricing
 }
 ```
 
-To provide a fallback when no variation is selected:
+For `user-4` it returns `"control"`, and for `user-2` it returns `"treatment"`.
+
+## Get a variable
+
+`get_variable` reads a [feature variable](https://featurevisor.com/docs/variables/#feature-variables) with a feature key and a variable key. For `user-4`, the `netherlands` rule sets the buy button's label to `"Nu kopen"`:
+
+```rust
+let label = f.get_variable("buyButton", "label", Some(&context), None);
+```
+
+`get_global_variable` reads a [global variable](https://featurevisor.com/docs/variables/#global-variables) instead, since Rust has no overloading. `supportEmail` returns `"support-nl@example.com"` for `user-4`:
+
+```rust
+let email = f.get_global_variable("supportEmail", Some(&context), None);
+```
+
+A value is a `VariableValue`, which serializes as JSON with `serde`.
+
+### Typed methods
+
+Each typed method returns `None` when the value has another type, and never parses a string. `get_variable_integer` returns `None` for the string `"1"`, and `get_variable_boolean` returns `None` for `"true"`.
+
+| Method                 | Returns                                  |
+| ---------------------- | ---------------------------------------- |
+| `get_variable_boolean` | `Option<bool>`                           |
+| `get_variable_string`  | `Option<String>`                         |
+| `get_variable_integer` | `Option<i64>`                            |
+| `get_variable_double`  | `Option<f64>`                            |
+| `get_variable_array`   | `Option<Vec<VariableValue>>`             |
+| `get_variable_object`  | `Option<HashMap<String, VariableValue>>` |
+| `get_variable_json`    | `Option<VariableValue>`                  |
+
+Each has a global form, such as `get_global_variable_string`:
+
+```rust
+let settings = f.get_global_variable_object("checkoutSettings", Some(&context), None);
+// {"currency": "EUR", "paymentMethods": ["card"]}
+```
+
+### Composed variables
+
+Read a [composed global variable](https://featurevisor.com/docs/variables/#compose-values) like any other global variable. For a string `compose` alias, choose the getter for the source's type, such as `get_global_variable_string` for an alias of `supportEmail`. It returns what the source's own getter returns, including decoded JSON and `None`.
+
+A composition is evaluated in this order:
+
+1. A sticky value for the whole variable, which skips everything after it.
+2. Root `conditions`. When they miss, no source is read and no override runs. The result is `disabledValue` when supplied, otherwise `None`, with reason `conditions_unmet`.
+3. The sources, with their own sticky values, the context and modules taking part as usual.
+4. The [overrides](https://featurevisor.com/docs/variables/#override-composed-values), which run as they do for any global variable.
+
+Compositions have no `defaultValue` or `useDefaultWhenDisabled`. With no override match, the reason is `variable_composed`, and a match reports `variable_override_rule`, with `variable_override_paths` listing every override that changed the value. Cycles, and chains of more than 256 dependencies, fail the whole evaluation.
+
+## Default values
+
+Pass `default_variation_value` or `default_variable_value` in `OverrideOptions` for when an evaluation produces no value, such as a feature missing from the datafile:
 
 ```rust
 use featurevisor::OverrideOptions;
 
-let variation = f.get_variation(
-    "checkout",
-    None,
+let label = f.get_variable(
+    "buyButton",
+    "label",
+    Some(&context),
     Some(&OverrideOptions {
-        default_variation_value: Some("control".to_string()),
+        default_variable_value: Some("Buy".into()),
         ..Default::default()
     }),
 );
 ```
 
-## Getting variables
+A default counts as given whenever it is `Some`, so `""`, `0`, `false` and `VariableValue::Null` are all valid defaults.
 
-### Getting feature variables
+## Evaluate everything at once
 
-```rust
-let value = f.get_variable("checkout", "bgColor", None, None);
-```
-
-### Getting global variables
-
-Global variables use separate method names because Rust does not overload functions:
+`get_feature_evaluations` evaluates every loaded feature, or only the keys you pass:
 
 ```rust
-let email = f.get_global_variable("supportEmail", None, None);
-let evaluation = f.evaluate_global_variable("supportEmail", None, None);
+let keys = ["checkout", "pricing", "buyButton"].map(String::from);
+let evaluations = f.get_feature_evaluations(Some(&context), &keys, None);
+// checkout:  enabled
+// pricing:   enabled, variation "control"
+// buyButton: enabled, variation "treatment", variables {"label": "Nu kopen"}
 ```
 
-### Type specific methods
-
-The SDK also provides typed getters:
+`get_global_variable_evaluations` does the same for global variables:
 
 ```rust
-let enabled = f.get_variable_boolean("checkout", "enabled", None, None);
-let title = f.get_variable_string("checkout", "title", None, None);
-let count = f.get_variable_integer("checkout", "count", None, None);
-let ratio = f.get_variable_double("checkout", "ratio", None, None);
-let items = f.get_variable_array("checkout", "items", None, None);
-let object = f.get_variable_object("checkout", "object", None, None);
-let json = f.get_variable_json("checkout", "json", None, None);
+let keys = ["supportEmail", "checkoutSettings"].map(String::from);
+let variables = f.get_global_variable_evaluations(Some(&context), &keys, None);
 ```
 
-Typed getters do not coerce strings, booleans, or unrelated collections. Integer getters accept finite whole numbers written with a decimal point, such as `1.0`.
+Pass an empty slice to evaluate them all. To see what is loaded without evaluating anything:
 
-### Conditions and overrides
+- `get_feature_keys()` lists every feature in the datafile, enabled or not.
+- `get_global_variable_keys()` lists global variables, and `get_variable_keys("buyButton")` lists that feature's variables.
+- `has_variations("pricing")` is `true` when a feature has variations, and `false` for an unknown feature.
 
-Conditions and overrides are applied for you. See [Conditions](https://featurevisor.com/docs/conditions/) and [Variables](https://featurevisor.com/docs/variables/#global-variables) for authoring guidance. Ordinary getters keep the same arguments.
+### Hand results from server to client
 
-All selectors share one engine: segments, feature and global variable root gates, force entries, traffic rules and variable overrides. Leaves compare attributes, reference a segment by its literal key, check a feature getter, or compare a variable getter. Variable leaves can name a feature owner and a compiled path array. A feature check defaults to enabled, with an optional variation.
+Both results serialize to the shape [sticky values](#sticky-values) take. A server can evaluate once per request and pass the results to its client, so the first render matches what the server saw. The JavaScript SDK's [sticky values](https://featurevisor.com/docs/sdks/javascript/#hand-results-from-server-to-client) read them in a browser.
 
-```json
-{
-  "and": [
-    "customers",
-    { "feature": "checkout", "enabled": true },
-    { "variable": "deliveryPolicy", "path": ["limit"], "operator": "greaterThan", "value": 0 }
-  ]
-}
-```
+## Sticky values
 
-Arrays imply AND. `not` negates the AND of its direct children. Evaluation preserves order and stops when the result is known. New empty expressions are false. Feature evaluation checks sticky state, force, the root gate, then traffic. Global variables check sticky state and the root gate before sources or overrides. An unmet root reports `conditions_unmet` and its normalized expression in `Evaluation.conditions`. Existing variation and feature variable disabled value policies still apply.
-
-Modules should return the same result for the same input during one evaluation. Pass values that change through context.
-
-To see which overrides changed a value, inspect `variable_override_paths` in the detailed evaluation:
-
-```rust
-let evaluation = f.evaluate_global_variable("runtimePolicy", None, None);
-let paths = evaluation.variable_override_paths;
-```
-
-### Composed variables
-
-Compositions use the normal global variable getter:
-
-```rust
-let screen = f.get_global_variable("screen", None, None);
-let policy = f.get_global_variable("policyAlias", None, None);
-```
-
-A compiled map composition declares a nonempty list of getter references. Each `key` becomes a literal property in a fresh outer object:
-
-```json
-{
-  "type": "object",
-  "compose": [
-    { "key": "enabled", "feature": "checkout" },
-    { "key": "layout", "feature": "checkout", "variation": true },
-    { "key": "label", "feature": "checkout", "variable": "label" },
-    { "key": "policy", "variable": "deliveryPolicy" }
-  ]
-}
-```
-
-The alias form uses a literal global variable key, such as `"compose": "deliveryPolicy"`, and returns that source value directly. Sources use ordinary getter behaviour, effective context, sticky values and modules. False, zero, empty strings, arrays and null remain values. JSON sources are decoded exactly once, even when the decoded value resembles JSON. An explicit default on the outer getter is not passed to sources.
-
-Compositions have no `defaultValue` or `useDefaultWhenDisabled`. Optional root conditions run before all sources. A missed gate skips sources and overrides and returns `disabledValue`, or null when absent. Whole variable sticky state bypasses sources and overrides. All members are read before the existing override program runs. Mutations do not change sources, sibling properties or sticky objects. Rust returns owned values. Composition memo entries share their internal source values instead of copying large results merely for caching.
-
-Detailed results report `variable_composed`, or `variable_override_rule` when an override matches. Cycles, more than 256 internal dependency handoffs and invalid compositions fail the whole evaluation with reason `error`, without returning a partial composition. Ordinary getters return their usual false or absent value on failure. An ordinary completed false or null source result is not a dependency error. Request state is released on every exit.
-
-SDK dependency failures are propagated as values, not panics. They do not invoke the panic hook or write to standard error, including with `panic = "abort"`. Configured diagnostic handlers and error event listeners still receive evaluation errors. Panics from application callbacks follow the application's panic policy: unwinding panics are caught around callbacks, but aborting panics cannot be recovered.
-
-## Getting evaluations
-
-```rust
-let features = f.get_feature_evaluations(None, &[], None);
-let variables = f.get_global_variable_evaluations(None, &[], None);
-```
-
-Pass a list of keys to limit either result. An empty list evaluates every entity of that kind in the datafile.
-
-## Sticky
-
-Sticky values keep selected evaluations stable for the lifetime of an instance or child instance.
-
-Treat sticky values supplied at creation or through setters as read only inputs. Use a setter to change sticky state. Returned evaluation values can be used independently.
-
-### Initialize with sticky
+Sticky values take precedence over the datafile. Use them to keep a user's result fixed, to answer before a datafile has loaded, or in unit tests:
 
 ```rust
 use std::collections::HashMap;
-use featurevisor::{EvaluatedFeature, FeaturevisorOptions};
+use featurevisor::EvaluatedFeature;
 
-let mut sticky = HashMap::new();
-sticky.insert("checkout".to_string(), EvaluatedFeature {
-    enabled: true,
-    variation: Some("treatment".to_string()),
-    variables: None,
-});
-
-let f = featurevisor::create_featurevisor(FeaturevisorOptions {
-    sticky_features: Some(sticky),
+let f = create_featurevisor(FeaturevisorOptions {
+    sticky_features: Some(HashMap::from([
+        ("checkout".to_string(), EvaluatedFeature { enabled: true, variation: None, variables: None }),
+        ("pricing".to_string(), EvaluatedFeature {
+            enabled: true,
+            variation: Some("treatment".to_string()),
+            variables: None,
+        }),
+    ])),
     sticky_variables: Some(HashMap::from([
-        ("supportEmail".to_string(), "sticky@example.com".into()),
+        ("supportEmail".to_string(), "support@example.com".into()),
     ])),
     ..Default::default()
 });
 ```
 
-### Set sticky afterwards
+A sticky feature can also set `variables`. Change sticky values later with `set_sticky_features` and `set_sticky_variables`. Both merge when the second argument is `false`, and replace the whole map when it is `true`:
 
 ```rust
-f.set_sticky_features(HashMap::new(), false);
-f.set_sticky_variables(HashMap::new(), false);
-f.set_sticky_features(HashMap::new(), true); // replace all sticky feature values
+f.set_sticky_features(
+    HashMap::from([(
+        "checkout".to_string(),
+        EvaluatedFeature { enabled: false, variation: None, variables: None },
+    )]),
+    true,
+);
 ```
 
-## Setting datafile
+## Update the datafile
 
-`set_datafile` returns `true` when the datafile is accepted, including when its revision and contents are unchanged. It returns `false` when the input is rejected or the instance is closed. Accepted input still emits `datafile_set`, even when unchanged. Diagnostic and event callback failures do not change the return value.
-
-Invalid input retains the last valid datafile and reports the existing error diagnostic without emitting `datafile_set`. The return value is a `bool`, not a `Result`. Rejection details remain available through diagnostics and the error event. Closed instances do not emit diagnostics or events for attempted updates.
-
-### Merging by default
-
-`set_datafile` merges incoming features, global variables, and segments into the stored datafile. Incoming entries replace entries with the same key.
-
-New generated datafiles use schema version `"4"`. Schema `"2"` selectors normalize eagerly before merging, retaining their informational version metadata. Schema 4 entities normalize lazily on first read. A partial update invalidates only incoming entity caches. Replacement clears them all. Caller data is never modified. Compatible legacy selectors are converted to conditions rather than evaluated by a separate runtime.
+`set_datafile` gives the instance a newer datafile:
 
 ```rust
-let accepted = f.set_datafile(featurevisor::DatafileInput::Json(datafile_json), false);
+let accepted = f.set_datafile(DatafileInput::Json(datafile_json), false);
 ```
 
-### Replacing
+It returns `true` when the datafile is accepted, even if nothing changed, and `false` when it is rejected or the instance is closed. A rejected datafile leaves the previous one in place and is reported through [diagnostics](#diagnostics).
 
-Pass `true` to replace the complete stored datafile:
+### Merge or replace
+
+With `false`, the new datafile is merged into the current one:
+
+- Its features, segments and global variables replace those with the same keys.
+- Definitions it does not contain are kept.
+- Its `revision` and `schemaVersion` are taken.
+
+Pass `true` to replace the current datafile entirely. Do this when refreshing a complete datafile, so definitions removed from it do not linger:
 
 ```rust
-let accepted = f.set_datafile(featurevisor::DatafileInput::Json(datafile_json), true); // replace
+f.set_datafile(DatafileInput::Json(datafile_json), true);
 ```
 
-### Loading datafiles on demand
+Merging is what lets one instance hold datafiles for several [targets](https://featurevisor.com/docs/targets/), loaded as each part of the application needs them. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/).
 
-Fetch a datafile using the HTTP client used by your application, then pass its body as `DatafileInput::Json`.
+### Refresh on an interval
 
-### Updating datafile
+The SDK starts no timer of its own. Refresh from your runtime's scheduler, such as a Tokio interval:
 
-Call `set_datafile` whenever your application receives a newer datafile. A `datafile_set` event contains changed feature and global variable keys, including transitive dependants affected by conditions, segments or composition sources, plus revision information. Both the previous and next dependency graphs participate, including added and removed references.
+```rust
+let refresher = f.clone();
+tokio::spawn(async move {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+    loop {
+        interval.tick().await;
+        match reqwest::get(DATAFILE_URL).await {
+            Ok(response) if response.status().is_success() => {
+                if let Ok(text) = response.text().await {
+                    refresher.set_datafile(DatafileInput::Json(text), true);
+                }
+            }
+            _ => eprintln!("Could not refresh datafile"),
+        }
+    }
+});
+```
 
-### Interval based update
+A failed fetch keeps the previous datafile. `set_datafile` does not panic for an invalid datafile, it reports it through diagnostics. Abort the task when you stop, since `close()` does not stop it. Each accepted update emits [`datafile_set`](#datafile-set).
 
-The SDK does not start a background timer. Use your application's scheduler to fetch and set datafiles at the interval that suits your service.
+## Child instances
 
-## Diagnostics
+A server handles many users at once, so give each request a child with its own context:
 
-Diagnostics are the SDK observability API.
+```rust
+let child = f.spawn(
+    context! {
+        "userId" => "user-4",
+        "country" => "nl",
+    },
+    Default::default(),
+);
 
-### Levels
+child.is_enabled("checkout", None);
+```
 
-The levels are `fatal`, `error`, `warn`, `info`, and `debug`. Set the threshold with `set_log_level` or `FeaturevisorOptions::log_level`.
+- The child copies the parent's context keys when it is spawned, and its own values win. Keys the parent adds later still reach it.
+- Sticky values are not inherited. Pass them in `SpawnOptions` when the child needs some.
+- A child has the parent's evaluation methods, plus `get_context`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `on` and `close`.
+- `close()` removes the child's listeners, including the ones it registered on its parent.
 
-### Handler
+## Events
+
+`on` subscribes to an `EventName` with an `EventHandler` and returns an `Unsubscribe`, safe to call more than once. The handler receives `EventDetails`, an enum with a variant per event.
+
+### `datafile_set`
+
+Emitted for every accepted datafile:
 
 ```rust
 use std::sync::Arc;
-use featurevisor::{create_featurevisor, Diagnostic, FeaturevisorOptions, LogLevel};
+use featurevisor::{EventDetails, EventName};
+
+let unsubscribe = f.on(EventName::DatafileSet, Arc::new(|details: &EventDetails| {
+    if let EventDetails::DatafileSet(set) = details {
+        // set.revision, set.previous_revision, set.revision_changed, set.replaced,
+        // set.features, set.variables and set.segments
+        // evaluate the listed features and variables again
+    }
+}));
+
+unsubscribe();
+```
+
+`DatafileSetDetails` is `#[non_exhaustive]`, so read its fields rather than build it. `replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
+
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `["netherlands"]`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
+
+### `context_set`
+
+Emitted by `set_context`:
+
+```rust
+let unsubscribe = f.on(EventName::ContextSet, Arc::new(|details: &EventDetails| {
+    if let EventDetails::ContextSet(set) = details {
+        // set.context is the new instance context
+        // set.keys lists the top level keys whose values changed
+    }
+}));
+```
+
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `{"userId": "user-4", "country": "nl"}`:
+
+```rust
+use featurevisor::{AttributeValue, Context};
+
+f.set_context(
+    Context::from([("country".to_string(), AttributeValue::from("de"))]),
+    false,
+);
+// keys: ["country"]
+
+f.set_context(
+    Context::from([
+        ("country".to_string(), AttributeValue::from("de")),
+        ("plan".to_string(), AttributeValue::from("paid")),
+    ]),
+    false,
+);
+// keys: ["plan"]
+
+f.set_context(
+    Context::from([
+        ("userId".to_string(), AttributeValue::from("user-4")),
+        ("country".to_string(), AttributeValue::from("de")),
+    ]),
+    true,
+);
+// keys: ["plan"]
+```
+
+A replace also lists the keys it removed, as `plan` above. Objects and arrays compare item by item, and numbers by value, so `Integer(30)` and `Double(30.0)` are the same. `keys` is sorted. `ContextSetDetails` is `#[non_exhaustive]` too.
+
+### `sticky_features_set`
+
+Emitted by `set_sticky_features`, with `features`, every feature that had a sticky value before the call or has one after it, and `replaced`.
+
+### `sticky_variables_set`
+
+Emitted by `set_sticky_variables`, with `variables` and `replaced`.
+
+### `error`
+
+Emitted for every diagnostic at `error`, with `EventDetails::Error` holding the `diagnostic`.
+
+## Diagnostics
+
+The SDK reports what happens during evaluation as diagnostics, at one of five levels: `Fatal`, `Error`, `Warn`, `Info` and `Debug`. By default, those at `Info` and above go to the console with a `[Featurevisor]` prefix.
+
+`Debug` shows how each value was evaluated, which helps when a result surprises you. Set the level when creating the instance, or later with `set_log_level`. To send diagnostics somewhere other than the console, pass a handler:
+
+```rust
+use std::sync::Arc;
+use featurevisor::{Diagnostic, LogLevel};
 
 let f = create_featurevisor(FeaturevisorOptions {
     log_level: Some(LogLevel::Warn),
     on_diagnostic: Some(Arc::new(|diagnostic: &Diagnostic| {
-        eprintln!("{}: {}", diagnostic.code, diagnostic.message);
+        // send diagnostic.level, code, message and details to your observability system
     })),
     ..Default::default()
 });
+
+f.set_log_level(LogLevel::Debug);
 ```
 
-Regular expression conditions use Rust's `regex` crate and therefore support Featurevisor's portable regular expression subset. Lookaround and backreferences cannot be evaluated by this engine. They produce a `condition_match_error` diagnostic instead of being evaluated, so lint the project before shipping its datafiles.
+Every diagnostic has a `level`, a `code`, a `message` and a `details` object. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `details`. The module, module name and original error say where an error came from, when known.
 
-Module diagnostics can be subscribed to through `ModuleApi`. Diagnostic details are always an object, and error diagnostics also emit the `error` event.
+### Evaluation errors
 
-Malformed stringified selector JSON fails that selector, including through negated segment references, without rejecting the datafile or disabling unrelated entities. It reports `conditions_parse_error` at error level once per selector per incoming entity load. Details contain exactly `conditions`, `entityType` and `entityKey`. Schema 2 loading reports after the accepted revision is stored. Schema 4 reports on first read, after caching the normalized entity. Callbacks run without internal locks and can safely reenter the instance.
+`conditions_parse_error` is an `Error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `set_datafile` for v3 datafiles. Its `details` contain `conditions` with the raw string, `entityType` and `entityKey`.
 
-## Events
+The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `set_datafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `conditions_unmet`.
 
-Register an event callback with `f.on(event_name, callback)`. The returned unsubscribe function is safe to call more than once.
+Regular expression conditions use the `regex` crate, which supports Featurevisor's portable subset. Lookaround and backreferences cannot run there, so they report `condition_match_error` rather than match. Lint your project before shipping its datafiles.
 
-### `datafile_set`
-
-Emitted after a valid datafile is stored. Details include `revision`, `previousRevision`, `revisionChanged`, `features`, `variables`, and `replaced`.
-
-### `context_set`
-
-Emitted after context is merged or replaced. Details include `context` and `replaced`.
-
-### `sticky_features_set` and `sticky_variables_set`
-
-`sticky_features_set` is emitted after sticky features are merged or replaced. Details include `features` and `replaced`.
-
-`sticky_variables_set` is emitted after sticky global variables are merged or replaced. Its details include `variables` and `replaced`.
-
-### `error`
-
-Emitted for error diagnostics. The details include the complete `diagnostic`.
+Dependency cycles fail the whole evaluation with reason `error`. SDK evaluation errors return the ordinary false or `None` result, and other entities keep working.
 
 ## Evaluation details
 
-Use the detailed methods when you need the reason and rule information:
+The `evaluate` methods return how a value was reached, not only the value:
 
 ```rust
-let evaluation = f.evaluate_flag("checkout", None);
-println!("{evaluation:?}");
-
-let variation_evaluation = f.evaluate_variation("checkout", None, None);
-let variable_evaluation = f.evaluate_variable("checkout", "bgColor", None, None);
-let global_evaluation = f.evaluate_global_variable("supportEmail", None, None);
+f.evaluate_flag("checkout", Some(&context));
+f.evaluate_variation("pricing", Some(&context), None);
+f.evaluate_variable("buyButton", "label", Some(&context), None);
+f.evaluate_global_variable("supportEmail", Some(&context), None);
 ```
 
-An evaluation includes the type, feature key, reason, and when applicable the bucket key, bucket value, rule, traffic, variation, variable, or diagnostic error.
+For `user-4`, `evaluate_flag` returns an `Evaluation` with these fields set:
 
-Root misses include `conditions` and reason `conditions_unmet`. Global composition reports `variable_composed`. Override provenance uses `variable_override_index`, `variable_override_key`, `variable_override_path` and `variable_override_paths`. Their JSON names use camel case.
+| Field             | Value               |
+| ----------------- | ------------------- |
+| `evaluation_type` | `Flag`              |
+| `feature_key`     | `"checkout"`        |
+| `reason`          | `Rule`              |
+| `bucket_key`      | `"user-4.checkout"` |
+| `bucket_value`    | `89312`             |
+| `rule_key`        | `"netherlands"`     |
+| `enabled`         | `true`              |
+
+Every evaluation has a type and a reason. The others are `None` unless they apply:
+
+- `feature_key`, empty for global variables
+- `bucket_key` and `bucket_value`, from 0 to 100,000, and the `rule_key` that matched
+- `enabled`, `variation` and `variation_value`
+- `variable_key`, `variable_value`, `variable_schema` and the global variable's definition
+- `variable_override_key` and `variable_override_index` when a keyed override matched, and `variable_override_path` for a nested one
+- `variable_override_paths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
+- `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
+- `error` when evaluation failed
+
+### Evaluation reasons
+
+[Test specs](https://featurevisor.com/docs/testing/) can assert them, written as JSON writes them.
+
+| Reason                        | Meaning                                                                          |
+| ----------------------------- | -------------------------------------------------------------------------------- |
+| `feature_not_found`           | The feature is not in the datafile                                               |
+| `disabled`                    | The feature is disabled                                                          |
+| `no_variations`               | A variation was requested from a feature without variations                      |
+| `variation_disabled`          | A disabled feature returned its `disabledVariationValue`                         |
+| `variable_not_found`          | The feature variable or global variable is not in the datafile                   |
+| `variable_default`            | The variable returned its default value                                          |
+| `variable_composed`           | A global variable read its composition sources with no override match            |
+| `variable_disabled`           | A disabled feature returned the variable's disabled value                        |
+| `variable_override_variation` | A feature variable override matched inside a variation                           |
+| `variable_override_rule`      | A feature variable override or global variable override matched                  |
+| `conditions_unmet`            | Root conditions did not match. See `conditions`                                  |
+| `no_match`                    | No rule, allocation or variation matched, or the bucket fell outside the rollout |
+| `forced`                      | A `force` entry supplied the result                                              |
+| `sticky`                      | A sticky value supplied the result                                               |
+| `rule`                        | A matching rule supplied the result                                              |
+| `allocated`                   | Bucketing allocated the result                                                   |
+| `error`                       | Evaluation failed. See `error`                                                   |
 
 ## Modules
 
-The before evaluation and after evaluation phases each use the module membership at the start of that phase. Where an evaluation uses bucketing, the bucket key and bucket value phases each use their own starting membership. Adding or removing a module during a phase does not change the iteration already in progress. The next phase uses the membership then installed. A module added before the after phase can receive after callbacks for evaluations already in progress, even if it did not receive their before callbacks. A module removed before the after phase receives no after callback.
-
-Modules extend evaluation and lifecycle behaviour without changing the public evaluation methods.
-
-### Defining a module
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Implement the parts you need of the `FeaturevisorModule` trait:
 
 ```rust
-use featurevisor::{ConfigureBucketValueOptions, FeaturevisorModule, ModuleApi};
+use featurevisor::{
+    ConfigureBucketValueOptions, EvaluateOptions, Evaluation, FeaturevisorModule, ModuleApi,
+};
 
 struct AuditModule;
 
 impl FeaturevisorModule for AuditModule {
-    fn name(&self) -> Option<&str> { Some("audit") }
-
-    fn setup(&self, api: &ModuleApi) {
-        println!("datafile revision: {}", api.get_revision());
+    fn name(&self) -> Option<&str> {
+        Some("audit")
     }
 
+    fn setup(&self, api: &ModuleApi) {
+        println!("Ready for revision {}", api.get_revision());
+    }
+
+    fn before_evaluation(&self, mut options: EvaluateOptions) -> EvaluateOptions {
+        // evaluation_type, feature_key, variable_key and context
+        options.context.insert("plan".into(), "paid".into());
+        options
+    }
+
+    fn after_evaluation(&self, evaluation: Evaluation, _options: &EvaluateOptions) -> Evaluation {
+        evaluation
+    }
+
+    // between 0 and 100,000
     fn bucket_value(&self, options: ConfigureBucketValueOptions) -> u32 {
         options.bucket_value
     }
 
     fn close(&self) {
-        println!("module closed");
+        // clean up when the instance closes
     }
 }
 ```
 
-### Registering modules
+`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one.
+
+`before_evaluation` also runs when a [schema](#schemas) validates, with `EvaluateOptions::entry()` naming the schema, its `kind` `schema` and its `key`, instead of a feature key, so context it adds reaches the schema's conditions too. `after_evaluation` does not run then, since a validation's result is not an evaluation. Check `entry()` before reading the keys.
+
+The trait cannot tell which methods a module overrides, so every module takes part in evaluations. One that only sets up, such as a package's, returns `false` from `takes_part_in_evaluations`, and evaluations skip it and cost what they did without it.
+
+The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
+
+### Dependency evaluations
+
+[Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options carry `dependency_of`, naming the requesting evaluation, and `dependency_purpose`, `condition` for an eligibility check and `composition` for a consumed member value. Direct calls have neither.
+
+When tracking consumed evaluations, skip eligibility checks, not every read with `dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+
+### Register a module
+
+Pass modules when creating the instance, or add them later:
 
 ```rust
 use std::sync::Arc;
 
-let f = featurevisor::create_featurevisor(featurevisor::FeaturevisorOptions {
+let f = create_featurevisor(FeaturevisorOptions {
     modules: vec![Arc::new(AuditModule)],
     ..Default::default()
 });
 
-let unsubscribe = f.add_module(Arc::new(AuditModule));
+let remove = f.add_module(Arc::new(TrackingModule));
+
+// later
+if let Some(remove) = remove {
+    remove();
+}
 f.remove_module("audit");
-drop(unsubscribe);
 ```
 
-All `before_evaluation` callbacks run in registration order before evaluation. Caller defaults are applied next, followed by all `after_evaluation` callbacks in registration order. Condition and composition getters use the same module pipeline. Bucket key and bucket value callbacks run during feature bucketing. Duplicate module names are reported and ignored.
+`add_module` returns `None` for a module whose name is already registered, and reports `duplicate_module`.
 
-`EvaluateOptions.dependency_of` and `dependency_purpose` are `None` for an application call. An internal read identifies the immediate requesting evaluation through `evaluation_type`, optional `feature_key` and optional `variable_key`. Its purpose is `DependencyPurpose::Condition` or `DependencyPurpose::Composition`. Tracking modules can distinguish eligibility checks from consumed source values instead of dropping every dependency read. Memoization separates purposes, requesters, context and state, and lasts only for the current public call. Callbacks never receive the private session.
+### Read the datafile from a module
 
-Evaluation remains synchronous on the calling thread at every dependency depth. Module callbacks retain thread identity and thread local context. Deep getter and segment chains use `stacker` to grow the stack on that same thread when necessary, without spawning worker threads or changing the 256 handoff bound. Stack growth depends on the native platform support provided by `stacker`. WebAssembly is unsupported because stack growth is unavailable there and deep dependency chains can trap. Modules implement `Send + Sync` because applications can share instances between threads. Callbacks run outside internal mutation locks.
+A package, such as [schemas](#schemas), reads the datafile through the `ModuleApi` `setup` receives:
 
-## Child instance
+- `get_entry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, and `get_entry_keys(section)` lists a section's keys.
+- `match_conditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions` readers answer leaves only the package knows, such as `input`.
+- `evaluate(&PackageEvaluationRequest::new(kind, key).with_context(context), |scope| ...)` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `EvaluateOptions::entry()` naming the entry, and the conditions the closure answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session.
 
-A child keeps its own context, sticky values, and listeners while evaluating through the parent's datafile and modules:
+Feature and variable leaves reach modules as dependencies, whose `dependency_of` has `EvaluationType::Entry` and names the package's entry in `entry`. `ModuleApi` can be cloned and kept, and `has_module(name)` on the instance says whether a module of that name is registered.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
+
+Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+
+### Create a schemas instance
+
+They are a separate crate, released with the same version as the SDK:
+
+```toml
+[dependencies]
+featurevisor = "3.0"
+featurevisor-schemas = "3.0"
+```
+
+Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
 
 ```rust
-let child = f.spawn(context! { "userId" => "child-1" }, Default::default());
-let enabled = child.is_enabled("checkout", None);
-child.set_context(context! { "country" => "nl" }, false);
-child.close();
+use featurevisor_schemas::Schemas;
+
+let s = Schemas::new(&f);
 ```
 
-The child snapshots parent context keys available at creation. Parent keys added later are inherited, while child keys win. Close the child when it is no longer needed.
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. `Schemas` and its handles are cheap to clone, safe to share between threads, and close when the last of them is dropped, or with `close()`.
+
+### Validate a value
+
+```rust
+let value = serde_json::json!({
+    "email": "user-1@example.com",
+    "displayName": "A",
+    "country": "nl",
+});
+
+let result = s.validate("signUp", &value, None);
+
+if !result.is_valid() {
+    // show result.issues beside the form's fields
+}
+```
+
+- `s.validate(key, &value, context)` returns a `ValidationResult` with its `issues`. It never coerces, fills defaults or strips keys.
+- `s.is_valid(key, &value, context)` returns a boolean.
+- `s.parse::<T>(key, &value, context)` validates and then deserializes into your own type, or returns `ParseError::Invalid` with the issues.
+- `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `EvaluateOptions::entry()` naming the schema, and context the module adds reaches every condition, as it does for flags.
+- `s.keys()` lists the schemas the datafile has, and `s.contains(key)` says whether it has one.
+
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `Warn`, once per key.
+
+### Read the issues
+
+Every issue has a `message`, a `path` of object keys and array indices, the `code` of the rule that failed, its `params`, and the `schema` validated. It serializes to JSON for an error response.
+
+Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
+
+| Code                               | Raised when                                                           |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `type`                             | The value has another type                                            |
+| `const`, `enum`                    | The value is not one allowed                                          |
+| `minimum`, `maximum`               | A number is out of range                                              |
+| `minLength`, `maxLength`           | A string is too short or too long                                     |
+| `pattern`, `format`                | A string has the wrong shape                                          |
+| `minItems`, `maxItems`             | An array has too few or too many items                                |
+| `uniqueItems`                      | An array repeats an item                                              |
+| `required`, `additionalProperties` | A key is missing, or there is one it does not allow                   |
+| `oneOf`                            | No branch matches, or more than one does                              |
+| `refine`                           | An `issues` entry matches, or a [check in code](#check-in-code) fails |
+| `refineError`                      | A check in code fails with an error, or the schema cannot be applied  |
+| `schemaNotFound`                   | The datafile has no such schema or field                              |
+
+`result.flatten()` groups the messages by field, in the shape of Zod's `flattenError`:
+
+```rust
+if !result.is_valid() {
+    // { "formErrors": [], "fieldErrors": { "displayName": ["..."] } }
+    return (StatusCode::UNPROCESSABLE_ENTITY, Json(result.flatten()));
+}
+```
+
+### Get a handle
+
+`s.get(key)` gives the schema's handle:
+
+```rust
+let sign_up = s.get("signUp");
+```
+
+A handle is one schema as an object your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. It is stable, and reads the current datafile whenever it is used, so keep one for the life of the service.
+
+| Member                                          | What it is                                                                                                   |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `validate`, `is_valid`, `parse`                 | As on `s`, without the key                                                                                   |
+| `field(path)`                                   | The handle of one field, such as `field("displayName")`                                                      |
+| `fields()`                                      | An object's fields' handles, in [order](#read-annotations), each with its `name()`                           |
+| `constraints()`, `field_constraints()`          | HTML validation attributes, by field path from `field_constraints()`, [below](#read-constraints-and-choices) |
+| `options()`, `field_options()`, `option(value)` | Its choices, by field path from `field_options()`, and one choice by value                                   |
+| `render_as()`                                   | What its rules say the field renders as, such as `Some("select")`                                            |
+| `annotations()`                                 | Its [annotations](#read-annotations)                                                                         |
+| `with_input(&input, context)`                   | The same handle with an [input](#follow-the-values-typed-so-far)                                             |
+| `reads()`                                       | The fields its rules' conditions read                                                                        |
+| `subscribe(listener)`                           | A call when a [new datafile](#listen-for-changes) changes the schema                                         |
+| `key()`, `path()`, `name()`                     | The schema's key, and the field's path and own name                                                          |
+
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+
+### Read constraints and choices
+
+`constraints()` are named after HTML attributes:
+
+```rust
+let constraints = sign_up.field("displayName").constraints();
+// required: true, min_length: Some(2), max_length: Some(40)
+
+constraints.attributes();
+// [("required", ""), ("minlength", "2"), ("maxlength", "40")], for a template
+```
+
+- `required`, when the key is required, so an input left empty fails
+- `min_length` and `max_length`, from the same rules on a string
+- `min` and `max`, from `minimum` and `maximum` on a number
+- `step` of 1, for an `integer`
+- `multiple`, for an array, such as a multiple select
+
+`options()` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(value)` finds one, for showing a value saved earlier:
+
+```rust
+let country = sign_up.field("country");
+
+country.options();                                          // nl, de and be
+country.option(&"nl".into()).and_then(|o| o.title().map(String::from)); // Some("Netherlands")
+country.option(&"fr".into());                               // None
+```
+
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `render_as()` answers the switch every generic form writes, from the field's rules alone: `text`, `date-time`, `version`, `number`, `boolean`, `select`, `multiselect`, `object` or `list`. Your own annotation, such as `input: select`, still wins over it.
+
+### Read annotations
+
+A handle's `annotations()` are its node's own, and `fields()` gives an object's fields in its `order`:
+
+```rust
+sign_up.annotations().get("title"); // Some("Create your account")
+
+sign_up.fields().iter().map(|field| field.path()).collect::<Vec<_>>();
+// ["displayName", "email", "country"]
+```
+
+`default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `with_input(&input, context)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```rust
+let values = serde_json::json!({
+    "accountType": "business",
+    "country": "nl",
+});
+
+sign_up.field("taxId").constraints().required;                         // false
+sign_up.with_input(&values, None).field("taxId").constraints().required; // true
+```
+
+Every member follows the input, at every depth. Make one where you render rather than keeping one. `reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
+### Choose the messages
+
+`SchemasOptions` words every schema's issues, per code, as a template or a function with `Message::function`:
+
+```rust
+use featurevisor_schemas::SchemasOptions;
+
+let s = Schemas::with_options(&f, SchemasOptions::new().message("required", "This field is required"));
+```
+
+`SchemasOptions` and `HandleOptions` are built with `new()` and their methods, since they may gain fields. `HandleOptions::new().message("password", "minLength", "...")` with `s.get_with` words one form, by field and code. For each issue, the first of these that words it wins:
+
+1. A check in code's own message, then the form's.
+2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
+3. The application's, from `SchemasOptions`.
+4. The default, in English.
+
+`translate` on `SchemasOptions` gets each issue, with the message chosen, and returns what the issue says, or `None` to keep it. With translations, schemas and messages hold keys, such as `errors.required`, and `translate` turns each into text.
+
+### Check in code
+
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions::refine`, each a `Refinement` with a key, a path and a check, and a message and `reads` as it needs them:
+
+```rust
+use featurevisor_schemas::{HandleOptions, Refinement};
+
+let sign_up = s.get_with(
+    "signUp",
+    HandleOptions::new().refine(
+        Refinement::new("nameAvailable", "displayName", |value, _info| {
+            Ok(names.is_available(value.as_str().unwrap_or_default()))
+        })
+        .message("That display name is taken"),
+    ),
+);
+
+let result = sign_up.validate(&value, None);
+```
+
+- A check gets the value at its path, and a `CheckInfo` with the whole `input` and the `context`. It returns `Ok(true)` when the value passes.
+- It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
+- With an empty path, the check gets the whole value, and runs only when the value has no issue at all. `.reads(["items"])` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
+- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns an error or panics gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic per schema and check key says why, with `schemaKey`, `check` and `path` in its details.
+- In the handle of a field, a check's `input` is the field's value. In a view made from the schema's root with `with_input`, it is the whole input with the field's value in its place.
+- Checks run in order, synchronously.
+
+### Options from your application
+
+Some lists only your application can answer for, such as cities for a `city` field. Give a handle an `OptionSource` in `HandleOptions::option_sources`, with a key, a path, and a `search`, a `lookup` or both:
+
+```rust
+use featurevisor_schemas::OptionSource;
+
+let cities = OptionSource::new("cities", "city")
+    .reads(["country"])
+    .search(|query, info| Ok(city_index.search(&info.input["country"], query)))
+    .lookup(|city, info| Ok(city_index.find(&info.input["country"], city)))
+    .message("Choose a city from the list");
+
+let sign_up = s.get_with("signUp", HandleOptions::new().option_source(cities));
+let city = sign_up.with_input(&serde_json::json!({ "country": "nl" }), None).field("city");
+
+let suggestions = city.search("am", None)?;
+// Amsterdam and Amersfoort
+```
+
+- `search` returns choices as `SchemaOption`s. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `is_searchable()` says whether a field has one.
+- `lookup` returns what the source says about a value, `Some` with its fields when found, or `None` when there is none. A handle's `lookup(&value, None)` returns the schema's own choice first, then the source's.
+- Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
+
+### Validate on the server
+
+`parse` validates a request and deserializes it into your own type, with the issues when it fails:
+
+```rust
+#[derive(serde::Deserialize)]
+struct SignUp {
+    #[serde(rename = "displayName")]
+    display_name: String,
+}
+
+async fn sign_up(Json(body): Json<serde_json::Value>) -> Response {
+    match s.parse::<SignUp>("signUp", &body, None) {
+        Ok(sign_up) => create_account(sign_up).await.into_response(),
+        Err(ParseError::Invalid(result)) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(result.flatten())).into_response()
+        }
+        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+    }
+}
+```
+
+A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree.
+
+### Listen for changes
+
+`subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns an `Unsubscribe` that stops it:
+
+```rust
+let stop = s.get("signUp").field("country").subscribe(|| render_choices());
+```
+
+A datafile whose schema is unchanged calls nothing. `s.close()` stops every listener the instance started and removes its module from the Featurevisor instance.
+
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, or that the `regex` crate cannot compile, such as one with lookbehind, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a check that returns an error or panics, with `schema_check_error`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed with `refineError` and one `schema_reference_depth` diagnostic. Each of these diagnostics is reported once per datafile revision.
+
+A key `required` lists is required whether or not the object has `properties`, so an object with `additionalProperties` only reports each missing key as `required`, and an unknown `type` fails every value with a `type` issue. Rust has no "no value" for a field's handle, since `validate` takes a JSON value and `null` is one, so a field validated alone is never read as absent.
 
 ## Close
+
+`close()` removes event listeners and closes modules, on the instance and on a child:
 
 ```rust
 f.close();
 ```
 
-Close is idempotent. It closes modules, clears diagnostic subscriptions and event listeners, releases parsed condition and regex caches, and makes later state changes no ops. The instance diagnostic handler remains available for module shutdown errors and is then released.
-
-Call `close()` when you finish using an instance, and `child.close()` when you finish using a child. This is especially important when your callbacks capture their own instance or child: Rust reference counting does not collect ownership cycles. Dropping a cleanup function does not unsubscribe it. Call the function to unsubscribe. Cleanup functions use weak references to their SDK owner, so retaining one does not by itself keep that owner alive.
-
-Closing does not invalidate evaluations already in progress. Their datafile snapshots are released when those evaluations finish. Datafile and context values remain owned by any instance handles you retain. Closing is not a promise to return every allocation to the operating system immediately.
+Closing more than once does nothing more. Close an instance or a child when you finish with it, above all when your callbacks capture it, since Rust reference counting does not collect ownership cycles. Dropping an `Unsubscribe` does not unsubscribe, so call it. Evaluations already in progress finish with the datafile they read.
 
 ## OpenFeature
 
@@ -531,8 +945,8 @@ The provider supports the official OpenFeature Rust SDK 0.3.0 and requires Rust 
 
 ```toml
 [dependencies]
-featurevisor = "2.0"
-featurevisor-openfeature = "2.0"
+featurevisor = "3.0"
+featurevisor-openfeature = "3.0"
 open-feature = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -561,7 +975,7 @@ async fn configure(datafile: String) -> Result<(), Box<dyn std::error::Error>> {
     let enabled = client
         .get_bool_value(
             "checkout",
-            Some(&EvaluationContext::default().with_targeting_key("user-123")),
+            Some(&EvaluationContext::default().with_targeting_key("user-4")),
             None,
         )
         .await?;
@@ -581,12 +995,12 @@ let provider = FeaturevisorProvider::from_featurevisor(f.clone())?;
 
 OpenFeature uses one flag key while Featurevisor supports flags, variations, feature variables, and global variables:
 
-| OpenFeature key | Featurevisor evaluation |
-| --- | --- |
-| `checkout` | Flag for feature `checkout` |
-| `checkout:variation` | Variation for feature `checkout` |
-| `checkout:title` | Variable `title` inside feature `checkout` |
-| `variable:supportEmail` | Global variable `supportEmail` |
+| OpenFeature key         | Featurevisor evaluation                    |
+| ----------------------- | ------------------------------------------ |
+| `checkout`              | Flag for feature `checkout`                |
+| `checkout:variation`    | Variation for feature `checkout`           |
+| `buyButton:label`       | Variable `title` inside feature `checkout` |
+| `variable:supportEmail` | Global variable `supportEmail`             |
 
 `targeting_key_field`, `key_separator`, `variation_key`, and `global_variable_prefix` customize this mapping. The targeting key maps to `userId` by default. The global variable prefix defaults to `variable` and cannot contain the separator.
 
@@ -606,13 +1020,15 @@ See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeat
 
 ## CLI usage
 
-Install the optional CLI with Cargo:
+Install the optional CLI with Cargo, from `featurevisor-schemas` so schema specs validate their values with the [schemas](#schemas) crate as the JavaScript CLI does:
 
 ```bash
-cargo install featurevisor --version "^2.0" --features cli
+cargo install featurevisor-schemas --version "^2.0" --features cli
 ```
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+`cargo install featurevisor --features cli` installs the same CLI without schemas, where each schema spec case fails asking for them. Both binaries are named `featurevisor`, so in this repository build them one package at a time. `make build` does not build the one with schema specs, so use `cargo build -p featurevisor-schemas --features cli` for it.
+
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0
@@ -637,7 +1053,7 @@ See [Testing](https://featurevisor.com/docs/testing/) for authoring specs and [C
 Useful test options:
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
-- `--entity-type=scenario` selects scenarios. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
+- `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
 - `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
 - `--json --pretty` produces an indented JSON report.
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
@@ -680,11 +1096,13 @@ The legacy `--with-scopes`, `--with-tags`, `--schemaVersion` and `--schema-versi
 
 <a id="requirements-and-accumulation"></a>
 
-See [Overrides and requirements](#overrides-and-requirements).
+See [Composed variables](#composed-variables).
 
 <a id="getting-all-evaluations"></a>
 
-The aggregate evaluation reference has moved to [Getting evaluations](#getting-evaluations).
+<a id="getting-evaluations"></a>
+
+The aggregate evaluation reference has moved to [Evaluate everything at once](#evaluate-everything-at-once).
 
 ## Development of this package
 

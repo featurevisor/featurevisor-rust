@@ -46,6 +46,8 @@ mod modules;
 mod murmurhash;
 mod mutations;
 mod normalize;
+mod package_conditions;
+mod sections;
 mod types;
 
 #[cfg(feature = "cli")]
@@ -55,10 +57,12 @@ pub mod cli;
 pub use bucketer::MAX_BUCKETED_NUMBER;
 pub use child::FeaturevisorChild;
 pub use chrono;
+pub use compare_versions::is_valid_version;
+pub use conditions::get_portable_timestamp;
 pub use diagnostics::{Diagnostic, DiagnosticHandler, LogLevel};
 pub use evaluate::{
-    DependencyPurpose, EvaluateOptions, Evaluation, EvaluationDependency, EvaluationReason,
-    EvaluationType,
+    DependencyEntry, DependencyPurpose, EvaluateOptions, Evaluation, EvaluationDependency,
+    EvaluationReason, EvaluationType,
 };
 pub use events::{
     ContextSetDetails, DatafileSetDetails, EventDetails, EventHandler, EventName,
@@ -68,7 +72,8 @@ pub use instance::{
     create_featurevisor, Featurevisor, FeaturevisorOptions, OverrideOptions, SpawnOptions,
 };
 pub use modules::{
-    ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule, ModuleApi,
+    ConditionReader, ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule,
+    MatchConditionsOptions, ModuleApi, PackageEvaluationRequest, PackageEvaluationScope,
 };
 pub use mutations::apply_variable_operations;
 pub use types::{

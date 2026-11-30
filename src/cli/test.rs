@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value as JsonValue};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct TestModule {
@@ -775,13 +776,13 @@ fn run_assertion(
     let datafiles = execution.datafiles;
     let segments = execution.segments;
     let coverage = execution.coverage;
-    let discriminator_count = ["feature", "segment", "variable", "scenario"]
+    let discriminator_count = ["feature", "segment", "variable", "scenario", "schema"]
         .into_iter()
         .filter(|key| test.get(*key).is_some())
         .count();
     if discriminator_count != 1 {
         return Ok(vec![ReportError::message(
-            "test must contain exactly one of feature, segment, variable, or scenario",
+            "test must contain exactly one of feature, segment, variable, scenario, or schema",
         )]);
     }
     let feature_key = test.get("feature").and_then(JsonValue::as_str);
@@ -795,6 +796,15 @@ fn run_assertion(
         if !target_keys.is_empty() && !target_keys.iter().any(|key| key == target) {
             return Ok(Vec::new());
         }
+    }
+
+    if let Some(schema) = test.get("schema").and_then(JsonValue::as_str) {
+        return Ok(schema_assertion(
+            schema,
+            assertion,
+            datafiles.get(&datafile_key(environment, target)),
+            execution.assertion_index,
+        ));
     }
 
     if let Some(segment_key) = segment_key {
@@ -1342,8 +1352,19 @@ fn native_rerun_command() -> String {
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok())
         .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| CARGO_RERUN_COMMAND.to_string())
+        .unwrap_or_else(|| {
+            if super::schema_validator().is_some() {
+                CARGO_SCHEMAS_RERUN_COMMAND
+            } else {
+                CARGO_RERUN_COMMAND
+            }
+            .to_string()
+        })
 }
+
+/// The command of the CLI built from featurevisor-schemas, which runs schema specs.
+const CARGO_SCHEMAS_RERUN_COMMAND: &str =
+    "cargo run -p featurevisor-schemas --features cli --bin featurevisor --";
 
 fn rerun(id: &str, project: Option<&str>, set: Option<&str>, targets: &[String]) -> Rerun {
     let mut args = vec!["test".to_string(), format!("--case={id}")];
@@ -1395,18 +1416,25 @@ fn uncovered_for_sets(
     Ok(gaps)
 }
 
+/// Whether the Node.js CLI lists schema specs, which one from before them does not.
+static LISTS_SCHEMA_SPECS: AtomicBool = AtomicBool::new(true);
+
 fn list_tests_for_set(
     project: &Path,
     options: &TestOptions,
     set: Option<&str>,
     case_id: Option<&str>,
 ) -> Result<Vec<JsonValue>, String> {
+    // Schema specs come too, validated with the schemas package the CLI was built with.
     let mut args = vec![
         "--tests".to_string(),
         "--execution-protocol".to_string(),
         "--apply-matrix".to_string(),
         "--execution-metadata".to_string(),
     ];
+    if LISTS_SCHEMA_SPECS.load(Ordering::Relaxed) {
+        args.push("--with-schemas".to_string());
+    }
     if let Some(entity_type) = &options.entity_type {
         args.push(format!("--entityType={entity_type}"));
     }
@@ -1416,7 +1444,211 @@ fn list_tests_for_set(
     if let Some(case_id) = case_id {
         args.push(format!("--case={case_id}"));
     }
-    parse_test_execution_protocol(json_command(project, "list", args)?)
+    let listed = match json_command(project, "list", args.clone()) {
+        // A CLI from before schema specs rejects the option, and has none to list.
+        Err(error)
+            if args.iter().any(|arg| arg == "--with-schemas")
+                && error.contains("Unknown argument")
+                && error.contains("with-schemas") =>
+        {
+            LISTS_SCHEMA_SPECS.store(false, Ordering::Relaxed);
+            args.retain(|arg| arg != "--with-schemas");
+            json_command(project, "list", args)?
+        }
+        listed => listed?,
+    };
+    parse_test_execution_protocol(listed)
+}
+
+/// A schema spec's assertion: validates its value with the registered schemas package
+/// against the datafile its environment and Target build, under its context, as the
+/// JavaScript CLI does, so a test proves what applications see.
+fn schema_assertion(
+    schema: &str,
+    assertion: &JsonValue,
+    datafile: Option<&crate::DatafileContent>,
+    assertion_index: usize,
+) -> Vec<ReportError> {
+    let mut errors = Vec::new();
+    let mut fail = |message: String, expected: JsonValue, actual: Option<JsonValue>| {
+        errors.push(ReportError {
+            message,
+            error_type: Some("schema".into()),
+            path: Some(vec![json!("assertions"), json!(assertion_index)]),
+            expected: Some(expected),
+            actual,
+            details: None,
+        });
+    };
+    let environment = assertion.get("environment").and_then(JsonValue::as_str);
+    let target = assertion.get("target").and_then(JsonValue::as_str);
+    let Some(datafile) = datafile else {
+        let message = match (environment, target) {
+            (Some(environment), Some(target)) => {
+                format!("datafile not found for environment \"{environment}\" and target \"{target}\"")
+            }
+            (Some(environment), None) => format!("datafile not found for environment \"{environment}\""),
+            (None, Some(target)) => format!("datafile not found for target \"{target}\""),
+            (None, None) => "No datafile without an environment. When the project configures environments, add environment to the assertion.".to_string(),
+        };
+        fail(message, json!("datafile"), None);
+        return errors;
+    };
+    if !datafile
+        .sections
+        .get("schemas")
+        .and_then(JsonValue::as_object)
+        .is_some_and(|schemas| schemas.contains_key(schema))
+    {
+        fail(
+            format!(
+                "Target \"{}\" does not deliver schema \"{schema}\". Tag the schema for it, or list it in its includeSchemas.",
+                target.unwrap_or("undefined")
+            ),
+            json!(schema),
+            None,
+        );
+        return errors;
+    }
+    let Some(validate) = super::schema_validator() else {
+        fail(
+            "Schema specs need featurevisor-schemas. Run the CLI from it, with cargo run -p featurevisor-schemas --features cli --bin featurevisor.".into(),
+            json!("featurevisor-schemas"),
+            None,
+        );
+        return errors;
+    };
+    let f = crate::create_featurevisor(FeaturevisorOptions {
+        datafile: Some(input(datafile.clone())),
+        context: Some(context_from_json(assertion.get("context"))),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let issues = validate(
+        &f,
+        schema,
+        assertion.get("value").unwrap_or(&JsonValue::Null),
+    );
+    f.close();
+
+    let valid = issues.is_empty();
+    if let Some(expected) = assertion
+        .get("expectedToBeValid")
+        .and_then(JsonValue::as_bool)
+    {
+        if expected != valid {
+            let message = if valid {
+                "Expected the value to be invalid, and it is valid.".to_string()
+            } else {
+                let count = if issues.len() == 1 {
+                    "an issue".to_string()
+                } else {
+                    format!("{} issues", issues.len())
+                };
+                let lines: Vec<String> = issues
+                    .iter()
+                    .map(|issue| format!("       {}", issue_json(issue)))
+                    .collect();
+                format!(
+                    "Expected the value to be valid, and it has {count}:\n{}",
+                    lines.join("\n")
+                )
+            };
+            fail(message, json!(expected), Some(json!(valid)));
+        }
+    }
+    if let Some(expected_issues) = assertion
+        .get("expectedIssues")
+        .and_then(JsonValue::as_array)
+    {
+        // Each expected issue pairs with one issue found, and every issue found must be expected.
+        let mut left = issues.clone();
+        let mut missing = Vec::new();
+        for expected in expected_issues {
+            match left
+                .iter()
+                .position(|actual| issue_matches(expected, actual))
+            {
+                Some(index) => {
+                    left.remove(index);
+                }
+                None => missing.push(expected),
+            }
+        }
+        if !missing.is_empty() || !left.is_empty() {
+            let lines: Vec<String> = missing
+                .iter()
+                .map(|issue| format!("       missing: {issue}"))
+                .chain(
+                    left.iter()
+                        .map(|issue| format!("       unexpected: {}", issue_json(issue))),
+                )
+                .collect();
+            fail(
+                format!(
+                    "The issues differ from expectedIssues:\n{}",
+                    lines.join("\n")
+                ),
+                JsonValue::Array(expected_issues.clone()),
+                Some(JsonValue::Array(issues)),
+            );
+        }
+    }
+    errors
+}
+
+/// Whether an issue has every field an expected issue gives, params by JSON equality.
+fn issue_matches(expected: &JsonValue, actual: &JsonValue) -> bool {
+    let Some(expected) = expected.as_object() else {
+        return false;
+    };
+    for field in ["path", "code", "mutation", "message"] {
+        if let Some(value) = expected.get(field) {
+            if !issue_value_equal(value, actual.get(field).unwrap_or(&JsonValue::Null)) {
+                return false;
+            }
+        }
+    }
+    let Some(params) = expected.get("params").and_then(JsonValue::as_object) else {
+        return true;
+    };
+    params.iter().all(|(name, value)| {
+        actual
+            .get("params")
+            .and_then(|params| params.get(name))
+            .is_some_and(|actual| issue_value_equal(value, actual))
+    })
+}
+
+/// JSON equality, with numbers equal by value, as JavaScript compares them.
+fn issue_value_equal(left: &JsonValue, right: &JsonValue) -> bool {
+    match (left, right) {
+        (JsonValue::Number(a), JsonValue::Number(b)) => a.as_f64() == b.as_f64(),
+        (JsonValue::Array(a), JsonValue::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| issue_value_equal(a, b))
+        }
+        (JsonValue::Object(a), JsonValue::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key)
+                        .is_some_and(|other| issue_value_equal(value, other))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+/// An issue's JSON, with its fields in the order the JavaScript CLI writes them.
+fn issue_json(issue: &JsonValue) -> String {
+    let parts: Vec<String> = ["path", "code", "mutation", "message", "params"]
+        .into_iter()
+        .filter_map(|key| {
+            issue
+                .get(key)
+                .map(|value| format!("{}:{value}", json!(key)))
+        })
+        .collect();
+    format!("{{{}}}", parts.join(","))
 }
 
 fn parse_test_execution_protocol(value: JsonValue) -> Result<Vec<JsonValue>, String> {

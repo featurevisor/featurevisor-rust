@@ -65,6 +65,15 @@ impl Emitter {
         }
     }
 
+    /// Whether an event has a listener, so details only listeners read can be skipped otherwise.
+    pub fn has_listeners(&self, event: EventName) -> bool {
+        self.listeners.lock().is_ok_and(|listeners| {
+            listeners
+                .get(&event)
+                .is_some_and(|values| !values.is_empty())
+        })
+    }
+
     pub fn clear(&self) {
         let removed = self
             .listeners

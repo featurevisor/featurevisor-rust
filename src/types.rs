@@ -462,7 +462,9 @@ impl From<f64> for VariableValue {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-/// A schema 4 or compatible legacy datafile consumed by the SDK.
+#[non_exhaustive]
+/// A schema 4 or compatible legacy datafile consumed by the SDK. Read one from
+/// JSON, since a datafile can gain fields.
 pub struct DatafileContent {
     #[serde(rename = "schemaVersion")]
     pub schema_version: String,
@@ -476,6 +478,17 @@ pub struct DatafileContent {
     pub features: HashMap<String, Feature>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub variables: HashMap<String, GlobalVariable>,
+    /// Every other top level key, such as a `schemas` section, as the datafile has it.
+    /// A section is one whose value is an object. Modules read sections by entry.
+    #[serde(flatten)]
+    pub sections: serde_json::Map<String, JsonValue>,
+}
+
+impl DatafileContent {
+    /// A section by name, such as `"schemas"`: a top level key besides the SDK's own whose value is an object.
+    pub fn section(&self, name: &str) -> Option<&serde_json::Map<String, JsonValue>> {
+        self.sections.get(name).and_then(JsonValue::as_object)
+    }
 }
 
 impl Default for DatafileContent {
@@ -487,12 +500,15 @@ impl Default for DatafileContent {
             segments: HashMap::new(),
             features: HashMap::new(),
             variables: HashMap::new(),
+            sections: serde_json::Map::new(),
         }
     }
 }
 
 #[derive(Clone, Debug)]
 /// A datafile supplied as decoded content or a JSON string.
+// Content is moved into the instance once, so its size costs nothing, and boxing it would change the variant.
+#[allow(clippy::large_enum_variant)]
 pub enum DatafileInput {
     Content(DatafileContent),
     Json(String),
