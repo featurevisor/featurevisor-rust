@@ -749,7 +749,7 @@ A handle is one schema as an object your code holds: it validates, and describes
 | `fields()`                                      | An object's fields' handles, in [order](#read-annotations), each with its `name()`                           |
 | `constraints()`, `field_constraints()`          | HTML validation attributes, by field path from `field_constraints()`, [below](#read-constraints-and-choices) |
 | `options()`, `field_options()`, `option(value)` | Its choices, by field path from `field_options()`, and one choice by value                                   |
-| `kind()`                                        | What its rules make the field, such as `Some("select")`                                                      |
+| `render_as()`                                   | What its rules say the field renders as, such as `Some("select")`                                            |
 | `annotations()`                                 | Its [annotations](#read-annotations)                                                                         |
 | `with_input(&input, context)`                   | The same handle with an [input](#follow-the-values-typed-so-far)                                             |
 | `reads()`                                       | The fields its rules' conditions read                                                                        |
@@ -786,7 +786,7 @@ country.option(&"nl".into()).and_then(|o| o.title().map(String::from)); // Some(
 country.option(&"fr".into());                               // None
 ```
 
-A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `kind()` answers the switch every generic form writes, from the field's rules alone: `text`, `date-time`, `version`, `number`, `boolean`, `select`, `multiselect`, `object` or `list`. Your own annotation, such as `input: select`, still wins over it.
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `render_as()` answers the switch every generic form writes, from the field's rules alone: `text`, `date-time`, `version`, `number`, `boolean`, `select`, `multiselect`, `object` or `list`. Your own annotation, such as `input: select`, still wins over it.
 
 ### Read annotations
 

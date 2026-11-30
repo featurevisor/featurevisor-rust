@@ -1,4 +1,4 @@
-//! What a handle derives from its node: constraints, choices, kind, field order and annotations.
+//! What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
 
 use crate::engine;
 use crate::store::Store;
@@ -394,9 +394,9 @@ pub(crate) fn annotations(node: Option<&Value>, store: &Store) -> Map<String, Va
         .unwrap_or_default()
 }
 
-/// What a node's rules make a field, or None for a oneOf of shapes. `ancestors` holds the
+/// What a node's rules say a field renders as, or None for a oneOf of shapes. `ancestors` holds the
 /// schemas on the way, so one that comes back to itself, such as a list of such lists, stops.
-pub(crate) fn kind(
+pub(crate) fn render_as(
     node: Option<&Value>,
     store: &Store,
     depth: usize,
@@ -429,7 +429,7 @@ pub(crate) fn kind(
     if values::list(&resolved, "oneOf").is_some() {
         // A nullable field is what its other branch is.
         let rules = non_null_branch(&resolved, store)?;
-        return kind(Some(&rules), store, depth + 1, &on_the_way);
+        return render_as(Some(&rules), store, depth + 1, &on_the_way);
     }
     Some(
         match values::string(&resolved, "type") {
@@ -439,7 +439,7 @@ pub(crate) fn kind(
                 _ => "text",
             },
             Some("array") => {
-                if kind(
+                if render_as(
                     values::child(&resolved, "items"),
                     store,
                     depth + 1,

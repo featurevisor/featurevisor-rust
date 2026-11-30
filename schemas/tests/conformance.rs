@@ -241,8 +241,8 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
         // Fields an order leaves out come in name order by code point, in every SDK.
         assert_eq!(field_keys, wanted_keys, "{name}");
         assert_eq!(
-            handle.kind().map(Value::from).unwrap_or(Value::Null),
-            wanted["kind"],
+            handle.render_as().map(Value::from).unwrap_or(Value::Null),
+            wanted["renderAs"],
             "{name}"
         );
         let mut reads = handle.reads();
@@ -256,7 +256,7 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
             canonical(&wanted["annotations"]),
             "{name}"
         );
-        let (constraints, options) = if handle.kind().as_deref() == Some("object") {
+        let (constraints, options) = if handle.render_as().as_deref() == Some("object") {
             (
                 Value::Object(
                     handle

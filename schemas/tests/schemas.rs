@@ -775,7 +775,7 @@ fn a_schema_used_twice_keeps_its_constraints_for_each_field() {
     // A schema that comes back to itself stops the walk.
     assert_eq!(schemas.get("tree").field_constraints().len(), 2);
     let list = Schemas::new(&f);
-    assert!(list.get("tree").kind().is_some());
+    assert!(list.get("tree").render_as().is_some());
 }
 
 #[test]

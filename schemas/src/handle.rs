@@ -365,10 +365,10 @@ impl SchemaHandle {
             .find(|option| values::same(&option.value, value))
     }
 
-    /// What the rules make the field, such as `text`, `select` or `date-time`, or None for a oneOf of shapes.
-    pub fn kind(&self) -> Option<String> {
-        self.derive("kind", None, |node, _| {
-            derived::kind(node, self.store(), 0, &[])
+    /// What the rules say the field renders as, such as `text`, `select` or `date-time`, or None for a oneOf of shapes.
+    pub fn render_as(&self) -> Option<String> {
+        self.derive("render_as", None, |node, _| {
+            derived::render_as(node, self.store(), 0, &[])
         })
     }
 
