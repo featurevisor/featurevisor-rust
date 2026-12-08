@@ -683,13 +683,13 @@ impl Featurevisor {
     /// Returns a segment definition by key.
     pub fn get_segment(&self, segment_key: &str) -> Option<Segment> {
         self.read_segment(segment_key).map(|value| {
-            let mut value = (*value).clone();
+            let mut value = value.segment.clone();
             value.conditions = crate::normalize::public_conditions(&value.conditions);
             value
         })
     }
 
-    fn read_segment(&self, segment_key: &str) -> Option<Arc<Segment>> {
+    fn read_segment(&self, segment_key: &str) -> Option<Arc<crate::normalize::NormalizedSegment>> {
         let (datafile, cache) = {
             let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             (

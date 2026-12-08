@@ -305,10 +305,28 @@ pub(crate) fn datafile(value: &mut DatafileContent) -> Vec<Diagnostic> {
     errors
 }
 
+/// A segment as the engine reads it: its definition, normalized once per
+/// datafile, and whether its conditions read attributes alone, worked out with
+/// it, so a reference to it knows without walking them that it needs no
+/// dependency session.
+pub(crate) struct NormalizedSegment {
+    pub(crate) segment: Segment,
+    pub(crate) attribute_only: bool,
+}
+
+impl From<Segment> for NormalizedSegment {
+    fn from(segment: Segment) -> Self {
+        Self {
+            attribute_only: crate::evaluate::attribute_only(&segment.conditions),
+            segment,
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct EntityCache {
     features: HashMap<String, Arc<OnceLock<Arc<Feature>>>>,
-    segments: HashMap<String, Arc<OnceLock<Arc<Segment>>>>,
+    segments: HashMap<String, Arc<OnceLock<Arc<NormalizedSegment>>>>,
     variables: HashMap<String, Arc<OnceLock<Arc<GlobalVariable>>>>,
 }
 
@@ -335,6 +353,8 @@ impl EntityCache {
     }
 }
 
+/// A getter for one kind of definition, normalized on first read and kept as
+/// `$ty`, which is made from the definition.
 macro_rules! getter {
     ($name:ident, $ty:ty, $kind:literal) => {
         pub(crate) fn $name(
@@ -353,7 +373,7 @@ macro_rules! getter {
                 let (value, found) =
                     entity(raw, $kind, key, false, data.featurevisor_version.as_deref());
                 errors = found;
-                Arc::new(value)
+                Arc::new(<$ty>::from(value))
             }));
             for error in errors {
                 report(error);
@@ -363,13 +383,48 @@ macro_rules! getter {
     };
 }
 getter!(features, Feature, "feature");
-getter!(segments, Segment, "segment");
+getter!(segments, NormalizedSegment, "segment");
 getter!(variables, GlobalVariable, "variable");
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::conditions::ConditionCache;
+
+    #[test]
+    fn a_segment_keeps_whether_its_conditions_read_attributes_alone() {
+        let data: DatafileContent = serde_json::from_value(json!({
+            "schemaVersion": "4",
+            "revision": "1",
+            "segments": {
+                "plain": {"conditions": [{"attribute": "country", "operator": "equals", "value": "nl"}]},
+                "text": {"conditions": "[{\"attribute\":\"country\",\"operator\":\"equals\",\"value\":\"nl\"}]"},
+                "attributes": {"conditions": {"and": [
+                    {"attribute": "shipping", "operator": "notEquals", "valueFrom": {"attribute": "billing"}}
+                ]}},
+                "variable": {"conditions": [
+                    {"attribute": "total", "operator": "lessThan", "valueFrom": {"variable": "limit"}}
+                ]},
+                "feature": {"conditions": {"not": [{"feature": "paid"}]}},
+                "unknown": {"conditions": [{"attribute": "country", "operator": "near", "value": "nl"}]}
+            },
+            "features": {}
+        }))
+        .unwrap();
+        let cache = ConditionCache::default();
+        let only = |key| {
+            segments(&cache.entities, &data, key, &|_| {})
+                .unwrap()
+                .attribute_only
+        };
+        assert!(only("plain"));
+        assert!(only("text"));
+        assert!(only("attributes"));
+        assert!(!only("variable"));
+        assert!(!only("feature"));
+        // Failing closed, it goes through the engine, which fails it.
+        assert!(!only("unknown"));
+    }
 
     #[test]
     fn retained_cold_snapshots_share_diagnostics_but_incoming_entities_reset_them() {

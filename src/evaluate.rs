@@ -11,8 +11,8 @@ use crate::mutations::apply_variable_operations;
 use crate::supported::Readers;
 use crate::types::{
     Allocation, AttributeValue, Context, DatafileContent, EvaluatedFeature, Feature, Force,
-    GlobalVariable, Operator, ResolvedVariableSchema, Segment, StickyFeatures, StickyVariables,
-    Traffic, VariableOverride, VariableOverrideStep, VariableValue, Variation,
+    GlobalVariable, Operator, ResolvedVariableSchema, StickyFeatures, StickyVariables, Traffic,
+    VariableOverride, VariableOverrideStep, VariableValue, Variation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -142,7 +142,8 @@ pub struct Evaluation {
     pub(crate) shared_composition_value: Option<Arc<VariableValue>>,
 }
 
-pub(crate) type SegmentSource = Arc<dyn Fn(&str) -> Option<Arc<Segment>> + Send + Sync>;
+pub(crate) type SegmentSource =
+    Arc<dyn Fn(&str) -> Option<Arc<crate::normalize::NormalizedSegment>> + Send + Sync>;
 
 #[derive(Clone)]
 /// Options passed through the module evaluation lifecycle.
@@ -1885,8 +1886,9 @@ fn condition_children(
 }
 
 /// Whether conditions read attributes only, on both sides of every comparison,
-/// which needs no dependency session.
-fn attribute_only(value: &JsonValue) -> bool {
+/// which needs no dependency session. A segment works it out once, when it is
+/// normalized.
+pub(crate) fn attribute_only(value: &JsonValue) -> bool {
     if let Some(values) = value.as_array() {
         return values.iter().all(attribute_only);
     }
@@ -2232,8 +2234,9 @@ fn segment_matches(key: &str, options: &EvaluateOptions) -> EvaluationResult<boo
     };
     // A segment's conditions passed the unknown check without a package's
     // readers, so no reader leaf is left in them.
-    if attribute_only(&segment.conditions) {
-        return unified_conditions(&segment.conditions, options, None);
+    let conditions = &segment.segment.conditions;
+    if segment.attribute_only {
+        return unified_conditions(conditions, options, None);
     }
     {
         let mut segments = options
@@ -2265,7 +2268,7 @@ fn segment_matches(key: &str, options: &EvaluateOptions) -> EvaluationResult<boo
     }
     let _guard = SegmentGuard(Arc::clone(&options.session), key.to_string());
     stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-        unified_conditions(&segment.conditions, options, None)
+        unified_conditions(conditions, options, None)
     })
 }
 
