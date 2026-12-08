@@ -490,6 +490,13 @@ pub(super) fn validate_segment_dependencies(
                         }
                     }
                 }
+                // What a comparison reads on its other side, as Core's getComparisonReads finds it.
+                if let Some(from) = object
+                    .get("valueFrom")
+                    .filter(|from| from.get("variable").is_some())
+                {
+                    pending.push(from.clone());
+                }
             }
             _ => {}
         }
@@ -2747,5 +2754,68 @@ mod tests {
             executed += 1;
         }
         assert_eq!(executed, cases.len());
+    }
+
+    #[test]
+    fn segment_preflight_follows_what_value_from_reads() {
+        let datafile: DatafileContent = serde_json::from_value(json!({
+            "schemaVersion": "4", "revision": "preflight", "segments": {},
+            "features": {"freeShipping": {"bucketBy": "userId", "traffic": [],
+                "variablesSchema": {"threshold": {"type": "integer", "defaultValue": 4000}}}},
+            "variables": {"maxCart": {"type": "integer", "defaultValue": 5000}}
+        }))
+        .unwrap();
+        let segment = |conditions: serde_json::Value| -> crate::Segment {
+            serde_json::from_value(json!({ "conditions": conditions })).unwrap()
+        };
+        let reads = |from: serde_json::Value| {
+            segment(json!([{"attribute": "cart", "operator": "lessThan", "valueFrom": from}]))
+        };
+        let segments = std::collections::HashMap::from([
+            (
+                "attributes".to_string(),
+                reads(json!({"attribute": "limit"})),
+            ),
+            ("global".to_string(), reads(json!({"variable": "maxCart"}))),
+            (
+                "feature".to_string(),
+                reads(json!({"feature": "freeShipping", "variable": "threshold"})),
+            ),
+            (
+                "missingGlobal".to_string(),
+                reads(json!({"variable": "missing"})),
+            ),
+            (
+                "missingFeature".to_string(),
+                reads(json!({"feature": "freeShipping", "variable": "missing"})),
+            ),
+            (
+                "nested".to_string(),
+                segment(json!({"not": ["missingGlobal"]})),
+            ),
+            (
+                "variableLeft".to_string(),
+                segment(json!({"variable": "maxCart", "operator": "lessThan",
+                "valueFrom": {"feature": "absent", "variable": "threshold"}})),
+            ),
+        ]);
+        for key in ["attributes", "global", "feature"] {
+            super::validate_segment_dependencies(key, &datafile, &segments).unwrap();
+        }
+        let empty = DatafileContent::default();
+        super::validate_segment_dependencies("attributes", &empty, &segments).unwrap();
+        for (key, message) in [
+            ("missingGlobal", r#"global variable "missing" is absent"#),
+            ("nested", r#"global variable "missing" is absent"#),
+            (
+                "missingFeature",
+                r#"feature variable "freeShipping"."missing" is absent"#,
+            ),
+            ("variableLeft", r#"feature "absent" is absent"#),
+        ] {
+            let error =
+                super::validate_segment_dependencies(key, &datafile, &segments).unwrap_err();
+            assert!(error.contains(message), "{key}: {error}");
+        }
     }
 }
