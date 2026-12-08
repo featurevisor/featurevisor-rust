@@ -131,6 +131,13 @@ fn portable_v4_cases_run_twice_through_getter_and_detailed_evaluation() {
             )),
             ..Default::default()
         });
+        // A datafile that fails to load must never pass as an evaluation error.
+        assert_eq!(
+            Some(f.get_revision().as_str()),
+            case["datafile"]["revision"].as_str(),
+            "{} loads",
+            case["name"]
+        );
         let context: Context = case["context"]
             .as_object()
             .unwrap()
