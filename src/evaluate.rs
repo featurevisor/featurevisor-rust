@@ -16,7 +16,6 @@ use crate::types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -2142,48 +2141,61 @@ fn reader_leaf(
         return Ok(false);
     };
     let operator = Operator::known(operator).unwrap_or_else(|| Operator::Unknown(operator.into()));
-    let read = reader(&reader_path(path));
+    let read = reader(&reader_path(path)).map(AttributeValue::from_json);
+    let regex = |pattern: &str, flags: &str| options.data.regex(pattern, flags);
     // `value` is always a value. `valueFrom` reads the other side, such as another input.
-    let compared = match object.get("valueFrom") {
-        None => object.get("value").map(Cow::Borrowed),
-        Some(from) => match from
-            .as_object()
-            .and_then(|from| reader_for(from, Some(readers)))
-        {
-            // Two of a package's reads keep the answers they have had since 4.14. A
-            // pattern read from a value is one nobody reviewed, so it never runs.
-            Some(_) if matches!(operator, Operator::Matches | Operator::NotMatches) => {
-                return Ok(false)
+    let Some(from) = object.get("valueFrom") else {
+        let value = object.get("value");
+        if value.is_none() {
+            if let Some(answer) = compared_with_nothing(&operator, read.as_ref()) {
+                return Ok(answer);
             }
-            Some((other, reader)) => reader(&reader_path(other)).map(Cow::Owned),
-            // An attribute, a variable or a feature's variable is read as any
-            // comparison reads them, with the safe rule for a missing side.
-            None => {
-                let left = read.map_or(Read::Missing, |value| {
-                    Read::Value(AttributeValue::from_json(value))
-                });
-                return compare_reads(left, from, &operator, options, Some(readers))?
-                    .map_err(EvaluationError::Input);
-            }
-        },
+        }
+        let flags = if matches!(operator, Operator::Matches | Operator::NotMatches) {
+            object.get("regexFlags").and_then(JsonValue::as_str)
+        } else {
+            None
+        };
+        return value_is_matched(read.as_ref(), &operator, value, flags, &regex)
+            .map_err(EvaluationError::Input);
     };
-    if compared.is_none() {
-        // Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
-        match operator {
-            Operator::Equals => return Ok(read.is_none()),
-            Operator::NotEquals => return Ok(read.is_some()),
-            _ => {}
+    match from
+        .as_object()
+        .and_then(|from| reader_for(from, Some(readers)))
+    {
+        // An attribute, a variable or a feature's variable is read as any
+        // comparison reads them, with the safe rule for a missing side.
+        None => {
+            let left = read.map_or(Read::Missing, Read::Value);
+            compare_reads(left, from, &operator, options, Some(readers))?
+                .map_err(EvaluationError::Input)
+        }
+        // A pattern read from a value is one nobody reviewed, so it never runs.
+        Some(_) if matches!(operator, Operator::Matches | Operator::NotMatches) => Ok(false),
+        // Two of a package's reads compare as reads, whatever their shapes, as
+        // JavaScript compares them. A missing other side keeps the answers it
+        // has had since 4.14, with no safe rule.
+        Some((other, reader)) => {
+            let other = reader(&reader_path(other)).map(AttributeValue::from_json);
+            if other.is_none() {
+                if let Some(answer) = compared_with_nothing(&operator, read.as_ref()) {
+                    return Ok(answer);
+                }
+            }
+            value_is_matched(read.as_ref(), &operator, other.as_ref(), None, &regex)
+                .map_err(EvaluationError::Input)
         }
     }
-    let read = read.map(AttributeValue::from_json);
-    value_is_matched(
-        read.as_ref(),
-        &operator,
-        compared.as_deref(),
-        object.get("regexFlags").and_then(JsonValue::as_str),
-        &|pattern, flags| options.data.regex(pattern, flags),
-    )
-    .map_err(EvaluationError::Input)
+}
+
+/// Without a value to compare, JavaScript compares with undefined, which only
+/// an absent read equals.
+fn compared_with_nothing(operator: &Operator, read: Option<&AttributeValue>) -> Option<bool> {
+    match operator {
+        Operator::Equals => Some(read.is_none()),
+        Operator::NotEquals => Some(read.is_some()),
+        _ => None,
+    }
 }
 
 fn segment_matches(key: &str, options: &EvaluateOptions) -> EvaluationResult<bool> {
