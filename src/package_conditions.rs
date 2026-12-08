@@ -1,186 +1,220 @@
 //! A package's conditions, such as a schema mutation's, as Core writes them.
-//! Groups, JSON text and leaves only the package knows, such as `input`, are
-//! answered here, and every other leaf by the instance's engine.
+//! Text is parsed and checked here, and then the instance's one engine answers
+//! them, with the package's readers for leaves only the package knows, such as
+//! `input`.
 
-use crate::conditions::condition_is_matched;
 use crate::diagnostics::{Diagnostic, LogLevel};
 use crate::evaluate::{unified_conditions, EvaluateOptions, EvaluationError};
-use crate::modules::ConditionReader;
-use crate::types::{AttributeValue, Context, PlainCondition};
-use serde_json::{Map, Value as JsonValue};
-use std::collections::HashMap;
-use std::sync::Arc;
+use crate::supported::{find_unsupported, unsupported_diagnostic, Readers};
+use serde_json::Value as JsonValue;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, RwLock};
 
-const OWN_LEAVES: [&str; 3] = ["attribute", "variable", "feature"];
+/// Texts kept parsed per datafile. Past it, new text is parsed and checked on
+/// each call. Nothing is cleared, so no check is lost, and reports are kept
+/// apart, so nothing is reported twice either way.
+const TEXTS_LIMIT: usize = 1000;
 
-type Readers = HashMap<String, ConditionReader>;
+/// Sets of reader names one text keeps a check for. Past it, a text with
+/// another set is checked on each call.
+const CHECKS_LIMIT: usize = 16;
 
-/// JSON text parsed once per text for the current datafile. Text that does not
-/// parse is reported on every call, as JavaScript does, and never kept.
-fn parsed(text: &str, trimmed: &str, options: &EvaluateOptions) -> Option<Arc<JsonValue>> {
-    let cache = &options.data.condition_cache.package;
-    if let Some(parsed) = cache
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(text)
-    {
-        return Some(Arc::clone(parsed));
-    }
-    match serde_json::from_str::<JsonValue>(trimmed) {
-        Ok(parsed) => {
-            let parsed = Arc::new(parsed);
-            let mut cache = cache.write().unwrap_or_else(|error| error.into_inner());
-            // Text a package makes up at run time cannot grow the cache without bound.
-            if cache.len() >= 1000 {
-                cache.clear();
-            }
-            cache.insert(text.to_string(), Arc::clone(&parsed));
-            Some(parsed)
+/// A package's conditions text, parsed once, with what the unknown check found
+/// for each set of reader names it was matched with.
+pub(crate) struct PackageText {
+    parsed: JsonValue,
+    checks: RwLock<Vec<Check>>,
+}
+
+struct Check {
+    /// Sorted, so the order a package passes its readers in changes nothing.
+    readers: Box<[String]>,
+    found: Option<Arc<str>>,
+}
+
+/// What a construct is reported once for: the package's entry, its readers and
+/// the construct, apart from the text that held it, so the reports kept stay as
+/// few as the entries and constructs.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Report {
+    kind: String,
+    key: Option<String>,
+    readers: String,
+    construct: Arc<str>,
+}
+
+/// A package's conditions per datafile: parsed texts with their checks, and the
+/// constructs already reported.
+#[derive(Default)]
+pub(crate) struct PackageCache {
+    texts: RwLock<std::collections::HashMap<String, Arc<PackageText>>>,
+    reports: Mutex<HashSet<Report>>,
+}
+
+fn sorted_names(readers: &Readers) -> Box<[String]> {
+    let mut names: Vec<String> = readers.keys().cloned().collect();
+    names.sort_unstable();
+    names.into_boxed_slice()
+}
+
+impl PackageText {
+    /// What the unknown check finds for these readers, kept after the first
+    /// call, so a call after that costs a scan of a few names and no allocation.
+    fn unsupported(&self, readers: &Readers) -> Option<Arc<str>> {
+        let same = |check: &&Check| {
+            check.readers.len() == readers.len()
+                && check.readers.iter().all(|name| readers.contains_key(name))
+        };
+        if let Some(check) = self
+            .checks
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(same)
+        {
+            return check.found.clone();
         }
-        Err(error) => {
-            let mut diagnostic = Diagnostic::new(
-                LogLevel::Error,
-                "conditions_parse_error",
-                "Error parsing conditions",
-            );
-            diagnostic.original_error = Some(error.to_string());
-            diagnostic
-                .details
-                .insert("conditions".into(), JsonValue::String(text.to_string()));
-            (options.report)(diagnostic);
-            None
+        let found: Option<Arc<str>> = find_unsupported(&self.parsed, Some(readers)).map(Arc::from);
+        let mut checks = self
+            .checks
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if checks.len() < CHECKS_LIMIT && !checks.iter().any(|check| same(&check)) {
+            checks.push(Check {
+                readers: sorted_names(readers),
+                found: found.clone(),
+            });
         }
+        found
     }
 }
 
+impl PackageCache {
+    /// JSON text parsed once per text for the current datafile. Text that does
+    /// not parse is reported on every call, as JavaScript does, and never kept.
+    fn text(
+        &self,
+        text: &str,
+        trimmed: &str,
+        options: &EvaluateOptions,
+    ) -> Option<Arc<PackageText>> {
+        if let Some(parsed) = self
+            .texts
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(text)
+        {
+            return Some(Arc::clone(parsed));
+        }
+        match serde_json::from_str::<JsonValue>(trimmed) {
+            Ok(parsed) => {
+                let parsed = Arc::new(PackageText {
+                    parsed,
+                    checks: RwLock::default(),
+                });
+                let mut texts = self
+                    .texts
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner());
+                // Text a package makes up at run time cannot grow the cache without bound.
+                if texts.len() < TEXTS_LIMIT {
+                    return Some(Arc::clone(texts.entry(text.to_string()).or_insert(parsed)));
+                }
+                Some(parsed)
+            }
+            Err(error) => {
+                let mut diagnostic = Diagnostic::new(
+                    LogLevel::Error,
+                    "conditions_parse_error",
+                    "Error parsing conditions",
+                );
+                diagnostic.original_error = Some(error.to_string());
+                diagnostic
+                    .details
+                    .insert("conditions".into(), JsonValue::String(text.to_string()));
+                (options.report)(diagnostic);
+                None
+            }
+        }
+    }
+
+    /// Reports a construct once per entry, readers and construct for the datafile.
+    fn report(
+        &self,
+        construct: Arc<str>,
+        readers: &Readers,
+        kind: &str,
+        key: Option<&str>,
+        options: &EvaluateOptions,
+    ) {
+        let report = Report {
+            kind: kind.to_string(),
+            key: key.map(str::to_string),
+            readers: sorted_names(readers).join("\u{0}"),
+            construct,
+        };
+        let first = self
+            .reports
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(report.clone());
+        // Reported outside the lock, since a handler may match conditions again.
+        if first {
+            (options.report)(unsupported_diagnostic(
+                kind,
+                key,
+                &report.construct,
+                options.data.datafile.featurevisor_version.as_deref(),
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        (
+            self.texts.read().unwrap().len(),
+            self.reports.lock().unwrap().len(),
+        )
+    }
+}
+
+/// Whether a package's conditions match. Conditions holding a construct neither
+/// this SDK nor the package's readers know do not match, even under `not`, and
+/// report `condition_unsupported`. So does a segment that fails closed.
 pub(crate) fn matches(
     conditions: &JsonValue,
     options: &EvaluateOptions,
     readers: &Readers,
+    kind: &str,
+    key: Option<&str>,
 ) -> Result<bool, EvaluationError> {
-    match conditions {
-        JsonValue::String(text) => {
-            if text == "*" {
-                return Ok(true);
-            }
-            // Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
-            let trimmed = text.trim_start();
-            if trimmed.starts_with(['{', '[', '"']) {
-                return match parsed(text, trimmed, options) {
-                    Some(parsed) => matches(&parsed, options, readers),
-                    None => Ok(false),
-                };
-            }
-            unified_conditions(conditions, options)
-        }
-        JsonValue::Array(children) => {
-            if children.is_empty() {
+    let cache = &options.data.condition_cache.package;
+    let text;
+    let conditions = match conditions {
+        // Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
+        JsonValue::String(raw) if raw.trim_start().starts_with(['{', '[', '"']) => {
+            let Some(parsed) = cache.text(raw, raw.trim_start(), options) else {
+                return Ok(false);
+            };
+            if let Some(construct) = parsed.unsupported(readers) {
+                cache.report(construct, readers, kind, key, options);
                 return Ok(false);
             }
-            for child in children {
-                if !matches(child, options, readers)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            text = parsed;
+            &text.parsed
         }
-        JsonValue::Object(leaf) => {
-            if OWN_LEAVES.iter().any(|name| leaf.contains_key(*name)) {
-                return unified_conditions(conditions, options);
+        // Conditions built in code have nothing to keep a check by, so they are checked on each call.
+        JsonValue::Object(_) | JsonValue::Array(_) => {
+            if let Some(construct) = find_unsupported(conditions, Some(readers)) {
+                cache.report(Arc::from(construct), readers, kind, key, options);
+                return Ok(false);
             }
-            // A leaf only a package knows, such as input, is read through the package's reader.
-            if let Some(kind) = leaf.keys().find(|name| readers.contains_key(*name)) {
-                return reader_leaf(leaf, kind, options, readers);
-            }
-            for group in ["and", "or", "not"] {
-                let Some(children) = leaf.get(group) else {
-                    continue;
-                };
-                let Some(children) = children.as_array().filter(|children| !children.is_empty())
-                else {
-                    return Ok(false);
-                };
-                if group == "or" {
-                    for child in children {
-                        if matches(child, options, readers)? {
-                            return Ok(true);
-                        }
-                    }
-                    return Ok(false);
-                }
-                let mut result = true;
-                for child in children {
-                    if !matches(child, options, readers)? {
-                        result = false;
-                        break;
-                    }
-                }
-                return Ok(if group == "not" { !result } else { result });
-            }
-            Ok(false)
+            conditions
         }
-        _ => Ok(false),
-    }
-}
-
-fn path_of(value: &JsonValue) -> String {
-    match value {
-        JsonValue::String(text) => text.clone(),
-        JsonValue::Number(number) => number.to_string(),
-        JsonValue::Bool(value) => value.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn reader_leaf(
-    leaf: &Map<String, JsonValue>,
-    kind: &str,
-    options: &EvaluateOptions,
-    readers: &Readers,
-) -> Result<bool, EvaluationError> {
-    let Some(operator) = leaf.get("operator").and_then(JsonValue::as_str) else {
-        return Ok(false);
+        _ => conditions,
     };
-    // value is always a value. valueFrom reads the other side, such as another input.
-    let mut compared = leaf.get("value").cloned();
-    if let Some(source) = leaf.get("valueFrom") {
-        let other = source
-            .as_object()
-            .and_then(|source| source.keys().find(|name| readers.contains_key(*name)));
-        // A source no reader answers matches nothing, and a pattern read from a value is one nobody reviewed, so it never runs.
-        let Some(other) = other.filter(|_| !operator.ends_with("atches")) else {
-            return Ok(false);
-        };
-        compared = readers[other](&path_of(&source[other]));
+    match unified_conditions(conditions, options, Some(readers)) {
+        Err(EvaluationError::InvalidSelector) => Ok(false),
+        result => result,
     }
-    let read = readers[kind](&path_of(&leaf[kind]));
-    if compared.is_none() {
-        // Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
-        match operator {
-            "equals" => return Ok(read.is_none()),
-            "notEquals" => return Ok(read.is_some()),
-            _ => {}
-        }
-    }
-    let mut condition = Map::new();
-    condition.insert("attribute".into(), JsonValue::String("value".into()));
-    condition.insert("operator".into(), JsonValue::String(operator.into()));
-    if let Some(compared) = compared {
-        condition.insert("value".into(), compared);
-    }
-    if let Some(flags) = leaf.get("regexFlags").filter(|flags| flags.is_string()) {
-        condition.insert("regexFlags".into(), flags.clone());
-    }
-    let Ok(condition) = serde_json::from_value::<PlainCondition>(JsonValue::Object(condition))
-    else {
-        return Ok(false);
-    };
-    let mut context = Context::new();
-    if let Some(read) = read {
-        context.insert("value".into(), AttributeValue::from_json(read));
-    }
-    condition_is_matched(&condition, &context, &|pattern, flags| {
-        options.data.regex(pattern, flags)
-    })
-    .map_err(EvaluationError::Input)
 }

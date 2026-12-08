@@ -48,6 +48,7 @@ mod mutations;
 mod normalize;
 mod package_conditions;
 mod sections;
+mod supported;
 mod types;
 
 #[cfg(feature = "cli")]

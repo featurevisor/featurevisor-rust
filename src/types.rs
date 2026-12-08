@@ -121,13 +121,11 @@ impl Serialize for Operator {
     }
 }
 
-impl<'de> Deserialize<'de> for Operator {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Ok(match value.as_str() {
+impl Operator {
+    /// The operator a name in a datafile means, or `None` for a name this SDK
+    /// does not know, without allocating.
+    pub(crate) fn known(name: &str) -> Option<Self> {
+        Some(match name {
             "equals" => Self::Equals,
             "notEquals" => Self::NotEquals,
             "before" => Self::Before,
@@ -160,8 +158,18 @@ impl<'de> Deserialize<'de> for Operator {
             "notNull" => Self::NotNull,
             "empty" => Self::Empty,
             "notEmpty" => Self::NotEmpty,
-            _ => Self::Unknown(value),
+            _ => return None,
         })
+    }
+}
+
+impl<'de> Deserialize<'de> for Operator {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::known(&value).unwrap_or(Self::Unknown(value)))
     }
 }
 
@@ -178,6 +186,16 @@ pub struct PlainCondition {
     pub value: Option<JsonValue>,
     #[serde(rename = "regexFlags", skip_serializing_if = "Option::is_none")]
     pub regex_flags: Option<String>,
+    /// Where the other side is read instead of a literal `value`, such as
+    /// `{"attribute": "billingCountry"}`, `{"variable": "threshold"}` or
+    /// `{"feature": "freeShipping", "variable": "threshold"}`, as the datafile writes it.
+    #[serde(
+        default,
+        rename = "valueFrom",
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value_from: Option<JsonValue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -570,6 +588,15 @@ pub struct VariableCondition {
     pub value: Option<JsonValue>,
     #[serde(rename = "regexFlags", skip_serializing_if = "Option::is_none")]
     pub regex_flags: Option<String>,
+    /// Where the other side is read instead of a literal `value`, as on
+    /// [`PlainCondition::value_from`].
+    #[serde(
+        default,
+        rename = "valueFrom",
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value_from: Option<JsonValue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

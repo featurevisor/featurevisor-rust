@@ -30,7 +30,7 @@ fn context(values: &[(&str, AttributeValue)]) -> Context {
 }
 
 #[test]
-fn unknown_operator_is_false_without_a_parse_diagnostic() {
+fn unknown_operator_fails_closed_with_condition_unsupported_not_a_parse_error() {
     let condition: featurevisor::PlainCondition = serde_json::from_value(json!({
         "attribute": "country",
         "operator": "futureOperator",
@@ -42,30 +42,42 @@ fn unknown_operator_is_false_without_a_parse_diagnostic() {
         "futureOperator"
     );
 
-    let diagnostics = Arc::new(Mutex::new(Vec::<Diagnostic>::new()));
-    let observed = Arc::clone(&diagnostics);
-    let f = create_featurevisor(FeaturevisorOptions {
-        datafile: Some(DatafileInput::Content(condition_feature(
-            json!("segment"),
-            json!({
-                "attribute": "country",
-                "operator": "futureOperator",
-                "value": "nl"
-            }),
-        ))),
-        on_diagnostic: Some(Arc::new(move |diagnostic| {
-            observed.lock().unwrap().push(diagnostic.clone());
-        })),
-        ..Default::default()
-    });
-    let context = context(&[("country", "nl".into())]);
+    for segments in [json!("segment"), json!({"not": ["segment"]})] {
+        let diagnostics = Arc::new(Mutex::new(Vec::<Diagnostic>::new()));
+        let observed = Arc::clone(&diagnostics);
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Content(condition_feature(
+                segments.clone(),
+                json!({
+                    "attribute": "country",
+                    "operator": "futureOperator",
+                    "value": "nl"
+                }),
+            ))),
+            on_diagnostic: Some(Arc::new(move |diagnostic| {
+                observed.lock().unwrap().push(diagnostic.clone());
+            })),
+            ..Default::default()
+        });
+        let context = context(&[("country", "nl".into())]);
 
-    assert!(!f.is_enabled("feature", Some(&context)));
-    assert!(diagnostics
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|diagnostic| diagnostic.code != "conditions_parse_error"));
+        // Written for a newer release, the segment matches nobody, even under not.
+        assert!(!f.is_enabled("feature", Some(&context)), "{segments}");
+        let diagnostics = diagnostics.lock().unwrap();
+        let unsupported: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "condition_unsupported")
+            .collect();
+        assert_eq!(unsupported.len(), 1, "{segments}");
+        assert_eq!(unsupported[0].details["entityType"], "segment");
+        assert_eq!(
+            unsupported[0].details["construct"],
+            "operator futureOperator"
+        );
+        assert!(diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != "conditions_parse_error"));
+    }
 }
 
 #[test]

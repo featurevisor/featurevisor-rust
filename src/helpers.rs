@@ -102,6 +102,10 @@ pub fn attribute_to_bucket_string(value: &AttributeValue) -> String {
 }
 
 pub fn context_value<'a>(context: &'a Context, path: &str) -> Option<&'a AttributeValue> {
+    // Most names have no dot, and both sides of a comparison may read one.
+    if !path.contains('.') {
+        return context.get(path);
+    }
     let mut current = context.get(path.split('.').next().unwrap_or(path))?;
     for part in path.split('.').skip(1) {
         current = match current {

@@ -1,8 +1,9 @@
 //! Runs conformance/sdk-package-conditions.json: conditions in a package evaluation, as packages answer them.
 
 use featurevisor::{
-    create_featurevisor, AttributeValue, ConditionReader, Context, DatafileInput, EvaluateOptions,
-    FeaturevisorModule, FeaturevisorOptions, ModuleApi, PackageEvaluationRequest,
+    create_featurevisor, AttributeValue, ConditionReader, Context, DatafileInput, Diagnostic,
+    EvaluateOptions, FeaturevisorModule, FeaturevisorOptions, LogLevel, ModuleApi,
+    PackageEvaluationRequest,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -61,12 +62,26 @@ fn package_conditions_conformance() {
     let cases = fixture["cases"].as_array().unwrap();
     assert!(!cases.is_empty());
     for case in cases {
+        // Any warning or error other than an unknown construct failed the case for another reason.
+        let others = Arc::new(Mutex::new(Vec::<String>::new()));
+        let other = Arc::clone(&others);
         let f = create_featurevisor(FeaturevisorOptions {
             datafile: Some(DatafileInput::Json(fixture["datafile"].to_string())),
             context: Some(context_of(&fixture["context"])),
-            log_level: Some(featurevisor::LogLevel::Fatal),
+            log_level: Some(LogLevel::Warn),
+            on_diagnostic: Some(Arc::new(move |diagnostic: &Diagnostic| {
+                if diagnostic.code != "condition_unsupported" {
+                    other.lock().unwrap().push(diagnostic.code.clone());
+                }
+            })),
             ..Default::default()
         });
+        assert_eq!(
+            f.get_revision(),
+            fixture["datafile"]["revision"].as_str().unwrap(),
+            "{}: loaded",
+            case["name"]
+        );
         if let Some(added) = case.get("module") {
             let _added = f
                 .add_module(Arc::new(AddsContext(context_of(&added["context"]))))
@@ -100,6 +115,12 @@ fn package_conditions_conformance() {
                 case["name"]
             );
         }
+        assert_eq!(
+            *others.lock().unwrap(),
+            Vec::<String>::new(),
+            "{}",
+            case["name"]
+        );
         drop(f);
     }
 }

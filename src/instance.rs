@@ -339,7 +339,13 @@ impl Featurevisor {
         };
         let matcher = |conditions: &JsonValue, readers: &HashMap<String, ConditionReader>| {
             let failure = match catch_unwind(AssertUnwindSafe(|| {
-                crate::package_conditions::matches(conditions, &evaluated, readers)
+                crate::package_conditions::matches(
+                    conditions,
+                    &evaluated,
+                    readers,
+                    &request.kind,
+                    Some(&request.key),
+                )
             })) {
                 Ok(Ok(matched)) => return matched,
                 Ok(Err(error)) => error.to_string(),
@@ -400,7 +406,13 @@ impl Featurevisor {
             key: options.key.clone(),
         });
         let failure = match catch_unwind(AssertUnwindSafe(|| {
-            crate::package_conditions::matches(conditions, &evaluate_options, &options.readers)
+            crate::package_conditions::matches(
+                conditions,
+                &evaluate_options,
+                &options.readers,
+                &kind,
+                options.key.as_deref(),
+            )
         })) {
             Ok(Ok(matched)) => return matched,
             Ok(Err(error)) => error.to_string(),
@@ -2768,5 +2780,47 @@ mod tests {
         let cache = Arc::downgrade(&f.inner.lock().unwrap().condition_cache);
         f.close();
         assert!(cache.upgrade().is_none());
+    }
+
+    #[test]
+    fn package_texts_stay_bounded_and_reports_stay_one_per_construct() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        let api = f.module_api(100, None);
+        let reader: ConditionReader = Arc::new(|_| Some(JsonValue::from("a")));
+        let options = MatchConditionsOptions {
+            kind: Some("schema".into()),
+            key: Some("signUp".into()),
+            readers: HashMap::from([("input".to_string(), reader)]),
+        };
+        let reported = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&reported);
+        let _unsubscribe = (api.on_diagnostic)(
+            Arc::new(move |diagnostic: &Diagnostic| {
+                if diagnostic.code == "condition_unsupported" {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            LogLevel::Warn,
+        );
+        for index in 0..1500 {
+            // Text a package makes up at run time, each with the same unknown operator.
+            let known = serde_json::json!({"input": "x", "operator": "notEquals", "value": index});
+            let unknown = serde_json::json!({"input": "x", "operator": "sameAs", "value": index});
+            for _ in 0..2 {
+                assert!(api.match_conditions(
+                    &JsonValue::String(known.to_string()),
+                    None,
+                    &options
+                ));
+                assert!(!api.match_conditions(
+                    &JsonValue::String(unknown.to_string()),
+                    None,
+                    &options
+                ));
+            }
+        }
+        let cache = Arc::clone(&f.inner.lock().unwrap().condition_cache);
+        assert_eq!(cache.package.sizes(), (1000, 1));
+        assert_eq!(reported.load(Ordering::SeqCst), 1);
     }
 }

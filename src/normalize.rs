@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 // A private marker, never a false operand that logical NOT can invert.
 pub(crate) fn invalid(value: &Value) -> bool {
-    value.get("__featurevisor_invalid_conditions").is_some()
+    value.get(INVALID).is_some()
 }
 
 pub(crate) fn public_conditions(value: &Value) -> Value {
@@ -93,13 +93,41 @@ fn legacy(value: Value, features: bool) -> Value {
     }
 }
 
-fn parse(value: Value, kind: &str, key: &str, errors: &mut Vec<Diagnostic>) -> Value {
-    let Some(raw) = value.as_str() else {
-        return value;
+/// What one definition's normalization found: parse failures to report, and
+/// the first construct its conditions hold that this SDK does not know.
+#[derive(Default)]
+struct Found {
+    errors: Vec<Diagnostic>,
+    unsupported: Option<String>,
+}
+
+const INVALID: &str = "__featurevisor_invalid_conditions";
+
+/// Conditions as the datafile holds them, parsed when they are JSON text.
+/// Conditions that fail to parse, or that hold a construct this SDK does not
+/// know, become the invalid marker, which `not` and segment references cannot
+/// turn into a match. The check reads the decoded value before anything
+/// rewrites it, so an empty object stays one.
+fn parse(value: Value, kind: &str, key: &str, found: &mut Found) -> Value {
+    let parsed = match value.as_str() {
+        Some(raw) if matches!(raw.trim_start().chars().next(), Some('{' | '[' | '"')) => {
+            parse_text(raw, kind, key, &mut found.errors)
+        }
+        _ => value,
     };
-    if !matches!(raw.trim_start().chars().next(), Some('{' | '[' | '"')) {
-        return value;
+    if invalid(&parsed) {
+        return parsed;
     }
+    match crate::supported::find_unsupported(&parsed, None) {
+        None => parsed,
+        Some(construct) => {
+            found.unsupported.get_or_insert(construct);
+            json!({INVALID:true})
+        }
+    }
+}
+
+fn parse_text(raw: &str, kind: &str, key: &str, errors: &mut Vec<Diagnostic>) -> Value {
     match serde_json::from_str(raw) {
         Ok(value) => value,
         Err(error) => {
@@ -109,22 +137,24 @@ fn parse(value: Value, kind: &str, key: &str, errors: &mut Vec<Diagnostic>) -> V
                 "Error parsing conditions",
             );
             diagnostic.original_error = Some(error.to_string());
-            diagnostic.details.insert("conditions".into(), value);
+            diagnostic
+                .details
+                .insert("conditions".into(), Value::String(raw.into()));
             diagnostic.details.insert("entityType".into(), json!(kind));
             diagnostic.details.insert("entityKey".into(), json!(key));
             errors.push(diagnostic);
-            json!({"__featurevisor_invalid_conditions":true})
+            json!({INVALID:true})
         }
     }
 }
 
-fn select(value: &mut Value, old: bool, kind: &str, key: &str, errors: &mut Vec<Diagnostic>) {
+fn select(value: &mut Value, old: bool, kind: &str, key: &str, found: &mut Found) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
     let mut parts = Vec::new();
     if let Some(conditions) = object.remove("conditions") {
-        let value = parse(conditions, kind, key, errors);
+        let value = parse(conditions, kind, key, found);
         parts.push(if old && !invalid(&value) {
             legacy(value, false)
         } else {
@@ -133,7 +163,7 @@ fn select(value: &mut Value, old: bool, kind: &str, key: &str, errors: &mut Vec<
     }
     if let Some(segments) = object.remove("segments") {
         if !segments.is_null() {
-            let value = parse(segments, kind, key, errors);
+            let value = parse(segments, kind, key, found);
             parts.push(if invalid(&value) {
                 value
             } else {
@@ -155,7 +185,7 @@ fn select(value: &mut Value, old: bool, kind: &str, key: &str, errors: &mut Vec<
     object.remove("requiredVariables");
     object.remove("required");
     let combined = if parts.iter().any(invalid) {
-        Some(json!({"__featurevisor_invalid_conditions":true}))
+        Some(json!({INVALID:true}))
     } else if parts.len() == 1 {
         parts.pop()
     } else if parts.is_empty() {
@@ -176,62 +206,76 @@ fn select(value: &mut Value, old: bool, kind: &str, key: &str, errors: &mut Vec<
     }
 }
 
-fn overrides(value: &mut Value, old: bool, kind: &str, key: &str, errors: &mut Vec<Diagnostic>) {
+fn overrides(value: &mut Value, old: bool, kind: &str, key: &str, found: &mut Found) {
     if let Some(values) = value
         .get_mut("variableOverrides")
         .and_then(Value::as_object_mut)
     {
         for entries in values.values_mut().filter_map(Value::as_array_mut) {
             for entry in entries {
-                select(entry, old, kind, key, errors);
+                select(entry, old, kind, key, found);
             }
         }
     }
 }
 
+/// One definition normalized, with the diagnostics to report once it is stored:
+/// a `conditions_parse_error` per selector that fails to parse, and one
+/// `condition_unsupported` when its conditions hold a construct this SDK does
+/// not know, naming the datafile's `featurevisorVersion`.
 pub(crate) fn entity<T: Serialize + DeserializeOwned>(
     value: &T,
     kind: &str,
     key: &str,
     old: bool,
+    featurevisor_version: Option<&str>,
 ) -> (T, Vec<Diagnostic>) {
     let mut value = serde_json::to_value(value).expect("serializable definition");
-    let mut errors = Vec::new();
+    let mut found = Found::default();
     if kind == "segment" {
-        let conditions = parse(value["conditions"].take(), kind, key, &mut errors);
+        let conditions = parse(value["conditions"].take(), kind, key, &mut found);
         value["conditions"] = if old && !invalid(&conditions) {
             legacy(conditions, false)
         } else {
             conditions
         };
     } else {
-        select(&mut value, false, kind, key, &mut errors);
+        select(&mut value, false, kind, key, &mut found);
         if kind == "feature" {
             if let Some(entries) = value.get_mut("traffic").and_then(Value::as_array_mut) {
                 for entry in entries {
-                    select(entry, false, kind, key, &mut errors);
-                    overrides(entry, old, kind, key, &mut errors);
+                    select(entry, false, kind, key, &mut found);
+                    overrides(entry, old, kind, key, &mut found);
                 }
             }
             if let Some(entries) = value.get_mut("force").and_then(Value::as_array_mut) {
                 for entry in entries {
-                    select(entry, old, kind, key, &mut errors);
+                    select(entry, old, kind, key, &mut found);
                 }
             }
             if let Some(entries) = value.get_mut("variations").and_then(Value::as_array_mut) {
                 for entry in entries {
-                    overrides(entry, old, kind, key, &mut errors);
+                    overrides(entry, old, kind, key, &mut found);
                 }
             }
         } else {
             for (name, legacy) in [("overrides", old), ("overrideProgram", false)] {
                 if let Some(entries) = value.get_mut(name).and_then(Value::as_array_mut) {
                     for entry in entries {
-                        select(entry, legacy, kind, key, &mut errors);
+                        select(entry, legacy, kind, key, &mut found);
                     }
                 }
             }
         }
+    }
+    let mut errors = found.errors;
+    if let Some(construct) = found.unsupported {
+        errors.push(crate::supported::unsupported_diagnostic(
+            kind,
+            Some(key),
+            &construct,
+            featurevisor_version,
+        ));
     }
     (
         serde_json::from_value(value).expect("normalized definition"),
@@ -241,18 +285,20 @@ pub(crate) fn entity<T: Serialize + DeserializeOwned>(
 
 pub(crate) fn datafile(value: &mut DatafileContent) -> Vec<Diagnostic> {
     let mut errors = Vec::new();
+    let version = value.featurevisor_version.clone();
+    let version = version.as_deref();
     for (key, value) in &mut value.features {
-        let (next, diagnostics) = entity(value, "feature", key, true);
+        let (next, diagnostics) = entity(value, "feature", key, true, version);
         *value = next;
         errors.extend(diagnostics);
     }
     for (key, value) in &mut value.segments {
-        let (next, diagnostics) = entity(value, "segment", key, true);
+        let (next, diagnostics) = entity(value, "segment", key, true, version);
         *value = next;
         errors.extend(diagnostics);
     }
     for (key, value) in &mut value.variables {
-        let (next, diagnostics) = entity(value, "variable", key, true);
+        let (next, diagnostics) = entity(value, "variable", key, true, version);
         *value = next;
         errors.extend(diagnostics);
     }
@@ -304,7 +350,8 @@ macro_rules! getter {
             };
             let mut errors = Vec::new();
             let result = Arc::clone(slot.get_or_init(|| {
-                let (value, found) = entity(raw, $kind, key, false);
+                let (value, found) =
+                    entity(raw, $kind, key, false, data.featurevisor_version.as_deref());
                 errors = found;
                 Arc::new(value)
             }));
