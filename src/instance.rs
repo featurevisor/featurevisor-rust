@@ -2835,7 +2835,26 @@ mod tests {
             }
         }
         let cache = Arc::clone(&f.inner.lock().unwrap().condition_cache);
-        assert_eq!(cache.package.sizes(), (1000, 1));
+        // The texts started over at their bound, and the construct still reported once.
+        let (texts, reports) = cache.package.sizes();
+        assert!(texts > 0 && texts <= 1000, "{texts}");
+        assert_eq!(reports, 1);
         assert_eq!(reported.load(Ordering::SeqCst), 1);
+        // Entries a package makes up at run time report each, and keep at most the bound.
+        let unknown = JsonValue::String(
+            serde_json::json!({"input": "x", "operator": "sameAs", "value": 1}).to_string(),
+        );
+        for index in 0..1100 {
+            let entry = MatchConditionsOptions {
+                key: Some(format!("entry{index}")),
+                ..options.clone()
+            };
+            assert!(!api.match_conditions(&unknown, None, &entry));
+            assert!(!api.match_conditions(&unknown, None, &entry));
+        }
+        assert_eq!(cache.package.sizes().1, 1000);
+        // Every entry reported once, and the 101 past the bound again on their
+        // second call, since a report past it is made again rather than lost.
+        assert_eq!(reported.load(Ordering::SeqCst), 1 + 1100 + 101);
     }
 }
