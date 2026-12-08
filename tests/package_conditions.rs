@@ -103,17 +103,27 @@ fn package_conditions_conformance() {
         if let Some(context) = case.get("context") {
             request = request.with_context(context_of(context));
         }
-        // Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
-        for _ in 0..2 {
-            let matched = api.evaluate(&request, |scope| {
-                scope.match_conditions(&case["conditions"], &readers)
-            });
-            assert_eq!(
-                Some(matched),
-                case["expected"].as_bool(),
-                "{}",
-                case["name"]
-            );
+        // As written, and as JSON text, which Core writes and the check per text
+        // and set of reader names serves. Conditions already written as text, or
+        // a segment key, are passed as they are.
+        let conditions = &case["conditions"];
+        let text = match conditions {
+            Value::String(_) => conditions.clone(),
+            _ => Value::String(conditions.to_string()),
+        };
+        for (form, conditions) in [("as written", conditions), ("as text", &text)] {
+            // Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
+            for _ in 0..2 {
+                let matched = api.evaluate(&request, |scope| {
+                    scope.match_conditions(conditions, &readers)
+                });
+                assert_eq!(
+                    Some(matched),
+                    case["expected"].as_bool(),
+                    "{} {form}",
+                    case["name"]
+                );
+            }
         }
         assert_eq!(
             *others.lock().unwrap(),
