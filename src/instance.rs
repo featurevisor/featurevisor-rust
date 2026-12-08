@@ -1925,20 +1925,35 @@ fn visit_conditions(value: &JsonValue, output: &mut EntityDependencies) {
             }
         }
         JsonValue::Object(object) => {
-            if let Some(feature) = object.get("feature").and_then(JsonValue::as_str) {
-                output.features.insert(feature.to_string());
-            } else if let Some(variable) = object.get("variable").and_then(JsonValue::as_str) {
-                output.variables.insert(variable.to_string());
-            } else if !object.contains_key("attribute") {
+            if !visit_read(object, output) && !object.contains_key("attribute") {
                 for group in ["and", "or", "not"] {
                     if let Some(value) = object.get(group) {
                         visit_conditions(value, output);
                     }
                 }
             }
+            // What a comparison reads on its other side, such as a feature's variable.
+            if let Some(from) = object.get("valueFrom").and_then(JsonValue::as_object) {
+                visit_read(from, output);
+            }
         }
         _ => {}
     }
+}
+
+/// The feature or global variable a comparison or a `valueFrom` reads, if any.
+fn visit_read(
+    object: &serde_json::Map<String, JsonValue>,
+    output: &mut EntityDependencies,
+) -> bool {
+    if let Some(feature) = object.get("feature").and_then(JsonValue::as_str) {
+        output.features.insert(feature.to_string());
+    } else if let Some(variable) = object.get("variable").and_then(JsonValue::as_str) {
+        output.variables.insert(variable.to_string());
+    } else {
+        return false;
+    }
+    true
 }
 
 fn collect_typed_selectors(
