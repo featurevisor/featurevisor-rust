@@ -493,13 +493,21 @@ let f = create_featurevisor(FeaturevisorOptions {
 f.set_log_level(LogLevel::Debug);
 ```
 
+The Rust SDK does not report `condition_read_missing`, the optional `Debug` diagnostic for a comparison that [reads its other side](https://featurevisor.com/docs/conditions/#compare-with-another-value) and finds nothing on one side.
+
 Every diagnostic has a `level`, a `code`, a `message` and a `details` object. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `details`. The module, module name and original error say where an error came from, when known.
 
 ### Evaluation errors
 
 `conditions_parse_error` is an `Error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `set_datafile` for v3 datafiles. Its `details` contain `conditions` with the raw string, `entityType` and `entityKey`.
 
+Replacing an entity, either in a full replacement or a partial merge, allows its diagnostic to fire again. Retained entities do not repeat it.
+
 The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `set_datafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `conditions_unmet`.
+
+`condition_unsupported` is a `Warn` diagnostic for conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know. Its `details` contain `entityType`, `entityKey`, `construct`, naming what the SDK did not know, and the datafile's `featurevisorVersion`. It fires once per definition and datafile, and a package's conditions, such as a schema's, report it too. The whole conditions block that holds the construct evaluates to `false`, even under `not`, as a parse failure does. Upgrade the SDK, or keep the construct out of the datafile with [`engines`](https://featurevisor.com/docs/targets/#applications-on-older-sdks) on its target.
+
+A comparison of a kind the SDK knows but written wrongly, such as with an `operator` that is not text or a `valueFrom` path that was not compiled, never stops a datafile loading. The evaluation that reaches it fails with reason `error`, even under `not`. No build writes these, and lint refuses them.
 
 Regular expression conditions use the `regex` crate, which supports Featurevisor's portable subset. Lookaround and backreferences cannot run there, so they report `condition_match_error` rather than match. Lint your project before shipping its datafiles.
 
@@ -646,7 +654,7 @@ f.remove_module("audit");
 A package, such as [schemas](#schemas), reads the datafile through the `ModuleApi` `setup` receives:
 
 - `get_entry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, and `get_entry_keys(section)` lists a section's keys.
-- `match_conditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions` readers answer leaves only the package knows, such as `input`.
+- `match_conditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions` readers answer leaves only the package knows, such as `input`. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{"input": "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered reports `evaluation_error` and does not match, and one the SDK does not know reports `condition_unsupported`. Conditions given as JSON text, as Core writes them, are parsed and checked once per text, and conditions given as a `serde_json::Value` object are checked on each call.
 - `evaluate(&PackageEvaluationRequest::new(kind, key).with_context(context), |scope| ...)` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `EvaluateOptions::entry()` naming the entry, and the conditions the closure answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session.
 
 Feature and variable leaves reach modules as dependencies, whose `dependency_of` has `EvaluationType::Entry` and names the package's entry in `entry`. `ModuleApi` can be cloned and kept, and `has_module(name)` on the instance says whether a module of that name is registered.
@@ -1127,6 +1135,12 @@ The repository publishes two crates with the same version:
 To release, update both versions, run the checks, merge the change, and tag the matching version. The release workflow publishes the base crate first and the provider second so the provider's exact Featurevisor dependency is available on crates.io.
 
 Cargo can only package the provider after that exact base crate version is visible on crates.io. Pull request checks therefore build, test, lint, and document the provider. The tagged release performs the final provider package inspection after publishing the base crate.
+
+### Release notes for the next release
+
+- `PlainCondition` and `VariableCondition` gained a public field, `value_from`, which holds a comparison's `valueFrom` as the datafile writes it. Code that builds either with a struct literal needs `value_from: None` added, which semantic versioning counts as a breaking change.
+- Conditions the SDK does not know, such as an operator from a newer release, now fail closed and report `condition_unsupported`, where before an unknown key was ignored. `Operator` was already `#[non_exhaustive]`, and no public enum gained a variant.
+- A known comparison written wrongly, such as with an `operator` that is not text, now fails its evaluation with reason `error`, where an attribute comparison answered `false` before.
 
 ## License
 
