@@ -1136,9 +1136,9 @@ To release, update both versions, run the checks, merge the change, and tag the 
 
 Cargo can only package the provider after that exact base crate version is visible on crates.io. Pull request checks therefore build, test, lint, and document the provider. The tagged release performs the final provider package inspection after publishing the base crate.
 
-### Release notes for the next release
+### Release notes for 3.1.0
 
-- `PlainCondition` and `VariableCondition` gained a public field, `value_from`, which holds a comparison's `valueFrom` as the datafile writes it. Code that builds either with a struct literal needs `value_from: None` added, which semantic versioning counts as a breaking change.
+- `PlainCondition` and `VariableCondition` gained a public field, `value_from`, which holds a comparison's `valueFrom` as the datafile writes it. Code that builds either with a struct literal needs `value_from: None` added. This breaks such code in a minor release, on purpose.
 - Conditions the SDK does not know, such as an operator from a newer release, now fail closed and report `condition_unsupported`, where before an unknown key was ignored. `Operator` was already `#[non_exhaustive]`, and no public enum gained a variant.
 - A known comparison written wrongly, such as with an `operator` that is not text, now fails its evaluation with reason `error`, where an attribute comparison answered `false` before. Feature leaves changed too: `"enabled": "yes"` read as `true` and `"variation": 5` was ignored, and both now fail with reason `error`.
 - Two of a package's reads compared through `valueFrom`, such as two inputs, now compare as JavaScript compares them whatever their shapes. `notIn` with text on the other side and `notIncludes` between two lists answered `true` before, and answer `false` now.
