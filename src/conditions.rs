@@ -869,6 +869,75 @@ mod tests {
     }
 
     #[test]
+    fn literals_keep_todays_answers_where_reads_answer_as_javascript_does() {
+        let regex = |_: &str, _: &str| unreachable!();
+        let text = AttributeValue::String("nl".into());
+        let list = AttributeValue::Array(vec![AttributeValue::String("nl".into())]);
+        // A literal lint refuses keeps the answer it had before valueFrom, which
+        // differs from JavaScript's false. A read answers as JavaScript does.
+        for (left, operator, literal, read) in [
+            (
+                &text,
+                Operator::NotIn,
+                json!("de"),
+                AttributeValue::String("de".into()),
+            ),
+            (
+                &list,
+                Operator::NotIncludes,
+                json!(["de"]),
+                AttributeValue::Array(vec![]),
+            ),
+            (
+                &list,
+                Operator::NotIncludes,
+                json!({"a": 1}),
+                AttributeValue::Object(HashMap::new()),
+            ),
+        ] {
+            let today = value_is_matched(Some(left), &operator, Some(&literal), None, &regex);
+            assert_eq!(today, Ok(true), "{operator:?} {literal}");
+            let read = value_is_matched(Some(left), &operator, Some(&read), None, &regex);
+            assert_eq!(read, Ok(false), "{operator:?} {literal}");
+        }
+        // Two reads compare numbers as doubles, and dates, lists and objects never equal.
+        let big = AttributeValue::Integer(9_007_199_254_740_993);
+        let near = AttributeValue::Integer(9_007_199_254_740_992);
+        assert_eq!(
+            reads_are_matched(Some(&big), Some(&near), &Operator::Equals),
+            Ok(true)
+        );
+        assert_eq!(
+            reads_are_matched(Some(&list), Some(&list), &Operator::Equals),
+            Ok(false)
+        );
+        // A missing side follows the safe rule, and patterns and checks of presence never read.
+        assert_eq!(
+            reads_are_matched(None, Some(&text), &Operator::NotEquals),
+            Ok(false)
+        );
+        assert_eq!(
+            reads_are_matched(Some(&text), None, &Operator::NotEquals),
+            Ok(true)
+        );
+        assert_eq!(
+            reads_are_matched(Some(&text), None, &Operator::Equals),
+            Ok(false)
+        );
+        for operator in [
+            Operator::Matches,
+            Operator::NotMatches,
+            Operator::Exists,
+            Operator::NotEmpty,
+        ] {
+            assert_eq!(
+                reads_are_matched(Some(&text), Some(&text), &operator),
+                Ok(false)
+            );
+        }
+    }
+
+    #[test]
     fn string_dates_truncate_up_to_nine_fractional_digits() {
         for digits in ["1239", "123999", "1239999", "123999999"] {
             let date = parse_date(&format!("2024-01-01T00:00:00.{digits}Z")).unwrap();

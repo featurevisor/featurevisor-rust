@@ -204,9 +204,12 @@ fn unsupported(seen: &Seen) -> Vec<Value> {
         .iter()
         .filter(|diagnostic| diagnostic.code == "condition_unsupported")
         .map(|diagnostic| {
+            // Without a key, entityKey is left out rather than null.
+            let key = diagnostic.details.get("entityKey");
+            assert!(key.map_or(true, Value::is_string), "{key:?}");
             json!([
                 diagnostic.details["entityType"],
-                diagnostic.details.get("entityKey"),
+                key,
                 diagnostic.details["construct"]
             ])
         })
