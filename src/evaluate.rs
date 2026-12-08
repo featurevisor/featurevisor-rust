@@ -531,6 +531,9 @@ pub(crate) enum EvaluationError {
     Input(String),
     Evaluation(String),
     InvalidSelector,
+    /// A comparison written wrongly, which the leaf that meets it answers as
+    /// not matching, so it never leaves the conditions it was found in.
+    Malformed,
 }
 
 impl std::fmt::Display for EvaluationError {
@@ -540,6 +543,7 @@ impl std::fmt::Display for EvaluationError {
                 formatter.write_str(message)
             }
             Self::InvalidSelector => formatter.write_str("Invalid conditions"),
+            Self::Malformed => formatter.write_str("Malformed condition"),
         }
     }
 }
@@ -579,6 +583,7 @@ fn error_evaluation(options: &EvaluateOptions, error: EvaluationError) -> Evalua
         | EvaluationError::Input(message)
         | EvaluationError::Evaluation(message) => message,
         EvaluationError::InvalidSelector => "Invalid selector".into(),
+        EvaluationError::Malformed => "Malformed condition".into(),
     });
     // A dependency failure fails the complete public call. Nested getters pass it
     // upwards, so only the call that started the session reports it.
@@ -1909,14 +1914,16 @@ pub(crate) fn attribute_only(value: &JsonValue) -> bool {
     })
 }
 
-/// A known comparison written wrongly, such as an operator that is not text or
-/// a path that is not compiled, which no build writes. The evaluation that
-/// reaches it fails, rather than answering without the part it cannot read.
-fn malformed(object: &serde_json::Map<String, JsonValue>) -> EvaluationError {
-    EvaluationError::Input(format!(
-        "Malformed condition: {}",
-        JsonValue::Object(object.clone())
-    ))
+/// A comparison's answer. One written wrongly, such as with no operator, an
+/// operator or attribute that is not text, or a feature leaf whose `enabled` is
+/// not true or false, which lint refuses and no build writes, does not match. It
+/// never fails the evaluation, so the next rule is tried and `not` around it
+/// matches.
+fn answered(result: EvaluationResult<bool>) -> EvaluationResult<bool> {
+    match result {
+        Err(EvaluationError::Malformed) => Ok(false),
+        result => result,
+    }
 }
 
 fn text<'a>(
@@ -1926,7 +1933,7 @@ fn text<'a>(
     object
         .get(key)
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| malformed(object))
+        .ok_or(EvaluationError::Malformed)
 }
 
 /// An optional text field, absent when missing or null, as serde reads `Option<String>`.
@@ -1937,7 +1944,7 @@ fn optional_text<'a>(
     match object.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::String(value)) => Ok(Some(value)),
-        Some(_) => Err(malformed(object)),
+        Some(_) => Err(EvaluationError::Malformed),
     }
 }
 
@@ -2064,20 +2071,30 @@ fn attribute_leaf(
     options: &EvaluateOptions,
     readers: Option<&Readers>,
 ) -> EvaluationResult<bool> {
-    let attribute = attribute.as_str().ok_or_else(|| malformed(object))?;
-    let operator = operator_of(object)?;
+    // Written wrongly, it does not match, as `answered` says.
+    let (Some(attribute), Ok(operator)) = (attribute.as_str(), operator_of(object)) else {
+        return Ok(false);
+    };
     let left = context_value(&options.context, attribute);
     let result = match object.get("valueFrom") {
-        None => value_is_matched(
-            left,
-            &operator,
-            object.get("value"),
-            regex_flags(object, &operator)?,
-            &|pattern, flags| options.data.regex(pattern, flags),
-        ),
+        None => {
+            let Ok(flags) = regex_flags(object, &operator) else {
+                return Ok(false);
+            };
+            value_is_matched(
+                left,
+                &operator,
+                object.get("value"),
+                flags,
+                &|pattern, flags| options.data.regex(pattern, flags),
+            )
+        }
         Some(from) => {
             let left = left.map_or(Read::Missing, Read::Context);
-            let compared = compare_reads(left, from, &operator, options, readers)?;
+            let compared = match compare_reads(left, from, &operator, options, readers) {
+                Err(EvaluationError::Malformed) => return Ok(false),
+                result => result?,
+            };
             // Only two attributes compare without the session, and report as a literal does.
             if from.get("attribute").is_none() {
                 return compared.map_err(EvaluationError::Input);
@@ -2135,7 +2152,7 @@ fn feature_leaf(
     let enabled = match object.get("enabled") {
         None | Some(JsonValue::Null) => true,
         Some(JsonValue::Bool(enabled)) => *enabled,
-        Some(_) => return Err(malformed(object)),
+        Some(_) => return Err(EvaluationError::Malformed),
     };
     required_feature_leaf(
         text(object, "feature")?,
@@ -2304,15 +2321,15 @@ pub(crate) fn unified_conditions(
     }
     // Feature variable leaves must be dispatched before feature flag leaves.
     if object.contains_key("variable") {
-        return variable_leaf(object, options, readers);
+        return answered(variable_leaf(object, options, readers));
     }
     if object.contains_key("feature") {
-        return feature_leaf(object, options);
+        return answered(feature_leaf(object, options));
     }
     // A leaf only a package knows, such as `input`, is read through the package's reader.
     if let Some(readers) = readers {
         if let Some((path, reader)) = reader_for(object, Some(readers)) {
-            return reader_leaf(object, path, reader, options, readers);
+            return answered(reader_leaf(object, path, reader, options, readers));
         }
     }
     Ok(false)
@@ -2712,8 +2729,9 @@ fn required_path_value(
             }
             continue;
         }
+        // Any other part, such as a negative number or a fraction, finds nothing.
         let Some(index) = mutation_index(part) else {
-            return Err(compiled_path_error());
+            return Ok((false, VariableValue::Null));
         };
         let VariableValue::Array(mut values) = value else {
             return Ok((false, VariableValue::Null));

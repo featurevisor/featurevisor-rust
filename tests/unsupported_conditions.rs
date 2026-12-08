@@ -1,6 +1,6 @@
 //! Conditions this SDK does not know fail closed and report
-//! `condition_unsupported`, and a known comparison written wrongly fails the
-//! evaluation that reaches it, without stopping the datafile loading.
+//! `condition_unsupported`, and a known comparison written wrongly does not
+//! match, without failing the evaluation or stopping the datafile loading.
 
 use featurevisor::{
     context, create_featurevisor, ConditionReader, DatafileInput, Diagnostic, EvaluationReason,
@@ -51,17 +51,82 @@ fn datafile(features: Value) -> Value {
 }
 
 #[test]
-fn a_known_comparison_written_wrongly_fails_its_evaluation_and_nothing_else() {
+fn a_known_comparison_written_wrongly_does_not_match_and_not_around_it_matches() {
     let wrong = [
         json!({"attribute": "country", "operator": 5, "value": "nl"}),
         json!({"attribute": "country", "value": "nl"}),
         json!({"attribute": 5, "operator": "equals", "value": "nl"}),
         json!({"attribute": "country", "operator": "matches", "value": "nl", "regexFlags": 5}),
-        json!({"attribute": "cart", "operator": "lessThan", "valueFrom": {"variable": "threshold", "path": "a.b"}}),
         json!({"variable": "threshold", "operator": 5, "value": 5}),
-        json!({"variable": "threshold", "path": "a.b", "operator": "equals", "value": 5}),
+        json!({"variable": "threshold", "value": 5}),
+        json!({"variable": 5, "operator": "equals", "value": 5}),
+        json!({"feature": 5, "variable": "threshold", "operator": "equals", "value": 5}),
+        json!({"variable": "threshold", "operator": 5, "valueFrom": {"attribute": "cart"}}),
         json!({"feature": "other", "enabled": "yes"}),
         json!({"feature": "other", "variation": 5}),
+        json!({"feature": 5}),
+    ];
+    for conditions in wrong {
+        let (f, seen) = instance(datafile(json!({
+            "subject": flag(conditions.clone()),
+            "negated": flag(json!({"not": [conditions.clone()]})),
+            "other": flag(json!("*")),
+        })));
+        assert_eq!(f.get_revision(), "1", "{conditions}: the datafile loads");
+        let context = context!("userId" => "user-1", "country" => "nl", "cart" => 3);
+        for pass in 1..=2 {
+            let subject = f.evaluate_flag("subject", Some(&context));
+            assert_eq!(subject.enabled, Some(false), "{conditions}: pass {pass}");
+            assert_ne!(subject.reason, EvaluationReason::Error, "{conditions}");
+            let negated = f.evaluate_flag("negated", Some(&context));
+            assert_eq!(negated.enabled, Some(true), "{conditions}: pass {pass}");
+            assert_eq!(negated.rule_key.as_deref(), Some("rule"), "{conditions}");
+        }
+        assert!(f.is_enabled("other", Some(&context)), "{conditions}");
+        assert_eq!(codes(&seen), Vec::<String>::new(), "{conditions}");
+    }
+}
+
+#[test]
+fn a_path_part_that_is_not_text_or_a_whole_number_from_zero_finds_nothing() {
+    // A missing left side matches `notEquals` with a literal, as JavaScript answers.
+    for (path, operator, matches) in [
+        (json!([-1]), "equals", false),
+        (json!([0.5]), "equals", false),
+        (json!([true]), "equals", false),
+        (json!([-1]), "notEquals", true),
+        (json!([0.5]), "notEquals", true),
+        (json!([null]), "notEquals", true),
+    ] {
+        let conditions =
+            json!({"variable": "list", "path": path, "operator": operator, "value": "a"});
+        let mut data = datafile(json!({
+            "subject": flag(conditions.clone()),
+            "negated": flag(json!({"not": [conditions.clone()]})),
+        }));
+        data["variables"]["list"] = json!({"type": "array", "defaultValue": ["a", "b"]});
+        let (f, seen) = instance(data);
+        let context = context!("userId" => "user-1");
+        assert_eq!(
+            f.is_enabled("subject", Some(&context)),
+            matches,
+            "{conditions}"
+        );
+        assert_eq!(
+            f.is_enabled("negated", Some(&context)),
+            !matches,
+            "{conditions}"
+        );
+        assert_eq!(codes(&seen), Vec::<String>::new(), "{conditions}");
+    }
+}
+
+#[test]
+fn a_variable_path_that_is_not_compiled_still_fails_its_evaluation_and_nothing_else() {
+    // Core compiles every path, and JavaScript fails the evaluation for one it did not.
+    let wrong = [
+        json!({"attribute": "cart", "operator": "lessThan", "valueFrom": {"variable": "threshold", "path": "a.b"}}),
+        json!({"variable": "threshold", "path": "a.b", "operator": "equals", "value": 5}),
     ];
     for conditions in wrong {
         let (f, seen) = instance(datafile(json!({
@@ -314,4 +379,46 @@ fn a_package_block_holding_a_segment_that_fails_closed_does_not_match_even_under
         ["condition_unsupported"],
         "the segment reports, and nothing else does"
     );
+}
+
+#[test]
+fn a_package_comparison_written_wrongly_does_not_match_and_not_around_it_matches() {
+    let (_f, api, seen) = package(datafile(json!({})));
+    let options = MatchConditionsOptions {
+        kind: Some("schema".into()),
+        key: Some("signUp".into()),
+        readers: input(json!({"email": "a"})),
+    };
+    let context = context!("country" => "nl");
+    for wrong in [
+        json!({"attribute": "country", "value": "nl"}),
+        json!({"attribute": "country", "operator": 5, "value": "nl"}),
+        json!({"input": "email", "value": "a"}),
+        json!({"input": "email", "operator": "equals", "valueFrom": {"variable": "threshold", "path": [-1]}}),
+        json!({"variable": "threshold", "operator": 5, "value": 5}),
+        json!({"feature": "other", "enabled": "yes"}),
+    ] {
+        let negated = json!({"not": [wrong.clone()]});
+        // Built in code, and as the JSON text Core writes, which is cached by text.
+        for (conditions, matches) in [
+            (wrong.clone(), false),
+            (negated.clone(), true),
+            (json!(wrong.to_string()), false),
+            (json!(negated.to_string()), true),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    api.match_conditions(&conditions, Some(&context), &options),
+                    matches,
+                    "{conditions}"
+                );
+                let evaluated = api.evaluate(
+                    &PackageEvaluationRequest::new("schema", "signUp"),
+                    |scope| scope.match_conditions(&conditions, &options.readers),
+                );
+                assert_eq!(evaluated, matches, "{conditions}");
+            }
+        }
+    }
+    assert_eq!(codes(&seen), Vec::<String>::new(), "nothing reports");
 }

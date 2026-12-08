@@ -1,5 +1,6 @@
 //! Runs conformance/conditions-value-from.json: comparisons whose other side is
-//! read through `valueFrom`, and conditions this SDK does not know failing closed.
+//! read through `valueFrom`, conditions this SDK does not know failing closed, and
+//! malformed comparisons that do not match.
 
 use featurevisor::{
     create_featurevisor, AttributeValue, Context, DatafileInput, Diagnostic, FeaturevisorOptions,
@@ -56,7 +57,7 @@ fn observed(diagnostics: &[Diagnostic], expected: &[Value], name: &str) -> Vec<V
 fn every_case_answers_as_the_fixture_says() {
     let fixture: Value =
         serde_json::from_str(include_str!("../conformance/conditions-value-from.json")).unwrap();
-    assert_eq!(fixture["version"], 2, "a fixture version this runner knows");
+    assert_eq!(fixture["version"], 3, "a fixture version this runner knows");
     let cases = fixture["cases"].as_array().unwrap();
     let names: HashSet<_> = cases.iter().map(|case| case["name"].as_str()).collect();
     assert_eq!(names.len(), cases.len(), "every case is named once");
@@ -72,7 +73,8 @@ fn every_case_answers_as_the_fixture_says() {
             "variable",
             "feature",
             "known",
-            "update"
+            "update",
+            "malformed"
         ])
     );
     let (mut executed, mut updates) = (0, 0);
@@ -82,6 +84,13 @@ fn every_case_answers_as_the_fixture_says() {
         let expects_error = Arc::new(AtomicBool::new(case["expected"]["reason"] == "error"));
         let unsupported = Arc::new(Mutex::new(Vec::<Diagnostic>::new()));
         let others = Arc::new(Mutex::new(Vec::<String>::new()));
+        // Warn diagnostics the case allows, any number of times or not at all.
+        let tolerated: HashSet<String> = case["tolerated"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|code| code.as_str().unwrap().to_string())
+            .collect();
         let (seen, other, error) = (
             Arc::clone(&unsupported),
             Arc::clone(&others),
@@ -91,9 +100,14 @@ fn every_case_answers_as_the_fixture_says() {
             datafile: Some(DatafileInput::Json(case["datafile"].to_string())),
             log_level: Some(LogLevel::Warn),
             on_diagnostic: Some(Arc::new(move |diagnostic: &Diagnostic| {
+                let allowed = match diagnostic.level {
+                    LogLevel::Warn => tolerated.contains(&diagnostic.code),
+                    LogLevel::Error => error.load(Ordering::SeqCst),
+                    _ => false,
+                };
                 if diagnostic.code == "condition_unsupported" {
                     seen.lock().unwrap().push(diagnostic.clone());
-                } else if !(error.load(Ordering::SeqCst) && diagnostic.level == LogLevel::Error) {
+                } else if !allowed {
                     // Anything else failed the case for another reason.
                     other.lock().unwrap().push(diagnostic.code.clone());
                 }
