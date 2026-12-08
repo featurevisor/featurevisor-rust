@@ -2840,7 +2840,8 @@ mod tests {
         assert!(texts > 0 && texts <= 1000, "{texts}");
         assert_eq!(reports, 1);
         assert_eq!(reported.load(Ordering::SeqCst), 1);
-        // Entries a package makes up at run time report each, and keep at most the bound.
+        // Entries a package makes up at run time report each, and the reports kept
+        // start over at their bound: 999 entries fill it, and the 1,000th clears it.
         let unknown = JsonValue::String(
             serde_json::json!({"input": "x", "operator": "sameAs", "value": 1}).to_string(),
         );
@@ -2852,9 +2853,15 @@ mod tests {
             assert!(!api.match_conditions(&unknown, None, &entry));
             assert!(!api.match_conditions(&unknown, None, &entry));
         }
-        assert_eq!(cache.package.sizes().1, 1000);
-        // Every entry reported once, and the 101 past the bound again on their
-        // second call, since a report past it is made again rather than lost.
-        assert_eq!(reported.load(Ordering::SeqCst), 1 + 1100 + 101);
+        assert_eq!(cache.package.sizes().1, 101);
+        // Every entry reported once, none on every call, past the bound too.
+        assert_eq!(reported.load(Ordering::SeqCst), 1 + 1100);
+        // The first entry's report went when they started over, so it reports
+        // once more, and then no more until they start over again.
+        for _ in 0..3 {
+            assert!(!api.match_conditions(&unknown, None, &options));
+        }
+        assert_eq!(reported.load(Ordering::SeqCst), 1 + 1100 + 1);
+        assert_eq!(cache.package.sizes().1, 102);
     }
 }

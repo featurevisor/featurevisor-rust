@@ -24,8 +24,9 @@ const CHECKS_LIMIT: usize = 16;
 const ENTRIES_LIMIT: usize = 16;
 
 /// Reports kept per datafile, since entry keys and constructs a package makes
-/// up at run time could grow them. Past it, a new report is made but not kept,
-/// so it may be made again.
+/// up at run time could grow them. Past it they start over, as the texts do, so
+/// a construct is reported again at most once for each 1,000 reports, never on
+/// every call.
 const REPORTS_LIMIT: usize = 1000;
 
 /// A package's conditions text, parsed once, with what the unknown check found
@@ -183,7 +184,7 @@ impl PackageCache {
     }
 
     /// Reports a construct once per entry, readers and construct for the
-    /// datafile, while the reports kept are under their bound.
+    /// datafile, or once more after the reports kept start over at their bound.
     fn report(
         &self,
         construct: Arc<str>,
@@ -203,8 +204,14 @@ impl PackageCache {
                 .reports
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            !reports.contains(&report)
-                && (reports.len() >= REPORTS_LIMIT || reports.insert(report.clone()))
+            if reports.contains(&report) {
+                false
+            } else {
+                if reports.len() >= REPORTS_LIMIT {
+                    reports.clear();
+                }
+                reports.insert(report.clone())
+            }
         };
         // Reported outside the lock, since a handler may match conditions again.
         if first {
