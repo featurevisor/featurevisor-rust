@@ -343,6 +343,27 @@ impl AttributeValue {
         }
     }
 
+    /// A variable's value as a comparison reads it, moved rather than copied
+    /// through JSON, with the same answer: a number JSON cannot hold reads as null.
+    pub(crate) fn from_variable(value: VariableValue) -> Self {
+        match value {
+            VariableValue::String(value) => Self::String(value),
+            VariableValue::Integer(value) => Self::Integer(value),
+            VariableValue::Double(value) if value.is_finite() => Self::Double(value),
+            VariableValue::Double(_) | VariableValue::Null => Self::Null,
+            VariableValue::Boolean(value) => Self::Boolean(value),
+            VariableValue::Array(values) => {
+                Self::Array(values.into_iter().map(Self::from_variable).collect())
+            }
+            VariableValue::Object(values) => Self::Object(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, Self::from_variable(value)))
+                    .collect(),
+            ),
+        }
+    }
+
     /// Converts JSON to an attribute value.
     pub fn from_json(value: JsonValue) -> Self {
         match value {
@@ -856,4 +877,36 @@ pub struct EvaluatedFeature {
     pub variation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variables: Option<HashMap<String, VariableValue>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_variable_moves_into_the_attribute_a_json_copy_would_give() {
+        let nested = |value: VariableValue| {
+            VariableValue::Object(HashMap::from([(
+                "list".to_string(),
+                VariableValue::Array(vec![value, VariableValue::Null]),
+            )]))
+        };
+        for value in [
+            VariableValue::String("nl".into()),
+            VariableValue::Integer(9_007_199_254_740_993),
+            VariableValue::Double(5.0),
+            VariableValue::Double(-0.0),
+            VariableValue::Double(0.1),
+            VariableValue::Double(f64::NAN),
+            VariableValue::Double(f64::INFINITY),
+            VariableValue::Boolean(false),
+            VariableValue::Null,
+            nested(VariableValue::Double(f64::NEG_INFINITY)),
+            nested(VariableValue::Integer(-3)),
+        ] {
+            let copied = AttributeValue::from_json(value.to_json());
+            let moved = AttributeValue::from_variable(value.clone());
+            assert_eq!(format!("{moved:?}"), format!("{copied:?}"), "{value:?}");
+        }
+    }
 }

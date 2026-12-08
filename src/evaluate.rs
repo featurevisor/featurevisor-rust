@@ -16,6 +16,7 @@ use crate::types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1938,6 +1939,18 @@ fn optional_text<'a>(
     }
 }
 
+/// A comparison's `regexFlags`, which only patterns read.
+fn regex_flags<'a>(
+    object: &'a serde_json::Map<String, JsonValue>,
+    operator: &Operator,
+) -> EvaluationResult<Option<&'a str>> {
+    if matches!(operator, Operator::Matches | Operator::NotMatches) {
+        optional_text(object, "regexFlags")
+    } else {
+        Ok(None)
+    }
+}
+
 fn operator_of(object: &serde_json::Map<String, JsonValue>) -> EvaluationResult<Operator> {
     let name = text(object, "operator")?;
     Ok(Operator::known(name).unwrap_or_else(|| Operator::Unknown(name.to_string())))
@@ -1961,12 +1974,13 @@ impl Read<'_> {
     }
 }
 
-fn reader_path(value: &JsonValue) -> String {
+/// The path a reader reads, borrowed when it is text, as Core writes it.
+fn reader_path(value: &JsonValue) -> Cow<'_, str> {
     match value {
-        JsonValue::String(text) => text.clone(),
-        JsonValue::Number(number) => number.to_string(),
-        JsonValue::Bool(value) => value.to_string(),
-        _ => String::new(),
+        JsonValue::String(text) => Cow::Borrowed(text),
+        JsonValue::Number(number) => Cow::Owned(number.to_string()),
+        JsonValue::Bool(value) => Cow::Owned(value.to_string()),
+        _ => Cow::Borrowed(""),
     }
 }
 
@@ -2016,7 +2030,7 @@ fn read<'a>(
     };
     let (exists, value) = required_path_value(value, path)?;
     Ok(if exists {
-        Read::Value(AttributeValue::from_json(value.to_json()))
+        Read::Value(AttributeValue::from_variable(value))
     } else {
         Read::Missing
     })
@@ -2044,10 +2058,11 @@ fn compare_reads(
 /// An attribute comparison, with a literal `value` or what its `valueFrom` reads.
 fn attribute_leaf(
     object: &serde_json::Map<String, JsonValue>,
+    attribute: &JsonValue,
     options: &EvaluateOptions,
     readers: Option<&Readers>,
 ) -> EvaluationResult<bool> {
-    let attribute = text(object, "attribute")?;
+    let attribute = attribute.as_str().ok_or_else(|| malformed(object))?;
     let operator = operator_of(object)?;
     let left = context_value(&options.context, attribute);
     let result = match object.get("valueFrom") {
@@ -2055,7 +2070,7 @@ fn attribute_leaf(
             left,
             &operator,
             object.get("value"),
-            optional_text(object, "regexFlags")?,
+            regex_flags(object, &operator)?,
             &|pattern, flags| options.data.regex(pattern, flags),
         ),
         Some(from) => {
@@ -2090,7 +2105,7 @@ fn variable_leaf(
         return compare_reads(left, from, &operator, options, readers)?
             .map_err(EvaluationError::Input);
     }
-    let regex_flags = optional_text(object, "regexFlags")?;
+    let regex_flags = regex_flags(object, &operator)?;
     // A variable with no value has always compared as null with a literal, read whole.
     let value = required_variable(
         optional_text(object, "feature")?,
@@ -2100,7 +2115,7 @@ fn variable_leaf(
     .unwrap_or(VariableValue::Null);
     let path = object.get("path").filter(|path| !path.is_null());
     let (exists, value) = required_path_value(value, path)?;
-    let left = exists.then(|| AttributeValue::from_json(value.to_json()));
+    let left = exists.then(|| AttributeValue::from_variable(value));
     value_is_matched(
         left.as_ref(),
         &operator,
@@ -2269,8 +2284,8 @@ pub(crate) fn unified_conditions(
         _ => return Ok(false),
     };
     // After the unknown check nothing sits beside an attribute, so it is tested first.
-    if object.contains_key("attribute") {
-        return attribute_leaf(object, options, readers);
+    if let Some(attribute) = object.get("attribute") {
+        return attribute_leaf(object, attribute, options, readers);
     }
     if crate::normalize::invalid(value) {
         return Err(EvaluationError::InvalidSelector);
