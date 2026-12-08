@@ -52,3 +52,31 @@ pub(crate) fn get_bucket_key(
 
     Ok(parts.join("."))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Keys of every length remainder and script, hashed as their UTF-8 bytes.
+    #[test]
+    fn portable_keys_hash_and_bucket_as_the_contract_pins_them() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../conformance/sdk-v3.json")).unwrap();
+        assert_eq!(fixture["version"], 16);
+        let cases = fixture["bucketedNumbers"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let key = case["bucketKey"].as_str().unwrap();
+            assert_eq!(
+                u64::from(murmur_hash_v3(key, 1)),
+                case["hash"].as_u64().unwrap(),
+                "hash of {key:?}"
+            );
+            assert_eq!(
+                u64::from(get_bucketed_number(key)),
+                case["bucketedNumber"].as_u64().unwrap(),
+                "bucketed number of {key:?}"
+            );
+        }
+    }
+}

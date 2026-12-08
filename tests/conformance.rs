@@ -1,7 +1,7 @@
 use featurevisor::{
-    create_featurevisor, AttributeValue, ConfigureBucketValueOptions, Context, DatafileInput,
-    Diagnostic, EventDetails, EventName, FeaturevisorModule, FeaturevisorOptions, LogLevel,
-    ModuleApi, StickyFeatures, StickyVariables, VariableValue,
+    create_featurevisor, AttributeValue, ConfigureBucketKeyOptions, ConfigureBucketValueOptions,
+    Context, DatafileInput, Diagnostic, EventDetails, EventName, FeaturevisorModule,
+    FeaturevisorOptions, LogLevel, ModuleApi, StickyFeatures, StickyVariables, VariableValue,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,15 @@ struct FixedBucket(u32);
 impl FeaturevisorModule for FixedBucket {
     fn bucket_value(&self, _options: ConfigureBucketValueOptions) -> u32 {
         self.0
+    }
+}
+
+/// Gives every evaluation the same bucket key, so a fixture's key is bucketed exactly as written.
+struct FixedBucketKey(String);
+
+impl FeaturevisorModule for FixedBucketKey {
+    fn bucket_key(&self, _options: ConfigureBucketKeyOptions) -> String {
+        self.0.clone()
     }
 }
 
@@ -66,7 +75,7 @@ fn condition_feature(condition: Value) -> featurevisor::DatafileContent {
 #[test]
 fn fixture_version_and_every_section_are_present() {
     let fixture: Value = serde_json::from_str(include_str!("../conformance/sdk-v3.json")).unwrap();
-    assert_eq!(fixture["version"], 15);
+    assert_eq!(fixture["version"], 16);
     for section in [
         "bucketing",
         "regularExpressions",
@@ -84,6 +93,7 @@ fn fixture_version_and_every_section_are_present() {
         "defaults",
         "diagnosticCase",
         "nativeContexts",
+        "bucketedNumbers",
     ] {
         assert!(
             fixture.get(section).is_some(),
@@ -815,6 +825,31 @@ fn fixture_bucketing_numbers_regex_and_typed_values_are_executed() {
         assert_eq!(
             f.get_variation("feature", None, None).as_deref(),
             Some(expected.as_str().unwrap())
+        );
+    }
+    // The hash itself is checked beside the bucketer. Here the public evaluation buckets each key.
+    let keys = fixture["bucketedNumbers"].as_array().unwrap();
+    assert_eq!(keys.len(), 18);
+    for item in keys {
+        let key = item["bucketKey"].as_str().unwrap();
+        let datafile = datafile(
+            json!({}),
+            json!({ "feature": { "bucketBy": "userId", "traffic": [{ "key": "rule", "segments": "*", "percentage": 100000, "enabled": true }] } }),
+        );
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Content(datafile)),
+            ..Default::default()
+        });
+        f.add_module(Arc::new(FixedBucketKey(key.to_string())));
+        let context: Context = [("userId".to_string(), AttributeValue::from("user-1"))]
+            .into_iter()
+            .collect();
+        let evaluation = f.evaluate_flag("feature", Some(&context));
+        assert_eq!(evaluation.bucket_key.as_deref(), Some(key));
+        assert_eq!(
+            evaluation.bucket_value.map(u64::from),
+            item["bucketedNumber"].as_u64(),
+            "bucketed number of {key:?}"
         );
     }
     for item in fixture["numericBucketKeys"].as_array().unwrap() {
