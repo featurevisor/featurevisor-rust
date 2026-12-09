@@ -65,7 +65,7 @@ The Featurevisor Rust SDK evaluates flags, variations and variables in Rust appl
 
 ```toml
 [dependencies]
-featurevisor = "3.0"
+featurevisor = "3.1"
 ```
 
 The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --precise 0.1.26` if dependency resolution selects a `psm` release that needs a newer compiler. Upgrading an existing application? Follow the [Rust migration guide](https://featurevisor.com/docs/migrations/v4/rust/).
@@ -73,7 +73,7 @@ The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --p
 The [CLI](#cli-usage) is behind the `cli` feature:
 
 ```toml
-featurevisor = { version = "3.0", features = ["cli"] }
+featurevisor = { version = "3.1", features = ["cli"] }
 ```
 
 ## Create an instance
@@ -493,13 +493,21 @@ let f = create_featurevisor(FeaturevisorOptions {
 f.set_log_level(LogLevel::Debug);
 ```
 
+The Rust SDK does not report `condition_read_missing`, the optional `Debug` diagnostic for a comparison that [reads its other side](https://featurevisor.com/docs/conditions/#compare-with-another-value) and finds nothing on one side.
+
 Every diagnostic has a `level`, a `code`, a `message` and a `details` object. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `details`. The module, module name and original error say where an error came from, when known.
 
 ### Evaluation errors
 
 `conditions_parse_error` is an `Error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `set_datafile` for v3 datafiles. Its `details` contain `conditions` with the raw string, `entityType` and `entityKey`.
 
+Replacing an entity, either in a full replacement or a partial merge, allows its diagnostic to fire again. Retained entities do not repeat it.
+
 The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `set_datafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `conditions_unmet`.
+
+`condition_unsupported` is a `Warn` diagnostic for conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know. Its `details` contain `entityType`, `entityKey`, `construct`, naming what the SDK did not know, and the datafile's `featurevisorVersion`. It fires once per definition and datafile, and a package's conditions, such as a schema's, report it too. The whole conditions block that holds the construct evaluates to `false`, even under `not`, as a parse failure does. Upgrade the SDK, or keep the construct out of the datafile with [`engines`](https://featurevisor.com/docs/targets/#applications-on-older-sdks) on its target.
+
+A comparison of a kind the SDK knows but written wrongly, such as one with no `operator`, an `operator` that is not text, or a feature leaf whose `enabled` is not `true` or `false`, never stops a datafile loading. It does not match and does not fail the evaluation, so the next rule is tried, and `not` around it matches. A negative number or a fraction in a variable's path finds nothing. The one exception is a variable's path that was not compiled, such as `"path": "a.b"`, which fails the evaluation that reaches it with reason `error`, even under `not`. No build writes these, and lint refuses them.
 
 Regular expression conditions use the `regex` crate, which supports Featurevisor's portable subset. Lookaround and backreferences cannot run there, so they report `condition_match_error` rather than match. Lint your project before shipping its datafiles.
 
@@ -646,7 +654,7 @@ f.remove_module("audit");
 A package, such as [schemas](#schemas), reads the datafile through the `ModuleApi` `setup` receives:
 
 - `get_entry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, and `get_entry_keys(section)` lists a section's keys.
-- `match_conditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions` readers answer leaves only the package knows, such as `input`.
+- `match_conditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions` readers answer leaves only the package knows, such as `input`. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{"input": "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`. Conditions given as JSON text, as Core writes them, are parsed and checked once per text, up to 1,000 texts per datafile, after which the cache starts over. Conditions given as a JSON object or array are checked on each call.
 - `evaluate(&PackageEvaluationRequest::new(kind, key).with_context(context), |scope| ...)` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `EvaluateOptions::entry()` naming the entry, and the conditions the closure answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session.
 
 Feature and variable leaves reach modules as dependencies, whose `dependency_of` has `EvaluationType::Entry` and names the package's entry in `entry`. `ModuleApi` can be cloned and kept, and `has_module(name)` on the instance says whether a module of that name is registered.
@@ -663,8 +671,8 @@ They are a separate crate, released with the same version as the SDK:
 
 ```toml
 [dependencies]
-featurevisor = "3.0"
-featurevisor-schemas = "3.0"
+featurevisor = "3.1"
+featurevisor-schemas = "3.1"
 ```
 
 Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
@@ -945,8 +953,8 @@ The provider supports the official OpenFeature Rust SDK 0.3.0 and requires Rust 
 
 ```toml
 [dependencies]
-featurevisor = "3.0"
-featurevisor-openfeature = "3.0"
+featurevisor = "3.1"
+featurevisor-openfeature = "3.1"
 open-feature = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -1127,6 +1135,13 @@ The repository publishes two crates with the same version:
 To release, update both versions, run the checks, merge the change, and tag the matching version. The release workflow publishes the base crate first and the provider second so the provider's exact Featurevisor dependency is available on crates.io.
 
 Cargo can only package the provider after that exact base crate version is visible on crates.io. Pull request checks therefore build, test, lint, and document the provider. The tagged release performs the final provider package inspection after publishing the base crate.
+
+### Release notes for 3.1.0
+
+- `PlainCondition` and `VariableCondition` gained a public field, `value_from`, which holds a comparison's `valueFrom` as the datafile writes it. Code that builds either with a struct literal needs `value_from: None` added. This breaks such code in a minor release, on purpose.
+- Conditions the SDK does not know, such as an operator from a newer release, now fail closed and report `condition_unsupported`, where before an unknown key was ignored. `Operator` was already `#[non_exhaustive]`, and no public enum gained a variant.
+- A known comparison written wrongly, such as one with no `operator` or an `operator` that is not text, does not match, and `not` around it matches, as attribute comparisons already answered. It never fails the evaluation, where a variable comparison failed with reason `error` before. Feature leaves changed too: `"enabled": "yes"` read as `true` and `"variation": 5` was ignored, and both now do not match. A negative number or a fraction in a variable's path finds nothing, where it failed with reason `error` before.
+- Two of a package's reads compared through `valueFrom`, such as two inputs, now compare as JavaScript compares them whatever their shapes. `notIn` with text on the other side and `notIncludes` between two lists answered `true` before, and answer `false` now.
 
 ## License
 

@@ -1,17 +1,22 @@
 use crate::bucketer::{get_bucket_key, get_bucketed_number};
-use crate::conditions::{condition_is_matched, normalize_portable_regex, ConditionCache};
+use crate::conditions::{
+    normalize_portable_regex, reads_are_matched, value_is_matched, ConditionCache,
+};
 use crate::diagnostics::{Diagnostic, LogLevel};
-use crate::helpers::panic_message;
-use crate::modules::{ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule};
+use crate::helpers::{context_value, panic_message};
+use crate::modules::{
+    ConditionReader, ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule,
+};
 use crate::mutations::apply_variable_operations;
+use crate::supported::Readers;
 use crate::types::{
     Allocation, AttributeValue, Context, DatafileContent, EvaluatedFeature, Feature, Force,
-    GlobalVariable, PlainCondition, ResolvedVariableSchema, Segment, StickyFeatures,
-    StickyVariables, Traffic, VariableCondition, VariableOverride, VariableOverrideStep,
-    VariableValue, Variation,
+    GlobalVariable, Operator, ResolvedVariableSchema, StickyFeatures, StickyVariables, Traffic,
+    VariableOverride, VariableOverrideStep, VariableValue, Variation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -137,7 +142,8 @@ pub struct Evaluation {
     pub(crate) shared_composition_value: Option<Arc<VariableValue>>,
 }
 
-pub(crate) type SegmentSource = Arc<dyn Fn(&str) -> Option<Arc<Segment>> + Send + Sync>;
+pub(crate) type SegmentSource =
+    Arc<dyn Fn(&str) -> Option<Arc<crate::normalize::NormalizedSegment>> + Send + Sync>;
 
 #[derive(Clone)]
 /// Options passed through the module evaluation lifecycle.
@@ -525,6 +531,9 @@ pub(crate) enum EvaluationError {
     Input(String),
     Evaluation(String),
     InvalidSelector,
+    /// A comparison written wrongly, which the leaf that meets it answers as
+    /// not matching, so it never leaves the conditions it was found in.
+    Malformed,
 }
 
 impl std::fmt::Display for EvaluationError {
@@ -534,6 +543,7 @@ impl std::fmt::Display for EvaluationError {
                 formatter.write_str(message)
             }
             Self::InvalidSelector => formatter.write_str("Invalid conditions"),
+            Self::Malformed => formatter.write_str("Malformed condition"),
         }
     }
 }
@@ -573,6 +583,7 @@ fn error_evaluation(options: &EvaluateOptions, error: EvaluationError) -> Evalua
         | EvaluationError::Input(message)
         | EvaluationError::Evaluation(message) => message,
         EvaluationError::InvalidSelector => "Invalid selector".into(),
+        EvaluationError::Malformed => "Malformed condition".into(),
     });
     // A dependency failure fails the complete public call. Nested getters pass it
     // upwards, so only the call that started the session reports it.
@@ -1855,7 +1866,7 @@ fn variable_selector_matches(
 }
 
 fn selector_matches(value: &JsonValue, options: &EvaluateOptions) -> EvaluationResult<bool> {
-    match unified_conditions(value, options) {
+    match unified_conditions(value, options, None) {
         Err(EvaluationError::InvalidSelector) => Ok(false),
         result => result,
     }
@@ -1864,13 +1875,14 @@ fn selector_matches(value: &JsonValue, options: &EvaluateOptions) -> EvaluationR
 fn condition_children(
     values: &[JsonValue],
     options: &EvaluateOptions,
+    readers: Option<&Readers>,
     any: bool,
 ) -> EvaluationResult<bool> {
     if values.is_empty() {
         return Ok(false);
     }
     for value in values {
-        let matches = unified_conditions(value, options)?;
+        let matches = unified_conditions(value, options, readers)?;
         if matches == any {
             return Ok(any);
         }
@@ -1878,7 +1890,10 @@ fn condition_children(
     Ok(!any)
 }
 
-fn attribute_only(value: &JsonValue) -> bool {
+/// Whether conditions read attributes only, on both sides of every comparison,
+/// which needs no dependency session. A segment works it out once, when it is
+/// normalized.
+pub(crate) fn attribute_only(value: &JsonValue) -> bool {
     if let Some(values) = value.as_array() {
         return values.iter().all(attribute_only);
     }
@@ -1886,7 +1901,10 @@ fn attribute_only(value: &JsonValue) -> bool {
         return false;
     };
     if object.contains_key("attribute") {
-        return true;
+        // A comparison whose other side reads a variable or a feature needs the session.
+        return object
+            .get("valueFrom")
+            .map_or(true, |from| from.get("attribute").is_some());
     }
     ["and", "or", "not"].iter().any(|key| {
         object
@@ -1896,113 +1914,425 @@ fn attribute_only(value: &JsonValue) -> bool {
     })
 }
 
+/// A comparison's answer. One written wrongly, such as with no operator, an
+/// operator or attribute that is not text, or a feature leaf whose `enabled` is
+/// not true or false, which lint refuses and no build writes, does not match. It
+/// never fails the evaluation, so the next rule is tried and `not` around it
+/// matches.
+fn answered(result: EvaluationResult<bool>) -> EvaluationResult<bool> {
+    match result {
+        Err(EvaluationError::Malformed) => Ok(false),
+        result => result,
+    }
+}
+
+fn text<'a>(
+    object: &'a serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> EvaluationResult<&'a str> {
+    object
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or(EvaluationError::Malformed)
+}
+
+/// An optional text field, absent when missing or null, as serde reads `Option<String>`.
+fn optional_text<'a>(
+    object: &'a serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> EvaluationResult<Option<&'a str>> {
+    match object.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(value)) => Ok(Some(value)),
+        Some(_) => Err(EvaluationError::Malformed),
+    }
+}
+
+/// A comparison's `regexFlags`, which only patterns read.
+fn regex_flags<'a>(
+    object: &'a serde_json::Map<String, JsonValue>,
+    operator: &Operator,
+) -> EvaluationResult<Option<&'a str>> {
+    if matches!(operator, Operator::Matches | Operator::NotMatches) {
+        optional_text(object, "regexFlags")
+    } else {
+        Ok(None)
+    }
+}
+
+fn operator_of(object: &serde_json::Map<String, JsonValue>) -> EvaluationResult<Operator> {
+    let name = text(object, "operator")?;
+    Ok(Operator::known(name).unwrap_or_else(|| Operator::Unknown(name.to_string())))
+}
+
+/// What one side of a comparison read: nothing, an attribute in the context, or
+/// a value read through a variable or a package's reader.
+enum Read<'a> {
+    Missing,
+    Context(&'a AttributeValue),
+    Value(AttributeValue),
+}
+
+impl Read<'_> {
+    fn get(&self) -> Option<&AttributeValue> {
+        match self {
+            Self::Missing => None,
+            Self::Context(value) => Some(value),
+            Self::Value(value) => Some(value),
+        }
+    }
+}
+
+/// The path a reader reads, borrowed when it is text, as Core writes it.
+fn reader_path(value: &JsonValue) -> Cow<'_, str> {
+    match value {
+        JsonValue::String(text) => Cow::Borrowed(text),
+        JsonValue::Number(number) => Cow::Owned(number.to_string()),
+        JsonValue::Bool(value) => Cow::Owned(value.to_string()),
+        _ => Cow::Borrowed(""),
+    }
+}
+
+/// The reader a leaf or a `valueFrom` names, found by walking a package's
+/// readers, of which there are few. The unknown check leaves one per object.
+fn reader_for<'a>(
+    object: &'a serde_json::Map<String, JsonValue>,
+    readers: Option<&'a Readers>,
+) -> Option<(&'a JsonValue, &'a ConditionReader)> {
+    readers?
+        .iter()
+        .find_map(|(name, reader)| object.get(name).map(|path| (path, reader)))
+}
+
+/// What one side of a comparison reads: an attribute from the context, a key a
+/// package's reader answers, or a global or feature's variable through the
+/// dependency session with its compiled path, missing when it has no value.
+fn read<'a>(
+    source: &serde_json::Map<String, JsonValue>,
+    options: &'a EvaluateOptions,
+    readers: Option<&Readers>,
+) -> EvaluationResult<Read<'a>> {
+    if source.contains_key("attribute") {
+        let name = text(source, "attribute")?;
+        return Ok(context_value(&options.context, name).map_or(Read::Missing, Read::Context));
+    }
+    if let Some((path, reader)) = reader_for(source, readers) {
+        return Ok(reader(&reader_path(path)).map_or(Read::Missing, |value| {
+            Read::Value(AttributeValue::from_json(value))
+        }));
+    }
+    if !source.contains_key("variable") {
+        return Ok(Read::Missing);
+    }
+    let value = required_variable(
+        optional_text(source, "feature")?,
+        text(source, "variable")?,
+        options,
+    )?;
+    let path = source.get("path").filter(|path| !path.is_null());
+    let Some(value) = value else {
+        // A variable with no value is missing, through a path too, whose shape still counts.
+        if path.is_some_and(|path| !path.is_array()) {
+            return Err(compiled_path_error());
+        }
+        return Ok(Read::Missing);
+    };
+    let (exists, value) = required_path_value(value, path)?;
+    Ok(if exists {
+        Read::Value(AttributeValue::from_variable(value))
+    } else {
+        Read::Missing
+    })
+}
+
+/// Two reads compared, the other side read only when the left side has a value,
+/// since nothing can match a missing one.
+fn compare_reads(
+    left: Read<'_>,
+    from: &JsonValue,
+    operator: &Operator,
+    options: &EvaluateOptions,
+    readers: Option<&Readers>,
+) -> EvaluationResult<Result<bool, String>> {
+    let Some(from) = from.as_object() else {
+        return Ok(Ok(false));
+    };
+    let other = match left {
+        Read::Missing => Read::Missing,
+        _ => read(from, options, readers)?,
+    };
+    Ok(reads_are_matched(left.get(), other.get(), operator))
+}
+
+/// An attribute comparison, with a literal `value` or what its `valueFrom` reads.
+fn attribute_leaf(
+    object: &serde_json::Map<String, JsonValue>,
+    attribute: &JsonValue,
+    options: &EvaluateOptions,
+    readers: Option<&Readers>,
+) -> EvaluationResult<bool> {
+    // Written wrongly, it does not match, as `answered` says.
+    let (Some(attribute), Ok(operator)) = (attribute.as_str(), operator_of(object)) else {
+        return Ok(false);
+    };
+    let left = context_value(&options.context, attribute);
+    let result = match object.get("valueFrom") {
+        None => {
+            let Ok(flags) = regex_flags(object, &operator) else {
+                return Ok(false);
+            };
+            value_is_matched(
+                left,
+                &operator,
+                object.get("value"),
+                flags,
+                &|pattern, flags| options.data.regex(pattern, flags),
+            )
+        }
+        Some(from) => {
+            let left = left.map_or(Read::Missing, Read::Context);
+            let compared = match compare_reads(left, from, &operator, options, readers) {
+                Err(EvaluationError::Malformed) => return Ok(false),
+                result => result?,
+            };
+            // Only two attributes compare without the session, and report as a literal does.
+            if from.get("attribute").is_none() {
+                return compared.map_err(EvaluationError::Input);
+            }
+            compared
+        }
+    };
+    Ok(result.unwrap_or_else(|error| {
+        let mut diagnostic =
+            Diagnostic::new(LogLevel::Warn, "condition_match_error", error.clone());
+        diagnostic.original_error = Some(error);
+        (options.report)(diagnostic);
+        false
+    }))
+}
+
+/// A global or feature's variable compared, with a literal `value` or what its
+/// `valueFrom` reads.
+fn variable_leaf(
+    object: &serde_json::Map<String, JsonValue>,
+    options: &EvaluateOptions,
+    readers: Option<&Readers>,
+) -> EvaluationResult<bool> {
+    let operator = operator_of(object)?;
+    if let Some(from) = object.get("valueFrom") {
+        let left = read(object, options, readers)?;
+        return compare_reads(left, from, &operator, options, readers)?
+            .map_err(EvaluationError::Input);
+    }
+    let regex_flags = regex_flags(object, &operator)?;
+    // A variable with no value has always compared as null with a literal, read whole.
+    let value = required_variable(
+        optional_text(object, "feature")?,
+        text(object, "variable")?,
+        options,
+    )?
+    .unwrap_or(VariableValue::Null);
+    let path = object.get("path").filter(|path| !path.is_null());
+    let (exists, value) = required_path_value(value, path)?;
+    let left = exists.then(|| AttributeValue::from_variable(value));
+    value_is_matched(
+        left.as_ref(),
+        &operator,
+        object.get("value"),
+        regex_flags,
+        &|pattern, flags| options.data.regex(pattern, flags),
+    )
+    .map_err(EvaluationError::Input)
+}
+
+fn feature_leaf(
+    object: &serde_json::Map<String, JsonValue>,
+    options: &EvaluateOptions,
+) -> EvaluationResult<bool> {
+    let enabled = match object.get("enabled") {
+        None | Some(JsonValue::Null) => true,
+        Some(JsonValue::Bool(enabled)) => *enabled,
+        Some(_) => return Err(EvaluationError::Malformed),
+    };
+    required_feature_leaf(
+        text(object, "feature")?,
+        enabled,
+        optional_text(object, "variation")?,
+        options,
+    )
+}
+
+/// A leaf a package's reader answers, compared with a literal `value`, another of
+/// the package's reads, or an attribute, a global variable or a feature's variable.
+fn reader_leaf(
+    object: &serde_json::Map<String, JsonValue>,
+    path: &JsonValue,
+    reader: &ConditionReader,
+    options: &EvaluateOptions,
+    readers: &Readers,
+) -> EvaluationResult<bool> {
+    let Some(operator) = object.get("operator").and_then(JsonValue::as_str) else {
+        return Ok(false);
+    };
+    let operator = Operator::known(operator).unwrap_or_else(|| Operator::Unknown(operator.into()));
+    let read = reader(&reader_path(path)).map(AttributeValue::from_json);
+    let regex = |pattern: &str, flags: &str| options.data.regex(pattern, flags);
+    // `value` is always a value. `valueFrom` reads the other side, such as another input.
+    let Some(from) = object.get("valueFrom") else {
+        let value = object.get("value");
+        if value.is_none() {
+            if let Some(answer) = compared_with_nothing(&operator, read.as_ref()) {
+                return Ok(answer);
+            }
+        }
+        let flags = if matches!(operator, Operator::Matches | Operator::NotMatches) {
+            object.get("regexFlags").and_then(JsonValue::as_str)
+        } else {
+            None
+        };
+        return value_is_matched(read.as_ref(), &operator, value, flags, &regex)
+            .map_err(EvaluationError::Input);
+    };
+    match from
+        .as_object()
+        .and_then(|from| reader_for(from, Some(readers)))
+    {
+        // An attribute, a variable or a feature's variable is read as any
+        // comparison reads them, with the safe rule for a missing side.
+        None => {
+            let left = read.map_or(Read::Missing, Read::Value);
+            compare_reads(left, from, &operator, options, Some(readers))?
+                .map_err(EvaluationError::Input)
+        }
+        // A pattern read from a value is one nobody reviewed, so it never runs.
+        Some(_) if matches!(operator, Operator::Matches | Operator::NotMatches) => Ok(false),
+        // Two of a package's reads compare as reads, whatever their shapes, as
+        // JavaScript compares them. A missing other side keeps the answers it
+        // has had since 4.14, with no safe rule.
+        Some((other, reader)) => {
+            let other = reader(&reader_path(other)).map(AttributeValue::from_json);
+            if other.is_none() {
+                if let Some(answer) = compared_with_nothing(&operator, read.as_ref()) {
+                    return Ok(answer);
+                }
+            }
+            value_is_matched(read.as_ref(), &operator, other.as_ref(), None, &regex)
+                .map_err(EvaluationError::Input)
+        }
+    }
+}
+
+/// Without a value to compare, JavaScript compares with undefined, which only
+/// an absent read equals.
+fn compared_with_nothing(operator: &Operator, read: Option<&AttributeValue>) -> Option<bool> {
+    match operator {
+        Operator::Equals => Some(read.is_none()),
+        Operator::NotEquals => Some(read.is_some()),
+        _ => None,
+    }
+}
+
+fn segment_matches(key: &str, options: &EvaluateOptions) -> EvaluationResult<bool> {
+    if key == "*" {
+        return Ok(true);
+    }
+    let segment = if let Some(read) = &options.segment_source {
+        read(key)
+    } else {
+        crate::normalize::segments(
+            &options.data.condition_cache.entities,
+            &options.data.datafile,
+            key,
+            options.report.as_ref(),
+        )
+    };
+    let Some(segment) = segment else {
+        return Ok(false);
+    };
+    // A segment's conditions passed the unknown check without a package's
+    // readers, so no reader leaf is left in them.
+    let conditions = &segment.segment.conditions;
+    if segment.attribute_only {
+        return unified_conditions(conditions, options, None);
+    }
+    {
+        let mut segments = options
+            .session
+            .segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !segments.insert(key.to_string()) {
+            return Err(EvaluationError::Dependency(
+                "Circular variable requirement".into(),
+            ));
+        }
+        if segments.len() + options.session.depth.load(Ordering::Relaxed) > 257 {
+            segments.remove(key);
+            return Err(EvaluationError::Dependency(
+                "Evaluation dependency depth exceeded".into(),
+            ));
+        }
+    }
+    struct SegmentGuard(Arc<EvaluationSession>, String);
+    impl Drop for SegmentGuard {
+        fn drop(&mut self) {
+            self.0
+                .segments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.1);
+        }
+    }
+    let _guard = SegmentGuard(Arc::clone(&options.session), key.to_string());
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        unified_conditions(conditions, options, None)
+    })
+}
+
+/// The one engine for every selector: a flag's, a variable's and a package's.
+/// `readers` answer leaves only a package knows, such as `input`, and are given
+/// only to the package's own conditions, never to what they evaluate.
 pub(crate) fn unified_conditions(
     value: &JsonValue,
     options: &EvaluateOptions,
+    readers: Option<&Readers>,
 ) -> EvaluationResult<bool> {
+    let object = match value {
+        JsonValue::Object(object) => object,
+        JsonValue::String(key) => return segment_matches(key, options),
+        JsonValue::Array(values) => return condition_children(values, options, readers, false),
+        _ => return Ok(false),
+    };
+    // After the unknown check nothing sits beside an attribute, so it is tested first.
+    if let Some(attribute) = object.get("attribute") {
+        return attribute_leaf(object, attribute, options, readers);
+    }
     if crate::normalize::invalid(value) {
         return Err(EvaluationError::InvalidSelector);
     }
-    if let Some(key) = value.as_str() {
-        if key == "*" {
-            return Ok(true);
-        }
-        let segment = if let Some(read) = &options.segment_source {
-            read(key)
-        } else {
-            crate::normalize::segments(
-                &options.data.condition_cache.entities,
-                &options.data.datafile,
-                key,
-                options.report.as_ref(),
-            )
-        };
-        let Some(segment) = segment else {
-            return Ok(false);
-        };
-        if attribute_only(&segment.conditions) {
-            return unified_conditions(&segment.conditions, options);
-        }
-        {
-            let mut segments = options
-                .session
-                .segments
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !segments.insert(key.to_string()) {
-                return Err(EvaluationError::Dependency(
-                    "Circular variable requirement".into(),
-                ));
-            }
-            if segments.len() + options.session.depth.load(Ordering::Relaxed) > 257 {
-                segments.remove(key);
-                return Err(EvaluationError::Dependency(
-                    "Evaluation dependency depth exceeded".into(),
-                ));
-            }
-        }
-        struct SegmentGuard(Arc<EvaluationSession>, String);
-        impl Drop for SegmentGuard {
-            fn drop(&mut self) {
-                self.0
-                    .segments
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.1);
-            }
-        }
-        let _guard = SegmentGuard(Arc::clone(&options.session), key.to_string());
-        return stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            unified_conditions(&segment.conditions, options)
-        });
-    }
-    if let Some(values) = value.as_array() {
-        return condition_children(values, options, false);
-    }
-    let Some(object) = value.as_object() else {
-        return Ok(false);
-    };
     for group in ["and", "or", "not"] {
         if let Some(values) = object.get(group) {
             let Some(values) = values.as_array().filter(|v| !v.is_empty()) else {
                 return Ok(false);
             };
-            let result = condition_children(values, options, group == "or")?;
+            let result = condition_children(values, options, readers, group == "or")?;
             return Ok(if group == "not" { !result } else { result });
         }
     }
     // Feature variable leaves must be dispatched before feature flag leaves.
     if object.contains_key("variable") {
-        let required = serde_json::from_value::<VariableCondition>(value.clone())
-            .map_err(|error| EvaluationError::Input(error.to_string()))?;
-        return required_variable_is_matched(&required, options);
+        return answered(variable_leaf(object, options, readers));
     }
-    if let Some(feature) = object.get("feature").and_then(JsonValue::as_str) {
-        return required_feature_leaf(
-            feature,
-            object
-                .get("enabled")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(true),
-            object.get("variation").and_then(JsonValue::as_str),
-            options,
-        );
+    if object.contains_key("feature") {
+        return answered(feature_leaf(object, options));
     }
-    let Ok(condition) = PlainCondition::deserialize(value) else {
-        return Ok(false);
-    };
-    Ok(
-        condition_is_matched(&condition, &options.context, &|pattern, flags| {
-            options.data.regex(pattern, flags)
-        })
-        .unwrap_or_else(|error| {
-            let mut diagnostic =
-                Diagnostic::new(LogLevel::Warn, "condition_match_error", error.clone());
-            diagnostic.original_error = Some(error);
-            (options.report)(diagnostic);
-            false
-        }),
-    )
+    // A leaf only a package knows, such as `input`, is read through the package's reader.
+    if let Some(readers) = readers {
+        if let Some((path, reader)) = reader_for(object, Some(readers)) {
+            return answered(reader_leaf(object, path, reader, options, readers));
+        }
+    }
+    Ok(false)
 }
 
 fn composed_value(
@@ -2275,23 +2605,26 @@ fn required_feature_leaf(
     }) == Some(expected))
 }
 
-fn required_variable_value(
-    required: &VariableCondition,
+/// A variable a comparison reads, through its getter as a dependency, `None`
+/// when it has no value, such as a disabled feature's without `disabledValue`.
+fn required_variable(
+    feature: Option<&str>,
+    variable: &str,
     options: &EvaluateOptions,
-) -> EvaluationResult<VariableValue> {
+) -> EvaluationResult<Option<VariableValue>> {
     let clean = clean_requirement_options(options);
     let evaluation = evaluate_with_modules(EvaluateOptions {
-        global_variable: required.feature.is_none(),
+        global_variable: feature.is_none(),
         evaluation_type: EvaluationType::Variable,
-        feature_key: required.feature.clone().unwrap_or_default(),
-        variable_key: Some(required.variable.clone()),
+        feature_key: feature.unwrap_or_default().to_string(),
+        variable_key: Some(variable.to_string()),
         ..clean
     });
     dependency_result(&evaluation)?;
-    Ok(
-        normalized_variable_value(&evaluation, options.report.as_ref())
-            .unwrap_or(VariableValue::Null),
-    )
+    Ok(normalized_variable_value(
+        &evaluation,
+        options.report.as_ref(),
+    ))
 }
 
 pub(crate) fn normalized_variable_value(
@@ -2354,6 +2687,10 @@ fn normalize_owned_variable(
     Some(value)
 }
 
+fn compiled_path_error() -> EvaluationError {
+    EvaluationError::Input("Variable requirement path must be compiled".into())
+}
+
 fn required_path_value(
     mut value: VariableValue,
     path: Option<&JsonValue>,
@@ -2361,9 +2698,7 @@ fn required_path_value(
     let Some(path) = path else {
         return Ok((true, value));
     };
-    let values = path.as_array().ok_or_else(|| {
-        EvaluationError::Input("Variable requirement path must be compiled".into())
-    })?;
+    let values = path.as_array().ok_or_else(compiled_path_error)?;
     for part in values {
         if let Some(key) = part.as_str() {
             if ["__proto__", "prototype", "constructor"].contains(&key) {
@@ -2394,10 +2729,9 @@ fn required_path_value(
             }
             continue;
         }
+        // Any other part, such as a negative number or a fraction, finds nothing.
         let Some(index) = mutation_index(part) else {
-            return Err(EvaluationError::Input(
-                "Variable requirement path must be compiled".into(),
-            ));
+            return Ok((false, VariableValue::Null));
         };
         let VariableValue::Array(mut values) = value else {
             return Ok((false, VariableValue::Null));
@@ -2419,32 +2753,6 @@ fn mutation_index(value: &JsonValue) -> Option<usize> {
     }
     let value = number.as_f64()?;
     (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value as usize)
-}
-
-fn required_variable_is_matched(
-    required: &VariableCondition,
-    options: &EvaluateOptions,
-) -> EvaluationResult<bool> {
-    let value = required_variable_value(required, options)?;
-    let (exists, value) = required_path_value(value, required.path.as_ref())?;
-    let mut context = Context::new();
-    if exists {
-        context.insert(
-            "value".to_string(),
-            AttributeValue::from_json(value.to_json()),
-        );
-    }
-    condition_is_matched(
-        &PlainCondition {
-            attribute: "value".to_string(),
-            operator: required.operator.clone(),
-            value: required.value.clone(),
-            regex_flags: required.regex_flags.clone(),
-        },
-        &context,
-        &|pattern, flags| options.data.regex(pattern, flags),
-    )
-    .map_err(EvaluationError::Input)
 }
 
 fn matched_override<'a>(

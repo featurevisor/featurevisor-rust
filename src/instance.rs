@@ -339,7 +339,13 @@ impl Featurevisor {
         };
         let matcher = |conditions: &JsonValue, readers: &HashMap<String, ConditionReader>| {
             let failure = match catch_unwind(AssertUnwindSafe(|| {
-                crate::package_conditions::matches(conditions, &evaluated, readers)
+                crate::package_conditions::matches(
+                    conditions,
+                    &evaluated,
+                    readers,
+                    &request.kind,
+                    Some(&request.key),
+                )
             })) {
                 Ok(Ok(matched)) => return matched,
                 Ok(Err(error)) => error.to_string(),
@@ -400,7 +406,13 @@ impl Featurevisor {
             key: options.key.clone(),
         });
         let failure = match catch_unwind(AssertUnwindSafe(|| {
-            crate::package_conditions::matches(conditions, &evaluate_options, &options.readers)
+            crate::package_conditions::matches(
+                conditions,
+                &evaluate_options,
+                &options.readers,
+                &kind,
+                options.key.as_deref(),
+            )
         })) {
             Ok(Ok(matched)) => return matched,
             Ok(Err(error)) => error.to_string(),
@@ -671,13 +683,13 @@ impl Featurevisor {
     /// Returns a segment definition by key.
     pub fn get_segment(&self, segment_key: &str) -> Option<Segment> {
         self.read_segment(segment_key).map(|value| {
-            let mut value = (*value).clone();
+            let mut value = value.segment.clone();
             value.conditions = crate::normalize::public_conditions(&value.conditions);
             value
         })
     }
 
-    fn read_segment(&self, segment_key: &str) -> Option<Arc<Segment>> {
+    fn read_segment(&self, segment_key: &str) -> Option<Arc<crate::normalize::NormalizedSegment>> {
         let (datafile, cache) = {
             let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             (
@@ -1913,20 +1925,35 @@ fn visit_conditions(value: &JsonValue, output: &mut EntityDependencies) {
             }
         }
         JsonValue::Object(object) => {
-            if let Some(feature) = object.get("feature").and_then(JsonValue::as_str) {
-                output.features.insert(feature.to_string());
-            } else if let Some(variable) = object.get("variable").and_then(JsonValue::as_str) {
-                output.variables.insert(variable.to_string());
-            } else if !object.contains_key("attribute") {
+            if !visit_read(object, output) && !object.contains_key("attribute") {
                 for group in ["and", "or", "not"] {
                     if let Some(value) = object.get(group) {
                         visit_conditions(value, output);
                     }
                 }
             }
+            // What a comparison reads on its other side, such as a feature's variable.
+            if let Some(from) = object.get("valueFrom").and_then(JsonValue::as_object) {
+                visit_read(from, output);
+            }
         }
         _ => {}
     }
+}
+
+/// The feature or global variable a comparison or a `valueFrom` reads, if any.
+fn visit_read(
+    object: &serde_json::Map<String, JsonValue>,
+    output: &mut EntityDependencies,
+) -> bool {
+    if let Some(feature) = object.get("feature").and_then(JsonValue::as_str) {
+        output.features.insert(feature.to_string());
+    } else if let Some(variable) = object.get("variable").and_then(JsonValue::as_str) {
+        output.variables.insert(variable.to_string());
+    } else {
+        return false;
+    }
+    true
 }
 
 fn collect_typed_selectors(
@@ -2768,5 +2795,73 @@ mod tests {
         let cache = Arc::downgrade(&f.inner.lock().unwrap().condition_cache);
         f.close();
         assert!(cache.upgrade().is_none());
+    }
+
+    #[test]
+    fn package_texts_stay_bounded_and_reports_stay_one_per_construct() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        let api = f.module_api(100, None);
+        let reader: ConditionReader = Arc::new(|_| Some(JsonValue::from("a")));
+        let options = MatchConditionsOptions {
+            kind: Some("schema".into()),
+            key: Some("signUp".into()),
+            readers: HashMap::from([("input".to_string(), reader)]),
+        };
+        let reported = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&reported);
+        let _unsubscribe = (api.on_diagnostic)(
+            Arc::new(move |diagnostic: &Diagnostic| {
+                if diagnostic.code == "condition_unsupported" {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            LogLevel::Warn,
+        );
+        for index in 0..1500 {
+            // Text a package makes up at run time, each with the same unknown operator.
+            let known = serde_json::json!({"input": "x", "operator": "notEquals", "value": index});
+            let unknown = serde_json::json!({"input": "x", "operator": "sameAs", "value": index});
+            for _ in 0..2 {
+                assert!(api.match_conditions(
+                    &JsonValue::String(known.to_string()),
+                    None,
+                    &options
+                ));
+                assert!(!api.match_conditions(
+                    &JsonValue::String(unknown.to_string()),
+                    None,
+                    &options
+                ));
+            }
+        }
+        let cache = Arc::clone(&f.inner.lock().unwrap().condition_cache);
+        // The texts started over at their bound, and the construct still reported once.
+        let (texts, reports) = cache.package.sizes();
+        assert!(texts > 0 && texts <= 1000, "{texts}");
+        assert_eq!(reports, 1);
+        assert_eq!(reported.load(Ordering::SeqCst), 1);
+        // Entries a package makes up at run time report each, and the reports kept
+        // start over at their bound: 999 entries fill it, and the 1,000th clears it.
+        let unknown = JsonValue::String(
+            serde_json::json!({"input": "x", "operator": "sameAs", "value": 1}).to_string(),
+        );
+        for index in 0..1100 {
+            let entry = MatchConditionsOptions {
+                key: Some(format!("entry{index}")),
+                ..options.clone()
+            };
+            assert!(!api.match_conditions(&unknown, None, &entry));
+            assert!(!api.match_conditions(&unknown, None, &entry));
+        }
+        assert_eq!(cache.package.sizes().1, 101);
+        // Every entry reported once, none on every call, past the bound too.
+        assert_eq!(reported.load(Ordering::SeqCst), 1 + 1100);
+        // The first entry's report went when they started over, so it reports
+        // once more, and then no more until they start over again.
+        for _ in 0..3 {
+            assert!(!api.match_conditions(&unknown, None, &options));
+        }
+        assert_eq!(reported.load(Ordering::SeqCst), 1 + 1100 + 1);
+        assert_eq!(cache.package.sizes().1, 102);
     }
 }

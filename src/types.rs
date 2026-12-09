@@ -121,13 +121,11 @@ impl Serialize for Operator {
     }
 }
 
-impl<'de> Deserialize<'de> for Operator {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Ok(match value.as_str() {
+impl Operator {
+    /// The operator a name in a datafile means, or `None` for a name this SDK
+    /// does not know, without allocating.
+    pub(crate) fn known(name: &str) -> Option<Self> {
+        Some(match name {
             "equals" => Self::Equals,
             "notEquals" => Self::NotEquals,
             "before" => Self::Before,
@@ -160,8 +158,18 @@ impl<'de> Deserialize<'de> for Operator {
             "notNull" => Self::NotNull,
             "empty" => Self::Empty,
             "notEmpty" => Self::NotEmpty,
-            _ => Self::Unknown(value),
+            _ => return None,
         })
+    }
+}
+
+impl<'de> Deserialize<'de> for Operator {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::known(&value).unwrap_or(Self::Unknown(value)))
     }
 }
 
@@ -178,6 +186,16 @@ pub struct PlainCondition {
     pub value: Option<JsonValue>,
     #[serde(rename = "regexFlags", skip_serializing_if = "Option::is_none")]
     pub regex_flags: Option<String>,
+    /// Where the other side is read instead of a literal `value`, such as
+    /// `{"attribute": "billingCountry"}`, `{"variable": "threshold"}` or
+    /// `{"feature": "freeShipping", "variable": "threshold"}`, as the datafile writes it.
+    #[serde(
+        default,
+        rename = "valueFrom",
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value_from: Option<JsonValue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -322,6 +340,27 @@ impl AttributeValue {
                     .collect(),
             ),
             Self::Null => JsonValue::Null,
+        }
+    }
+
+    /// A variable's value as a comparison reads it, moved rather than copied
+    /// through JSON, with the same answer: a number JSON cannot hold reads as null.
+    pub(crate) fn from_variable(value: VariableValue) -> Self {
+        match value {
+            VariableValue::String(value) => Self::String(value),
+            VariableValue::Integer(value) => Self::Integer(value),
+            VariableValue::Double(value) if value.is_finite() => Self::Double(value),
+            VariableValue::Double(_) | VariableValue::Null => Self::Null,
+            VariableValue::Boolean(value) => Self::Boolean(value),
+            VariableValue::Array(values) => {
+                Self::Array(values.into_iter().map(Self::from_variable).collect())
+            }
+            VariableValue::Object(values) => Self::Object(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, Self::from_variable(value)))
+                    .collect(),
+            ),
         }
     }
 
@@ -570,6 +609,15 @@ pub struct VariableCondition {
     pub value: Option<JsonValue>,
     #[serde(rename = "regexFlags", skip_serializing_if = "Option::is_none")]
     pub regex_flags: Option<String>,
+    /// Where the other side is read instead of a literal `value`, as on
+    /// [`PlainCondition::value_from`].
+    #[serde(
+        default,
+        rename = "valueFrom",
+        deserialize_with = "deserialize_condition_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value_from: Option<JsonValue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -829,4 +877,36 @@ pub struct EvaluatedFeature {
     pub variation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variables: Option<HashMap<String, VariableValue>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_variable_moves_into_the_attribute_a_json_copy_would_give() {
+        let nested = |value: VariableValue| {
+            VariableValue::Object(HashMap::from([(
+                "list".to_string(),
+                VariableValue::Array(vec![value, VariableValue::Null]),
+            )]))
+        };
+        for value in [
+            VariableValue::String("nl".into()),
+            VariableValue::Integer(9_007_199_254_740_993),
+            VariableValue::Double(5.0),
+            VariableValue::Double(-0.0),
+            VariableValue::Double(0.1),
+            VariableValue::Double(f64::NAN),
+            VariableValue::Double(f64::INFINITY),
+            VariableValue::Boolean(false),
+            VariableValue::Null,
+            nested(VariableValue::Double(f64::NEG_INFINITY)),
+            nested(VariableValue::Integer(-3)),
+        ] {
+            let copied = AttributeValue::from_json(value.to_json());
+            let moved = AttributeValue::from_variable(value.clone());
+            assert_eq!(format!("{moved:?}"), format!("{copied:?}"), "{value:?}");
+        }
+    }
 }

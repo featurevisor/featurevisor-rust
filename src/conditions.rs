@@ -1,10 +1,11 @@
 use crate::compare_versions::compare_versions;
 #[cfg(test)]
 use crate::diagnostics::{Diagnostic, LogLevel};
-use crate::helpers::context_value;
 #[cfg(test)]
-use crate::types::Condition;
-use crate::types::{AttributeValue, Context, Operator};
+use crate::helpers::context_value;
+use crate::types::{AttributeValue, Operator};
+#[cfg(test)]
+use crate::types::{Condition, Context};
 use chrono::{DateTime, Datelike, FixedOffset, Timelike};
 use regex::Regex;
 #[cfg(test)]
@@ -26,10 +27,10 @@ pub(crate) struct ConditionCache {
     #[cfg(test)]
     parsed: RwLock<HashMap<String, Arc<Result<Condition, String>>>>,
     pub(crate) entities: Mutex<crate::normalize::EntityCache>,
-    /// A package's conditions as Core writes them, JSON text, parsed once per
-    /// text for the datafile this cache belongs to.
-    pub(crate) package:
-        std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<JsonValue>>>,
+    /// A package's conditions as Core writes them, JSON text, parsed and checked
+    /// once per text for the datafile this cache belongs to, and the constructs
+    /// it reported.
+    pub(crate) package: crate::package_conditions::PackageCache,
 }
 
 impl ConditionCache {
@@ -47,7 +48,7 @@ impl ConditionCache {
             #[cfg(test)]
             parsed: RwLock::default(),
             entities: Mutex::new(entities),
-            package: std::sync::RwLock::default(),
+            package: Default::default(),
         }
     }
     #[cfg(test)]
@@ -286,17 +287,132 @@ fn js_equals(left: &AttributeValue, right: &JsonValue) -> bool {
     }
 }
 
-fn json_string(value: &JsonValue) -> Option<&str> {
-    value.as_str()
+/// The other side of a comparison: a literal `value` as the datafile writes it,
+/// or what a `valueFrom` read. Both compare through one operator table.
+pub(crate) trait Operand: Sized {
+    /// A literal keeps the answers comparisons with one gave before `valueFrom`,
+    /// where a read answers as JavaScript does. They differ only for a literal
+    /// lint refuses: `notIn` with a value that is not a list, and `includes` or
+    /// `notIncludes` with a list or an object.
+    const LITERAL: bool;
+    fn text(&self) -> Option<&str>;
+    fn number(&self) -> Option<f64>;
+    fn list(&self) -> Option<&[Self]>;
+    /// Null, text, a number or a boolean, which membership compares.
+    fn scalar(&self) -> bool;
+    fn date(&self) -> Option<DateTime<FixedOffset>>;
+    /// Strict equality with what the left side read.
+    fn equals(&self, left: &AttributeValue) -> bool;
 }
 
+impl Operand for JsonValue {
+    const LITERAL: bool = true;
+
+    fn text(&self) -> Option<&str> {
+        self.as_str()
+    }
+
+    fn number(&self) -> Option<f64> {
+        self.as_f64()
+    }
+
+    fn list(&self) -> Option<&[Self]> {
+        self.as_array().map(Vec::as_slice)
+    }
+
+    fn scalar(&self) -> bool {
+        !self.is_array() && !self.is_object()
+    }
+
+    fn date(&self) -> Option<DateTime<FixedOffset>> {
+        self.as_str().and_then(parse_date)
+    }
+
+    fn equals(&self, left: &AttributeValue) -> bool {
+        js_equals(left, self)
+    }
+}
+
+impl Operand for AttributeValue {
+    const LITERAL: bool = false;
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn number(&self) -> Option<f64> {
+        match self {
+            Self::Integer(value) => Some(*value as f64),
+            Self::Double(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn list(&self) -> Option<&[Self]> {
+        match self {
+            Self::Array(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    fn scalar(&self) -> bool {
+        matches!(
+            self,
+            Self::String(_) | Self::Integer(_) | Self::Double(_) | Self::Boolean(_) | Self::Null
+        )
+    }
+
+    fn date(&self) -> Option<DateTime<FixedOffset>> {
+        match self {
+            Self::Date(date) => normalized_date(*date),
+            Self::String(value) => parse_date(value),
+            _ => None,
+        }
+    }
+
+    fn equals(&self, left: &AttributeValue) -> bool {
+        match (left, self) {
+            // Numbers compare as doubles, as JavaScript reads them.
+            (
+                AttributeValue::Integer(_) | AttributeValue::Double(_),
+                Self::Integer(_) | Self::Double(_),
+            ) => left.number() == self.number(),
+            (AttributeValue::String(left), Self::String(right)) => left == right,
+            (AttributeValue::Boolean(left), Self::Boolean(right)) => left == right,
+            (AttributeValue::Null, Self::Null) => true,
+            // Dates, lists and objects compare by reference in JavaScript, so two reads never do.
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn condition_is_matched(
     condition: &crate::types::PlainCondition,
     context: &Context,
     get_regex: &RegexGetter<'_>,
 ) -> Result<bool, String> {
-    let context_value = context_value(context, &condition.attribute);
-    let operator = &condition.operator;
+    value_is_matched(
+        context_value(context, &condition.attribute),
+        &condition.operator,
+        condition.value.as_ref(),
+        condition.regex_flags.as_deref(),
+        get_regex,
+    )
+}
+
+/// Compares what a comparison's left side read, `None` when it read nothing,
+/// with its other side, `None` when it has no `value`.
+pub(crate) fn value_is_matched<R: Operand>(
+    context_value: Option<&AttributeValue>,
+    operator: &Operator,
+    value: Option<&R>,
+    regex_flags: Option<&str>,
+    get_regex: &RegexGetter<'_>,
+) -> Result<bool, String> {
     if matches!(operator, Operator::Empty | Operator::NotEmpty) {
         let is_empty = match context_value {
             Some(AttributeValue::String(value)) => Some(value.is_empty()),
@@ -310,7 +426,7 @@ pub(crate) fn condition_is_matched(
             _ => false,
         });
     }
-    if condition.value.is_none() {
+    let Some(value) = value else {
         return Ok(match operator {
             Operator::Exists => context_value.is_some(),
             Operator::NotExists => context_value.is_none(),
@@ -320,22 +436,18 @@ pub(crate) fn condition_is_matched(
             }
             _ => false,
         });
-    }
-    let Some(value) = condition.value.as_ref() else {
-        return Ok(false);
     };
 
     let result = match operator {
-        Operator::Equals => context_value.map(|v| js_equals(v, value)).unwrap_or(false),
-        Operator::NotEquals => context_value.map(|v| !js_equals(v, value)).unwrap_or(true),
+        Operator::Equals => context_value.map(|v| value.equals(v)).unwrap_or(false),
+        Operator::NotEquals => context_value.map(|v| !value.equals(v)).unwrap_or(true),
         Operator::Before | Operator::After => {
             let left = context_value.and_then(|v| match v {
                 AttributeValue::Date(date) => normalized_date(*date),
                 AttributeValue::String(value) => parse_date(value),
                 _ => None,
             });
-            let right = json_string(value).and_then(parse_date);
-            match (left, right) {
+            match (left, value.date()) {
                 (Some(left), Some(right)) => {
                     if matches!(*operator, Operator::Before) {
                         left < right
@@ -359,10 +471,11 @@ pub(crate) fn condition_is_matched(
             ) {
                 return Ok(false);
             }
-            let matches = value
-                .as_array()
-                .map(|values| values.iter().any(|item| js_equals(context_value, item)))
-                .unwrap_or(false);
+            let matches = match value.list() {
+                Some(values) => values.iter().any(|item| item.equals(context_value)),
+                None if R::LITERAL => false,
+                None => return Ok(false),
+            };
             if matches!(*operator, Operator::In) {
                 matches
             } else {
@@ -381,7 +494,7 @@ pub(crate) fn condition_is_matched(
         | Operator::SemverGreaterThanOrEquals
         | Operator::SemverLessThan
         | Operator::SemverLessThanOrEquals => {
-            let (left, right) = match (context_value, value.as_str()) {
+            let (left, right) = match (context_value, value.text()) {
                 (Some(AttributeValue::String(left)), Some(right)) => (left, right),
                 _ => return Ok(false),
             };
@@ -391,7 +504,7 @@ pub(crate) fn condition_is_matched(
                 Operator::StartsWith => left.starts_with(right),
                 Operator::EndsWith => left.ends_with(right),
                 Operator::Matches | Operator::NotMatches => {
-                    let regex = get_regex(right, condition.regex_flags.as_deref().unwrap_or(""))?;
+                    let regex = get_regex(right, regex_flags.unwrap_or(""))?;
                     let matches = regex.is_match(left);
                     if matches!(*operator, Operator::Matches) {
                         matches
@@ -423,7 +536,7 @@ pub(crate) fn condition_is_matched(
         | Operator::GreaterThanOrEquals
         | Operator::LessThan
         | Operator::LessThanOrEquals => {
-            let (left, right) = match (context_value, value.as_f64()) {
+            let (left, right) = match (context_value, value.number()) {
                 (Some(AttributeValue::Integer(left)), Some(right)) => (*left as f64, right),
                 (Some(AttributeValue::Double(left)), Some(right)) => (*left, right),
                 _ => return Ok(false),
@@ -447,7 +560,10 @@ pub(crate) fn condition_is_matched(
             let Some(AttributeValue::Array(values)) = context_value else {
                 return Ok(false);
             };
-            let matches = values.iter().any(|item| js_equals(item, value));
+            if !R::LITERAL && !value.scalar() {
+                return Ok(false);
+            }
+            let matches = values.iter().any(|item| value.equals(item));
             if matches!(*operator, Operator::Includes) {
                 matches
             } else {
@@ -456,19 +572,16 @@ pub(crate) fn condition_is_matched(
         }
         Operator::IncludesAny | Operator::NotIncludesAny => {
             let (Some(AttributeValue::Array(actual)), Some(candidates)) =
-                (context_value, value.as_array())
+                (context_value, value.list())
             else {
                 return Ok(false);
             };
-            if candidates
-                .iter()
-                .any(|item| item.is_array() || item.is_object())
-            {
+            if !candidates.iter().all(Operand::scalar) {
                 return Ok(false);
             }
             let found = candidates
                 .iter()
-                .any(|candidate| actual.iter().any(|item| js_equals(item, candidate)));
+                .any(|candidate| actual.iter().any(|item| candidate.equals(item)));
             if matches!(operator, Operator::IncludesAny) {
                 found
             } else {
@@ -478,6 +591,49 @@ pub(crate) fn condition_is_matched(
         Operator::Unknown(_) => false,
     };
     Ok(result)
+}
+
+/// Compares two reads, the left side and what `valueFrom` read, with one safe
+/// rule for a missing side: nothing matches a missing left side, and with only
+/// the other side missing each negative operator matches, as the complement of
+/// its positive one. Patterns never read their pattern, and operators that take
+/// no value never compare with a read.
+pub(crate) fn reads_are_matched(
+    left: Option<&AttributeValue>,
+    other: Option<&AttributeValue>,
+    operator: &Operator,
+) -> Result<bool, String> {
+    let Some(left) = left else {
+        return Ok(false);
+    };
+    if matches!(
+        operator,
+        Operator::Matches
+            | Operator::NotMatches
+            | Operator::Exists
+            | Operator::NotExists
+            | Operator::IsNull
+            | Operator::NotNull
+            | Operator::Empty
+            | Operator::NotEmpty
+    ) {
+        return Ok(false);
+    }
+    let Some(other) = other else {
+        return Ok(matches!(
+            operator,
+            Operator::NotEquals
+                | Operator::NotIn
+                | Operator::NotIncludes
+                | Operator::NotIncludesAny
+                | Operator::NotContains
+                | Operator::SemverNotEquals
+        ));
+    };
+    // Patterns returned above, so no regular expression is ever asked for here.
+    value_is_matched(Some(left), operator, Some(other), None, &|_, _| {
+        Err("A pattern is never read from a value".into())
+    })
 }
 
 #[cfg(test)]
@@ -709,6 +865,75 @@ mod tests {
             ] {
                 assert!(!matches(actual, op, "2026-01-01T00:00:00Z"));
             }
+        }
+    }
+
+    #[test]
+    fn literals_keep_todays_answers_where_reads_answer_as_javascript_does() {
+        let regex = |_: &str, _: &str| unreachable!();
+        let text = AttributeValue::String("nl".into());
+        let list = AttributeValue::Array(vec![AttributeValue::String("nl".into())]);
+        // A literal lint refuses keeps the answer it had before valueFrom, which
+        // differs from JavaScript's false. A read answers as JavaScript does.
+        for (left, operator, literal, read) in [
+            (
+                &text,
+                Operator::NotIn,
+                json!("de"),
+                AttributeValue::String("de".into()),
+            ),
+            (
+                &list,
+                Operator::NotIncludes,
+                json!(["de"]),
+                AttributeValue::Array(vec![]),
+            ),
+            (
+                &list,
+                Operator::NotIncludes,
+                json!({"a": 1}),
+                AttributeValue::Object(HashMap::new()),
+            ),
+        ] {
+            let today = value_is_matched(Some(left), &operator, Some(&literal), None, &regex);
+            assert_eq!(today, Ok(true), "{operator:?} {literal}");
+            let read = value_is_matched(Some(left), &operator, Some(&read), None, &regex);
+            assert_eq!(read, Ok(false), "{operator:?} {literal}");
+        }
+        // Two reads compare numbers as doubles, and dates, lists and objects never equal.
+        let big = AttributeValue::Integer(9_007_199_254_740_993);
+        let near = AttributeValue::Integer(9_007_199_254_740_992);
+        assert_eq!(
+            reads_are_matched(Some(&big), Some(&near), &Operator::Equals),
+            Ok(true)
+        );
+        assert_eq!(
+            reads_are_matched(Some(&list), Some(&list), &Operator::Equals),
+            Ok(false)
+        );
+        // A missing side follows the safe rule, and patterns and checks of presence never read.
+        assert_eq!(
+            reads_are_matched(None, Some(&text), &Operator::NotEquals),
+            Ok(false)
+        );
+        assert_eq!(
+            reads_are_matched(Some(&text), None, &Operator::NotEquals),
+            Ok(true)
+        );
+        assert_eq!(
+            reads_are_matched(Some(&text), None, &Operator::Equals),
+            Ok(false)
+        );
+        for operator in [
+            Operator::Matches,
+            Operator::NotMatches,
+            Operator::Exists,
+            Operator::NotEmpty,
+        ] {
+            assert_eq!(
+                reads_are_matched(Some(&text), Some(&text), &operator),
+                Ok(false)
+            );
         }
     }
 
