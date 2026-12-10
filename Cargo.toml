@@ -23,7 +23,7 @@ default = []
 cli = ["dep:clap", "dep:uuid"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1.0.164", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 stacker = "0.1.24"

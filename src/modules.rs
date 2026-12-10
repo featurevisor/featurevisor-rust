@@ -2,7 +2,9 @@ use crate::diagnostics::{Diagnostic, DiagnosticHandler, LogLevel};
 use crate::evaluate::{EvaluateOptions, Evaluation};
 use crate::types::{BucketBy, Context};
 use crate::Unsubscribe;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,9 +24,9 @@ pub struct MatchConditionsOptions {
     pub readers: HashMap<String, ConditionReader>,
 }
 
-/// What [`ModuleApi::evaluate`] evaluates: a package's own entry, such as
-/// schema `signUp`, and a context merged over the instance's, as a getter's is.
-/// It can gain fields.
+/// What [`ModuleApi::evaluate`] and [`ModuleApi::read`] evaluate: a package's own
+/// entry, such as schema `signUp`, and a context merged over the instance's, as a
+/// getter's is. It can gain fields.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct PackageEvaluationRequest {
@@ -54,15 +56,17 @@ impl PackageEvaluationRequest {
     }
 }
 
-/// What a package evaluation's body reads with.
+/// What a package's callback reads with, for [`ModuleApi::evaluate`] and
+/// [`ModuleApi::read`]: the evaluation's context and its conditions, inside the
+/// one dependency session the SDK opens around the callback.
 pub struct PackageEvaluationScope<'a> {
-    context: Context,
+    context: &'a Context,
     matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
 }
 
 impl<'a> PackageEvaluationScope<'a> {
     pub(crate) fn new(
-        context: Context,
+        context: &'a Context,
         matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
     ) -> Self {
         Self { context, matcher }
@@ -70,12 +74,16 @@ impl<'a> PackageEvaluationScope<'a> {
 
     /// The context after every module's `before_evaluation`, as a getter's conditions see it.
     pub fn context(&self) -> &Context {
-        &self.context
+        self.context
     }
 
     /// Answers conditions with that context, in the evaluation's one dependency
     /// session, as [`ModuleApi::match_conditions`] does otherwise. Readers answer
-    /// leaves only the package knows, such as `input`.
+    /// leaves only the package knows, such as `input`. In [`ModuleApi::evaluate`]
+    /// a condition that cannot be answered, such as one reading a dependency
+    /// cycle, fails the whole answer: it and every call after it answer `false`,
+    /// and the evaluation answers `error` whatever the callback returns. In
+    /// [`ModuleApi::read`] it fails only itself, with an `evaluation_error`.
     pub fn match_conditions(
         &self,
         conditions: &JsonValue,
@@ -85,12 +93,91 @@ impl<'a> PackageEvaluationScope<'a> {
     }
 }
 
+/// What a package's callback answers for [`ModuleApi::evaluate`]: its own reason,
+/// such as `"valid"`, and its details, or a failure. The SDK builds the evaluation
+/// from it, so an answer can be shared or built in advance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackageAnswer {
+    pub(crate) reason: Cow<'static, str>,
+    pub(crate) details: Option<JsonValue>,
+    pub(crate) failure: Option<String>,
+}
+
+impl PackageAnswer {
+    /// An answer with the package's own reason, such as `PackageAnswer::new("valid")`.
+    pub fn new(reason: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            reason: reason.into(),
+            details: None,
+            failure: None,
+        }
+    }
+
+    /// The same answer with the package's details, which modules read in
+    /// [`Evaluation::details`], such as a validation's `{ "valid": true }`.
+    pub fn with_details(mut self, details: JsonValue) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// The callback's own failure, as a value: the evaluation answers `error` with
+    /// it and reports one `evaluation_error`, as a panic in the callback would.
+    pub fn failed(error: impl std::fmt::Display) -> Self {
+        Self {
+            reason: Cow::Borrowed("error"),
+            details: None,
+            failure: Some(error.to_string()),
+        }
+    }
+}
+
+/// Where an evaluation [`FeaturevisorModule::observe_evaluation`] sees came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EvaluationSource {
+    /// The application asked, through a getter, a child's or a package's method.
+    Application,
+    /// Another evaluation asked for it, through a feature or variable leaf, a
+    /// composition or a package's conditions. Its options name the requester in
+    /// [`EvaluateOptions::dependency_of`].
+    Dependency,
+    /// `get_feature_evaluations` or `get_global_variable_evaluations` asked for it,
+    /// usually to hand evaluations to a client.
+    Bulk,
+}
+
+/// What [`FeaturevisorModule::observe_evaluation`] gets beside the evaluation. It can gain fields.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ObserveEvaluationOptions<'a> {
+    /// Where the evaluation came from.
+    pub source: EvaluationSource,
+    /// The context after every module's `before_evaluation`.
+    pub context: &'a Context,
+}
+
+impl<'a> ObserveEvaluationOptions<'a> {
+    pub(crate) fn new(source: EvaluationSource, context: &'a Context) -> Self {
+        Self { source, context }
+    }
+}
+
 pub(crate) type EntryGetter = Arc<dyn Fn(&str, &str) -> Option<Arc<JsonValue>> + Send + Sync>;
 pub(crate) type EntryKeys = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 pub(crate) type MatchConditions =
     Arc<dyn Fn(&JsonValue, Option<&Context>, &MatchConditionsOptions) -> bool + Send + Sync>;
+/// A package evaluation, for both of the module API's methods: `read`, whose callback
+/// answers `None`, and, strict, `evaluate`, whose callback answers and which
+/// returns the evaluation.
 pub(crate) type Evaluate = Arc<
-    dyn Fn(&PackageEvaluationRequest, &mut dyn FnMut(&PackageEvaluationScope<'_>)) + Send + Sync,
+    dyn Fn(
+            &PackageEvaluationRequest,
+            &mut dyn FnMut(&PackageEvaluationScope<'_>) -> Option<PackageAnswer>,
+            bool,
+        ) -> Option<Evaluation>
+        + Send
+        + Sync,
 >;
 
 #[derive(Clone, Debug)]
@@ -123,15 +210,18 @@ pub trait FeaturevisorModule: Send + Sync {
     /// Sets up the module and optionally registers diagnostic subscriptions.
     fn setup(&self, _api: &ModuleApi) {}
 
-    /// Whether evaluations run the module's hooks. A module that implements none,
-    /// such as a package that only reads the datafile in `setup`, returns `false`,
-    /// so evaluations skip it and cost what they cost without it. The default is
-    /// `true`, since an implementation cannot see which hooks it overrides.
+    /// Whether evaluations run the module's hooks, `observe_evaluation` included. A
+    /// module that implements none, such as a package that only reads the datafile
+    /// in `setup`, returns `false`, so evaluations skip it and cost what they cost
+    /// without it. The default is `true`, since an implementation cannot see which
+    /// hooks it overrides.
     fn takes_part_in_evaluations(&self) -> bool {
         true
     }
 
-    /// Transforms options before any feature or global variable evaluation.
+    /// Transforms options before every evaluation: a flag's, a variation's, a
+    /// variable's and a package's, whose options name its entry in
+    /// [`EvaluateOptions::entry`].
     fn before_evaluation(&self, options: EvaluateOptions) -> EvaluateOptions {
         options
     }
@@ -146,10 +236,24 @@ pub trait FeaturevisorModule: Send + Sync {
         options.bucket_value
     }
 
-    /// Transforms a result after any feature or global variable evaluation.
+    /// Transforms the result of every evaluation that completes, a package's
+    /// included, whose type is [`crate::EvaluationType::Entry`] and whose
+    /// [`Evaluation::type_name`] is the package's own, such as `schema`. Check the
+    /// type before changing one. An evaluation that failed skips it.
     fn after_evaluation(&self, evaluation: Evaluation, options: &EvaluateOptions) -> Evaluation {
         let _ = options;
         evaluation
+    }
+
+    /// Sees every evaluation the caller gets, errors included, once each, after
+    /// `after_evaluation` and once the evaluation's dependency session has ended,
+    /// so a getter called here starts a session of its own. It cannot change the
+    /// answer. A panic is caught and reported once per module and datafile
+    /// revision as `module_observer_error`, and the modules after it still observe.
+    /// A dependency that failed is not observed: its failure reaches the evaluation
+    /// that asked for it.
+    fn observe_evaluation(&self, evaluation: &Evaluation, options: &ObserveEvaluationOptions<'_>) {
+        let _ = (evaluation, options);
     }
 
     /// Releases module resources when the module is removed or the instance closes.
@@ -214,28 +318,63 @@ impl ModuleApi {
         (self.match_conditions)(conditions, context, options)
     }
 
-    /// Evaluates a package's own entry as a getter evaluates a feature: the
-    /// request's context is merged over the instance's, and every module's
-    /// `before_evaluation` runs in registration order with options whose
-    /// [`EvaluateOptions::entry`] names the request's kind and key. The body reads
-    /// with the context that results, and every condition it matches answers in
-    /// this one dependency session, with the entry as the requester of feature and
-    /// variable leaves. A module that panics reports `evaluation_error`, and the
-    /// evaluation goes on with the options before the modules. The body's result
-    /// is returned as it is.
-    pub fn evaluate<T>(
+    /// Evaluates a package's own entry as a getter evaluates a feature, through
+    /// every phase. The request's context is merged over the instance's, then
+    /// every module's `before_evaluation` runs in registration order with options
+    /// whose [`EvaluateOptions::entry`] names the request's kind and key. The
+    /// callback reads with the context that results, and every condition it
+    /// matches answers in this one dependency session, with the entry as the
+    /// requester of feature and variable leaves. It answers a [`PackageAnswer`],
+    /// and the evaluation, of type [`crate::EvaluationType::Entry`] with the
+    /// request's key, the answer's reason and details, goes through every
+    /// module's `after_evaluation` and is observed. Build the package's public
+    /// result from what comes back, since a module may change it.
+    ///
+    /// The first failure, a module's panic in any phase, the callback's own panic
+    /// or [`PackageAnswer::failed`], or a condition that cannot be answered, gives
+    /// reason `error` with the error and one `evaluation_error`. Once a condition
+    /// has failed, every later one answers `false` and the answer is `error`
+    /// whatever the callback returns, so it can never answer in part.
+    pub fn evaluate(
         &self,
         request: &PackageEvaluationRequest,
-        body: impl FnOnce(&PackageEvaluationScope<'_>) -> T,
+        callback: impl FnOnce(&PackageEvaluationScope<'_>) -> PackageAnswer,
+    ) -> Evaluation {
+        let mut callback = Some(callback);
+        (self.evaluate)(
+            request,
+            &mut |scope| callback.take().map(|callback| callback(scope)),
+            true,
+        )
+        .expect("a package evaluation answers")
+    }
+
+    /// Reads a package's own entry without answering for it, such as a field's
+    /// description: the context and `before_evaluation` as [`ModuleApi::evaluate`]
+    /// has them, and the callback's result returned as it is. No
+    /// `after_evaluation` runs and nothing is observed. A module that panics
+    /// reports `evaluation_error`, and the read goes on with the options before
+    /// the modules. A condition that cannot be answered fails only itself, with an
+    /// `evaluation_error`, as [`ModuleApi::match_conditions`] does. This is the
+    /// method released as `evaluate` before the evaluation contract.
+    pub fn read<T>(
+        &self,
+        request: &PackageEvaluationRequest,
+        callback: impl FnOnce(&PackageEvaluationScope<'_>) -> T,
     ) -> T {
-        let mut body = Some(body);
+        let mut callback = Some(callback);
         let mut result = None;
-        (self.evaluate)(request, &mut |scope| {
-            if let Some(body) = body.take() {
-                result = Some(body(scope));
-            }
-        });
-        result.expect("a package evaluation runs its body once")
+        (self.evaluate)(
+            request,
+            &mut |scope| {
+                if let Some(callback) = callback.take() {
+                    result = Some(callback(scope));
+                }
+                None
+            },
+            false,
+        );
+        result.expect("a package read runs its callback once")
     }
 }
 

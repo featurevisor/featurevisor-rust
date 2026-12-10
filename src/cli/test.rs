@@ -44,7 +44,10 @@ impl FeaturevisorModule for TestModule {
         evaluation: crate::Evaluation,
         _options: &crate::evaluate::EvaluateOptions,
     ) -> crate::Evaluation {
-        if _options.synthetic_segment_gate {
+        // A package's evaluation, such as a schema validation's, selects no rule.
+        if _options.synthetic_segment_gate
+            || evaluation.evaluation_type == crate::EvaluationType::Entry
+        {
             return evaluation;
         }
         if let Some(coverage) = &self.coverage {

@@ -201,7 +201,7 @@ impl Store {
         if let Some(context) = context {
             request = request.with_context(context.clone());
         }
-        self.api.evaluate(&request, |scope| {
+        self.api.read(&request, |scope| {
             let matcher = |conditions: &Value, reader: &ConditionReader| {
                 let readers = HashMap::from([("input".to_string(), Arc::clone(reader))]);
                 scope.match_conditions(conditions, &readers)

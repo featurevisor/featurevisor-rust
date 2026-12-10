@@ -223,7 +223,7 @@ fn gives_feature_leaves_to_modules_as_dependencies_of_the_packages_entry() {
 }
 
 #[test]
-fn evaluates_the_entry_with_the_modules_a_getter_runs_and_answers_in_one_session() {
+fn reads_the_entry_with_the_modules_a_getter_runs_and_answers_in_one_session() {
     let before = Arc::new(Mutex::new(Vec::new()));
     let after = Arc::new(Mutex::new(Vec::new()));
     let (api, _) = setup(vec![Arc::new(Geo {
@@ -234,7 +234,7 @@ fn evaluates_the_entry_with_the_modules_a_getter_runs_and_answers_in_one_session
     let request =
         PackageEvaluationRequest::new("schema", "signUp").with_context(context!("country" => "de"));
 
-    let result = api.evaluate(&request, |scope| {
+    let result = api.read(&request, |scope| {
         (
             scope.context().get("country").cloned(),
             scope.match_conditions(&json!("dutch"), &readers),
