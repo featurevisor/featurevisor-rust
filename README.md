@@ -1142,14 +1142,15 @@ The native tests cover runtime conformance and project integration.
 
 Run `cargo test --offline -p featurevisor --test readme_initialization` to compile and execute the actual initialization snippet in an isolated consumer using cached dependencies. The check also runs in the ordinary SDK suite and CI.
 
-The repository publishes two crates with the same version:
+The repository publishes three crates with the same version:
 
 - `featurevisor`
 - `featurevisor-openfeature`
+- `featurevisor-schemas`
 
-To release, update both versions, run the checks, merge the change, and tag the matching version. The release workflow publishes the base crate first and the provider second so the provider's exact Featurevisor dependency is available on crates.io.
+To release, update all three versions, run the checks, merge the change, and tag the matching version. The release workflow checks that the tag and the three versions agree, then publishes the base crate first, and the provider and the schemas crate after it, so their exact Featurevisor dependency is available on crates.io.
 
-Cargo can only package the provider after that exact base crate version is visible on crates.io. Pull request checks therefore build, test, lint, and document the provider. The tagged release performs the final provider package inspection after publishing the base crate.
+Cargo can only package the provider and the schemas crate after that exact base crate version is visible on crates.io. Pull request checks therefore build, test, lint, and document them. The tagged release performs the final package inspection of each after publishing the base crate.
 
 ### Release notes for 3.2.0
 
