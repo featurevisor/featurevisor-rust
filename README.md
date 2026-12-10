@@ -529,6 +529,7 @@ For `user-4`, `evaluate_flag` returns an `Evaluation` with these fields set:
 | Field             | Value               |
 | ----------------- | ------------------- |
 | `evaluation_type` | `Flag`              |
+| `key`             | `"checkout"`        |
 | `feature_key`     | `"checkout"`        |
 | `reason`          | `Rule`              |
 | `bucket_key`      | `"user-4.checkout"` |
@@ -536,7 +537,7 @@ For `user-4`, `evaluate_flag` returns an `Evaluation` with these fields set:
 | `rule_key`        | `"netherlands"`     |
 | `enabled`         | `true`              |
 
-Every evaluation has a type and a reason. The others are `None` unless they apply:
+Every evaluation has a type, a `key` and a reason. `key` names the datafile entry it read: the feature's key, or the one a module's `before_evaluation` redirected to, a global variable's own key, or a package entry's key. The others are `None` unless they apply:
 
 - `feature_key`, empty for global variables
 - `bucket_key` and `bucket_value`, from 0 to 100,000, and the `rule_key` that matched
@@ -546,6 +547,7 @@ Every evaluation has a type and a reason. The others are `None` unless they appl
 - `variable_override_paths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
 - `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
 - `error` when evaluation failed
+- `details`, a package's answer, such as a [schema](#schemas) validation's
 
 ### Evaluation reasons
 
@@ -571,6 +573,8 @@ Every evaluation has a type and a reason. The others are `None` unless they appl
 | `allocated`                   | Bucketing allocated the result                                                   |
 | `error`                       | Evaluation failed. See `error`                                                   |
 
+A package's evaluation has its own reasons as `EvaluationReason::Package`, such as a schema validation's `valid`, `invalid` and `schema_not_found`, and `error` as every type has it.
+
 ## Modules
 
 A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Implement the parts you need of the `FeaturevisorModule` trait:
@@ -578,6 +582,7 @@ A module hooks into evaluation. It can change the context before an evaluation, 
 ```rust
 use featurevisor::{
     ConfigureBucketValueOptions, EvaluateOptions, Evaluation, FeaturevisorModule, ModuleApi,
+    ObserveEvaluationOptions,
 };
 
 struct AuditModule;
@@ -601,6 +606,11 @@ impl FeaturevisorModule for AuditModule {
         evaluation
     }
 
+    fn observe_evaluation(&self, evaluation: &Evaluation, options: &ObserveEvaluationOptions<'_>) {
+        // options.source is Application, Dependency or Bulk
+        println!("{} {} {:?}", evaluation.type_name(), evaluation.key, options.source);
+    }
+
     // between 0 and 100,000
     fn bucket_value(&self, options: ConfigureBucketValueOptions) -> u32 {
         options.bucket_value
@@ -612,9 +622,11 @@ impl FeaturevisorModule for AuditModule {
 }
 ```
 
-`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one.
+`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one. `after_evaluation` runs only for an evaluation that completes, so one that failed skips it.
 
-`before_evaluation` also runs when a [schema](#schemas) validates, with `EvaluateOptions::entry()` naming the schema, its `kind` `schema` and its `key`, instead of a feature key, so context it adds reaches the schema's conditions too. `after_evaluation` does not run then, since a validation's result is not an evaluation. Check `entry()` before reading the keys.
+They run for a package's evaluations too, such as a [schema](#schemas) validation, whose type is `EvaluationType::Entry`. `EvaluateOptions::entry()` names the schema, its `kind` `schema` and its `key`, instead of a feature key, so context `before_evaluation` adds reaches the schema's conditions too, and the evaluation's `type_name()` is `schema`. A module that changes every evaluation in `after_evaluation` changes the validation's answer too, so check the type before changing one. `type_name()` names every evaluation's type as JavaScript does, `flag`, `variation`, `variable` or a package's own.
+
+`observe_evaluation` sees every evaluation the caller gets, errors included, once each, after `after_evaluation`. It cannot change the answer, and a panic in it is caught and reported once per module and datafile revision as `module_observer_error`, while the modules after it still observe. `options.source` is `Application` for a getter, a child's or a package's method, `Dependency` for an evaluation another one asked for, observed before the one that asked, and `Bulk` for the reads `get_feature_evaluations` and `get_global_variable_evaluations` make. `options.context` is the context after every `before_evaluation`. A dependency that failed is not observed, since its failure reaches the evaluation that asked for it.
 
 The trait cannot tell which methods a module overrides, so every module takes part in evaluations. One that only sets up, such as a package's, returns `false` from `takes_part_in_evaluations`, and evaluations skip it and cost what they did without it.
 
@@ -655,7 +667,8 @@ A package, such as [schemas](#schemas), reads the datafile through the `ModuleAp
 
 - `get_entry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, and `get_entry_keys(section)` lists a section's keys.
 - `match_conditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions` readers answer leaves only the package knows, such as `input`. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{"input": "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`. Conditions given as JSON text, as Core writes them, are parsed and checked once per text, up to 1,000 texts per datafile, after which the cache starts over. Conditions given as a JSON object or array are checked on each call.
-- `evaluate(&PackageEvaluationRequest::new(kind, key).with_context(context), |scope| ...)` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `EvaluateOptions::entry()` naming the entry, and the conditions the closure answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session.
+- `evaluate(&PackageEvaluationRequest::new(kind, key).with_context(context), |scope| ...)` answers for the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `EvaluateOptions::entry()` naming the entry, and the conditions the closure answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The closure answers `PackageAnswer::new(reason).with_details(details)`, and the evaluation built from it, with the request's key, goes through `after_evaluation` and is observed. Build the package's result from the evaluation that comes back. A panic in any phase, `PackageAnswer::failed(error)` or a condition that cannot be answered answers `error` with one `evaluation_error`, and once a condition has failed every later one answers `false`, so the closure can never answer in part.
+- `read(&request, |scope| ...)` reads the entry the same way without answering for it, such as for a field's description, and returns the closure's result as it is. No `after_evaluation` runs, nothing is observed, and a condition that cannot be answered fails only itself. It was named `evaluate` before.
 
 Feature and variable leaves reach modules as dependencies, whose `dependency_of` has `EvaluationType::Entry` and names the package's entry in `entry`. `ModuleApi` can be cloned and kept, and `has_module(name)` on the instance says whether a module of that name is registered.
 
@@ -705,7 +718,7 @@ if !result.is_valid() {
 - `s.is_valid(key, &value, context)` returns a boolean.
 - `s.parse::<T>(key, &value, context)` validates and then deserializes into your own type, or returns `ParseError::Invalid` with the issues.
 - `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
-- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `EvaluateOptions::entry()` naming the schema, and context the module adds reaches every condition, as it does for flags.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `EvaluateOptions::entry()` naming the schema, and context the module adds reaches every condition, as it does for flags. `after_evaluation` and `observe_evaluation` see it too, with reason `valid`, `invalid` or `schema_not_found`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`. Checks in code run after the evaluation.
 - `s.keys()` lists the schemas the datafile has, and `s.contains(key)` says whether it has one.
 
 A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `Warn`, once per key.
@@ -1135,6 +1148,15 @@ The repository publishes two crates with the same version:
 To release, update both versions, run the checks, merge the change, and tag the matching version. The release workflow publishes the base crate first and the provider second so the provider's exact Featurevisor dependency is available on crates.io.
 
 Cargo can only package the provider after that exact base crate version is visible on crates.io. Pull request checks therefore build, test, lint, and document the provider. The tagged release performs the final provider package inspection after publishing the base crate.
+
+### Release notes for the next release
+
+- Every evaluation runs four phases once each: `before_evaluation`, the evaluation, `after_evaluation` and the new `observe_evaluation`, which sees what the caller gets with where it came from, `Application`, `Dependency` or `Bulk`, in `ObserveEvaluationOptions`. A panic in it reports `module_observer_error` once per module and datafile revision.
+- `Evaluation` gained public fields, `key`, the entry it read, and `details`, a package's answer, and `type_name()`. No code outside the crate can build an `Evaluation` with a struct literal, since it has private fields, so this breaks nothing. A global variable's or a package's evaluation written as JSON now reads back, since `featureKey` reads as empty when absent.
+- `EvaluationReason` gained `Package`, a package's own reason written as its text. It was already `#[non_exhaustive]`. Text that names no other reason now reads as `Package`, where reading it failed before.
+- The module API's `evaluate` was renamed `read`, unchanged, and a new `evaluate` answers for a package's entry with a `PackageAnswer`, through `after_evaluation` and `observe_evaluation`, returning an `Evaluation`. A package written for the old `evaluate` no longer compiles, as `featurevisor-schemas` 3.1 would not with this release, which is why the two crates release together with exact versions. `after_evaluation` now sees package evaluations, so a module that changes every evaluation without checking its type changes those too.
+- A schema validation answers through the new `evaluate`, so modules observe it, and its result follows what `after_evaluation` returns. A mutation whose condition fails, such as one reading a dependency cycle, fails the value closed with one `refineError`, where before it failed only itself. Checks in code run after the evaluation.
+- `get_feature_evaluations` evaluates a variation only for a feature with variations, as JavaScript does, so modules see no variation evaluation of a feature without them.
 
 ### Release notes for 3.1.0
 
