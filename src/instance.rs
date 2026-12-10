@@ -85,6 +85,8 @@ struct Inner {
     log_level: LogLevel,
     on_diagnostic: Option<DiagnosticHandler>,
     modules: Vec<ModuleRecord>,
+    // Names of modules being set up, so two threads adding one name cannot both add it.
+    pending_names: Vec<String>,
     // Phases share membership without allocating another callback list. Observers
     // are these modules too, read with the after phase's membership.
     module_snapshot: Arc<Vec<Arc<dyn FeaturevisorModule>>>,
@@ -198,6 +200,7 @@ pub fn create_featurevisor(options: FeaturevisorOptions) -> Featurevisor {
             on_diagnostic: options.on_diagnostic,
             dependency_index: None,
             modules: Vec::new(),
+            pending_names: Vec::new(),
             module_snapshot: Arc::new(Vec::new()),
             failed_observers: Vec::new(),
             subscriptions: Vec::new(),
@@ -283,7 +286,6 @@ impl Featurevisor {
                         request,
                         body,
                         strict,
-                        id,
                         evaluate_module_name.clone(),
                     ),
                     // A closed instance's modules are gone, so the callback answers alone.
@@ -322,7 +324,6 @@ impl Featurevisor {
                         conditions,
                         context,
                         options,
-                        id,
                         conditions_module_name.clone(),
                     )
                 })
@@ -368,7 +369,6 @@ impl Featurevisor {
         request: &PackageEvaluationRequest,
         body: &mut dyn FnMut(&PackageEvaluationScope<'_>) -> Option<PackageAnswer>,
         strict: bool,
-        module_id: u64,
         module_name: Option<String>,
     ) -> Option<Evaluation> {
         let mut options =
@@ -388,7 +388,6 @@ impl Featurevisor {
                         "beforeEvaluation failed",
                         error,
                         request,
-                        module_id,
                         module_name.clone(),
                     );
                 }
@@ -420,7 +419,6 @@ impl Featurevisor {
                     "matchConditions failed",
                     error,
                     request,
-                    module_id,
                     module_name.clone(),
                 );
             }
@@ -496,12 +494,14 @@ impl Featurevisor {
             "Package evaluation failed",
             error.clone(),
             request,
-            module_id,
             module_name,
         );
         let evaluation = failed(request, error);
-        if !modules.is_empty() {
-            observe(&self.observers(&evaluated), &evaluation, &evaluated);
+        // Read when the observe phase starts, after the report, whose handlers may have
+        // added a module, as every phase reads the membership when it starts.
+        let observers = self.observers(&evaluated);
+        if !observers.is_empty() {
+            observe(&observers, &evaluation, &evaluated);
         }
         Some(evaluation)
     }
@@ -520,7 +520,6 @@ impl Featurevisor {
         message: &str,
         failure: String,
         request: &PackageEvaluationRequest,
-        module_id: u64,
         module_name: Option<String>,
     ) {
         let mut diagnostic = Diagnostic::new(LogLevel::Error, "evaluation_error", message);
@@ -532,7 +531,9 @@ impl Featurevisor {
         diagnostic
             .details
             .insert("key".into(), JsonValue::String(request.key.clone()));
-        self.report_diagnostic(diagnostic, Some(module_id));
+        // Every subscriber gets it, the calling module's own included, as a getter's failure
+        // reaches everyone: it is the SDK's report, not one the module made.
+        self.report_diagnostic(diagnostic, None);
     }
 
     /// Answers a package's conditions for a module, in one dependency session whose root is the package's entry.
@@ -541,7 +542,6 @@ impl Featurevisor {
         conditions: &JsonValue,
         context: Option<&Context>,
         options: &MatchConditionsOptions,
-        module_id: u64,
         module_name: Option<String>,
     ) -> bool {
         let kind = options
@@ -582,7 +582,7 @@ impl Featurevisor {
                 .details
                 .insert("key".into(), JsonValue::String(key.clone()));
         }
-        self.report_diagnostic(diagnostic, Some(module_id));
+        self.report_diagnostic(diagnostic, None);
         false
     }
 
@@ -1094,11 +1094,14 @@ impl Featurevisor {
             if inner.closed {
                 return None;
             }
+            // A name is checked and kept in one critical section, so a module another thread
+            // is still setting up holds its name too.
             if name.as_ref().is_some_and(|name| {
-                inner
-                    .modules
-                    .iter()
-                    .any(|existing| existing.name.as_ref() == Some(name))
+                inner.pending_names.contains(name)
+                    || inner
+                        .modules
+                        .iter()
+                        .any(|existing| existing.name.as_ref() == Some(name))
             }) {
                 let mut diagnostic =
                     Diagnostic::new(LogLevel::Error, "duplicate_module", "Duplicate module name");
@@ -1107,6 +1110,9 @@ impl Featurevisor {
                 self.report_diagnostic(diagnostic, None);
                 return None;
             }
+            if let Some(name) = &name {
+                inner.pending_names.push(name.clone());
+            }
             let id = inner.next_module_id;
             inner.next_module_id += 1;
             (id, name)
@@ -1114,6 +1120,7 @@ impl Featurevisor {
         let api = self.module_api(id, name.clone());
         let setup = catch_unwind(AssertUnwindSafe(|| module.setup(&api)));
         if let Err(error) = setup {
+            self.release_name(name.as_deref());
             self.clear_module_subscriptions(id);
             let mut diagnostic =
                 Diagnostic::new(LogLevel::Error, "module_setup_error", "Module setup failed");
@@ -1124,6 +1131,9 @@ impl Featurevisor {
             return None;
         }
         if let Ok(mut inner) = self.inner.lock() {
+            if let Some(name) = &name {
+                inner.pending_names.retain(|pending| pending != name);
+            }
             if inner.closed {
                 drop(inner);
                 self.clear_module_subscriptions(id);
@@ -1152,6 +1162,16 @@ impl Featurevisor {
                 instance.remove_module_by_id(id);
             }
         }))
+    }
+
+    /// Gives up the name of a module whose setup failed.
+    fn release_name(&self, name: Option<&str>) {
+        let Some(name) = name else {
+            return;
+        };
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.pending_names.retain(|pending| pending != name);
+        }
     }
 
     fn remove_module_by_id(&self, id: u64) {

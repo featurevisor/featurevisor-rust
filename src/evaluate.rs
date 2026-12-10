@@ -1277,6 +1277,8 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                     .as_ref()
                     .is_some_and(|variable| variable.deprecated == Some(true))
             {
+                // Its handlers may add a module, so the observe phase reads the membership.
+                observers = None;
                 let variable_key = evaluation.variable_key.clone().unwrap_or_default();
                 let mut diagnostic = Diagnostic::new(
                     LogLevel::Warn,
@@ -1293,6 +1295,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                 options.report.as_ref()(diagnostic);
             }
             if (options.should_report)(LogLevel::Debug) {
+                observers = None;
                 let mut diagnostic = Diagnostic::new(
                     LogLevel::Debug,
                     format_reason(&evaluation.reason),
@@ -1350,8 +1353,9 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     drop(frames);
     // The observe phase uses the membership installed when it starts, as every phase
     // does, so a module the after phase removed and closed no longer observes. It is
-    // read again only when the after phase had modules: with none, nothing ran that
-    // could have installed one, and a getter without modules reads nothing more.
+    // read again unless the after phase had no modules and nothing of the application's
+    // ran since, such as a diagnostic's handler: then nothing could have installed one,
+    // and a getter without modules reads nothing more.
     let observers = match observers {
         Some(after) if after.is_empty() => after,
         _ => options
@@ -1361,6 +1365,11 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
             .unwrap_or_else(|| Arc::clone(&options.modules)),
     };
     if !observers.is_empty() {
+        // A module that joined after the after phase, with none before it, sees a value
+        // getter's evaluation, which has no key until someone sees it.
+        if outcome.key.is_empty() {
+            outcome.key = entry_key(&options);
+        }
         observe(&observers, &outcome, &options);
     }
     if options.dependency_of.is_some() && options.evaluation_type == EvaluationType::Variable {

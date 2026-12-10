@@ -5,11 +5,13 @@
 
 use featurevisor::{
     context, create_featurevisor, ConfigureBucketKeyOptions, DatafileInput, Diagnostic,
-    EvaluateOptions, Evaluation, EvaluationReason, Featurevisor, FeaturevisorModule,
-    FeaturevisorOptions, LogLevel, ObserveEvaluationOptions, OverrideOptions, VariableValue,
+    DiagnosticHandler, EvaluateOptions, Evaluation, EvaluationReason, Featurevisor,
+    FeaturevisorModule, FeaturevisorOptions, LogLevel, ModuleApi, ObserveEvaluationOptions,
+    OverrideOptions, PackageAnswer, PackageEvaluationRequest, VariableValue,
 };
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Barrier, Mutex};
 
 type Lines = Arc<Mutex<Vec<String>>>;
 
@@ -76,6 +78,25 @@ fn count(lines: &Lines, code: &str) -> usize {
         .iter()
         .filter(|line| *line == code)
         .count()
+}
+
+/// A module without a name, so a test can add one for each API it needs.
+struct Capture(Arc<Mutex<Option<ModuleApi>>>);
+
+impl FeaturevisorModule for Capture {
+    fn setup(&self, api: &ModuleApi) {
+        *self.0.lock().unwrap() = Some(api.clone());
+    }
+    fn takes_part_in_evaluations(&self) -> bool {
+        false
+    }
+}
+
+fn api_of(f: &Featurevisor) -> ModuleApi {
+    let captured = Arc::new(Mutex::new(None));
+    let _added = f.add_module(Arc::new(Capture(Arc::clone(&captured))));
+    let api = captured.lock().unwrap().take().unwrap();
+    api
 }
 
 fn features() -> Value {
@@ -212,4 +233,145 @@ fn a_dependency_is_observed_once_for_each_evaluation_that_reads_it() {
             "flag both"
         ]
     );
+}
+
+/// Subscribes to diagnostics in setup, and keeps the API to read with.
+struct Subscriber {
+    api: Arc<Mutex<Option<ModuleApi>>>,
+    codes: Lines,
+}
+
+impl FeaturevisorModule for Subscriber {
+    fn name(&self) -> Option<&str> {
+        Some("subscriber")
+    }
+    fn setup(&self, api: &ModuleApi) {
+        let codes = Arc::clone(&self.codes);
+        let handler: DiagnosticHandler = Arc::new(move |diagnostic: &Diagnostic| {
+            codes.lock().unwrap().push(diagnostic.code.clone())
+        });
+        let _unsubscribe = api.on_diagnostic(handler, Some(LogLevel::Error));
+        *self.api.lock().unwrap() = Some(api.clone());
+    }
+    fn takes_part_in_evaluations(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_package_failure_reaches_every_subscriber_the_calling_modules_own_included() {
+    let codes = Lines::default();
+    let f = instance(features(), &codes);
+    let own = Lines::default();
+    let api = Arc::new(Mutex::new(None));
+    let _added = f.add_module(Arc::new(Subscriber {
+        api: Arc::clone(&api),
+        codes: Arc::clone(&own),
+    }));
+    let api = api.lock().unwrap().clone().unwrap();
+    let readers = HashMap::new();
+    let request = PackageEvaluationRequest::new("test", "first");
+    let cycle = json!([{ "feature": "loop" }]);
+
+    assert!(!api.read(&request, |scope| scope.match_conditions(&cycle, &readers)));
+    let evaluation = api.evaluate(&request, |scope| {
+        scope.match_conditions(&cycle, &readers);
+        PackageAnswer::new("answered")
+    });
+    assert_eq!(evaluation.reason, EvaluationReason::Error);
+    assert!(!api.match_conditions(&cycle, None, &Default::default()));
+
+    // The read, the evaluation and the module API's own match, each once, to everyone.
+    assert_eq!(lines(&own), ["evaluation_error"; 3]);
+    assert_eq!(lines(&codes), ["evaluation_error"; 3]);
+}
+
+/// Adds an observer the first time a diagnostic with its code arrives.
+fn add_observer_on(f: &Featurevisor, code: &'static str, observed: &Lines) -> Arc<Mutex<bool>> {
+    let added = Arc::new(Mutex::new(false));
+    let (instance, done) = (f.clone(), Arc::clone(&added));
+    let module = Arc::new(Recorder {
+        observed: Arc::clone(observed),
+        after: Lines::default(),
+    });
+    let api = api_of(f);
+    let handler: DiagnosticHandler = Arc::new(move |diagnostic: &Diagnostic| {
+        let mut done = done.lock().unwrap();
+        if diagnostic.code == code && !*done {
+            *done = true;
+            let _added = instance.add_module(Arc::clone(&module) as Arc<dyn FeaturevisorModule>);
+        }
+    });
+    let _unsubscribe = api.on_diagnostic(handler, Some(LogLevel::Warn));
+    added
+}
+
+#[test]
+fn the_observe_phase_reads_the_membership_when_it_starts_whatever_ran_before() {
+    // A module added by a diagnostic reported after the after phase, which had no module.
+    let f = instance(features(), &Lines::default());
+    let observed = Lines::default();
+    let added = add_observer_on(&f, "deprecated_variable", &observed);
+    assert_eq!(
+        f.get_global_variable_string("old", None, None).as_deref(),
+        Some("x")
+    );
+    assert!(*added.lock().unwrap());
+    assert_eq!(
+        lines(&observed),
+        ["variable old variable_default Application"]
+    );
+
+    // A module added by a package's failure, which is reported before it is observed.
+    let f = instance(features(), &Lines::default());
+    let observed = Lines::default();
+    let added = add_observer_on(&f, "evaluation_error", &observed);
+    let api = api_of(&f);
+    let readers = HashMap::new();
+    api.evaluate(&PackageEvaluationRequest::new("test", "first"), |scope| {
+        scope.match_conditions(&json!([{ "feature": "loop" }]), &readers);
+        PackageAnswer::new("answered")
+    });
+    assert!(*added.lock().unwrap());
+    assert_eq!(lines(&observed), ["test first error Application"]);
+}
+#[test]
+fn modules_added_at_once_under_one_name_keep_the_name_unique() {
+    struct Slow(Arc<Mutex<usize>>);
+    impl FeaturevisorModule for Slow {
+        fn name(&self) -> Option<&str> {
+            Some("same")
+        }
+        fn setup(&self, _: &ModuleApi) {
+            *self.0.lock().unwrap() += 1;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    let codes = Lines::default();
+    let f = instance(features(), &codes);
+    let setups = Arc::new(Mutex::new(0));
+    let barrier = Barrier::new(8);
+    let added: Vec<bool> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (f, barrier, setups) = (&f, &barrier, Arc::clone(&setups));
+                scope.spawn(move || {
+                    barrier.wait();
+                    // Kept, so a module added stays until the instance closes.
+                    let unsubscribe = f.add_module(Arc::new(Slow(setups)));
+                    let added = unsubscribe.is_some();
+                    std::mem::forget(unsubscribe);
+                    added
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    assert_eq!(added.iter().filter(|added| **added).count(), 1);
+    assert_eq!(*setups.lock().unwrap(), 1, "only the module added sets up");
+    assert_eq!(count(&codes, "duplicate_module"), 7);
+    assert!(f.has_module("same"));
 }
