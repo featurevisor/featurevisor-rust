@@ -1220,6 +1220,9 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     }
     // The membership the after phase read, which says whether the observe phase reads it again.
     let mut observers = None;
+    // Whether the evaluation itself failed, rather than a module's phase, so the call's
+    // default still applies to the error, as it does to every evaluation that ends.
+    let mut while_evaluating = false;
     let result = (|| -> EvaluationResult<Evaluation> {
         let modules = Arc::clone(&options.modules);
         before_phase(&modules, &mut options, false)?;
@@ -1241,7 +1244,10 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                 }
             }
         }
-        let mut evaluation = evaluate(&options)?;
+        let mut evaluation = evaluate(&options).map_err(|error| {
+            while_evaluating = true;
+            error
+        })?;
         let after_modules = options
             .module_source
             .as_ref()
@@ -1255,21 +1261,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
         if !after_modules.is_empty() {
             materialize_details(&mut evaluation, &options);
         }
-        if let Some(default) = options.default_variation_value.clone() {
-            if evaluation.evaluation_type == EvaluationType::Variation
-                && evaluation.variation_value.is_none()
-                && evaluation.variation.is_none()
-            {
-                evaluation.variation_value = Some(default);
-            }
-        }
-        if let Some(default) = options.default_variable_value.clone() {
-            if evaluation.evaluation_type == EvaluationType::Variable
-                && evaluation.variable_value.is_none()
-            {
-                evaluation.variable_value = Some(default);
-            }
-        }
+        apply_defaults(&mut evaluation, &options);
         if !after_modules.is_empty() {
             // One copy for the phase, which every module reads.
             let view = module_options(&options);
@@ -1340,7 +1332,18 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
         // Named as a successful evaluation would be: by the options after every
         // before_evaluation that ran, so the feature a module redirected to is the one
         // named, and observers get the context those modules left.
-        Err(error) => error_evaluation(&options, error),
+        Err(error) => {
+            let mut evaluation = error_evaluation(&options, error);
+            // A dependency failure fails the whole call, which answers no default, as in
+            // JavaScript. Any other failure while evaluating keeps the call's default.
+            if while_evaluating
+                && !evaluation.requirement_cycle
+                && !evaluation.requirement_input_error
+            {
+                apply_defaults(&mut evaluation, &options);
+            }
+            evaluation
+        }
     };
     // Observed once the evaluation's session has ended, on what the caller gets, so an
     // observer that evaluates starts a session of its own.
@@ -1393,6 +1396,25 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     outcome
 }
 
+/// The call's default variation or variable value, for an evaluation that found none.
+fn apply_defaults(evaluation: &mut Evaluation, options: &EvaluateOptions) {
+    if let Some(default) = &options.default_variation_value {
+        if evaluation.evaluation_type == EvaluationType::Variation
+            && evaluation.variation_value.is_none()
+            && evaluation.variation.is_none()
+        {
+            evaluation.variation_value = Some(default.clone());
+        }
+    }
+    if let Some(default) = &options.default_variable_value {
+        if evaluation.evaluation_type == EvaluationType::Variable
+            && evaluation.variable_value.is_none()
+        {
+            evaluation.variable_value = Some(default.clone());
+        }
+    }
+}
+
 fn minimal_dependency_evaluation(evaluation: &Evaluation) -> Evaluation {
     let mut result = basic(
         evaluation.evaluation_type,
@@ -1436,7 +1458,8 @@ fn evaluate_feature(options: &EvaluateOptions, flag_only: bool) -> EvaluationRes
     let report = options.report.as_ref();
 
     if type_ != EvaluationType::Flag {
-        // Preserve the outer getter identity for all dependency callbacks.
+        // Preserve the outer getter identity for all dependency callbacks. A flag that fails
+        // fails this evaluation, which reports it once: every failure is an `Err` here.
         let flag = evaluate_feature(options, true)?;
         if flag.enabled == Some(false) {
             let mut evaluation = Evaluation {
@@ -1763,21 +1786,10 @@ fn evaluate_feature(options: &EvaluateOptions, flag_only: bool) -> EvaluationRes
         return Ok(evaluation);
     }
 
-    let mut bucket_key = match get_bucket_key(&key, &feature.bucket_by, &options.context, report) {
-        Ok(bucket_key) => bucket_key,
-        Err(error) => {
-            let mut evaluation = basic(type_, key.clone(), EvaluationReason::Error);
-            evaluation.error = Some(error);
-            apply_diagnostic(
-                options,
-                &evaluation,
-                LogLevel::Error,
-                "evaluation_error",
-                "Error during evaluation",
-            );
-            return Ok(evaluation);
-        }
-    };
+    // A failure while evaluating fails the evaluation, as a bucket key hook's panic does: it
+    // skips after_evaluation, and a variation or variable whose flag failed reports it once.
+    let mut bucket_key = get_bucket_key(&key, &feature.bucket_by, &options.context, report)
+        .map_err(EvaluationError::Evaluation)?;
     let bucket_key_modules = options
         .module_source
         .as_ref()
