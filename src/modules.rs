@@ -239,7 +239,11 @@ pub trait FeaturevisorModule: Send + Sync {
 
     /// Transforms options before every evaluation: a flag's, a variation's, a
     /// variable's and a package's, whose options name its entry in
-    /// [`EvaluateOptions::entry`].
+    /// [`EvaluateOptions::entry`]. The options are the module's own, a copy the SDK
+    /// makes once for the phase, so a module changes them, its context included, and
+    /// returns them. The phase applies whole or not at all: when a module panics, none
+    /// of the changes the modules returned apply. A change kept anywhere else, such as
+    /// in a context the module holds, is not undone, so return every change.
     fn before_evaluation(&self, options: EvaluateOptions) -> EvaluateOptions {
         options
     }
@@ -257,7 +261,11 @@ pub trait FeaturevisorModule: Send + Sync {
     /// Transforms the result of every evaluation that completes, a package's
     /// included, whose type is [`crate::EvaluationType::Entry`] and whose
     /// [`Evaluation::type_name`] is the package's own, such as `schema`. Check the
-    /// type before changing one. An evaluation that failed skips it.
+    /// type before changing one. An evaluation that failed in any phase skips it, one
+    /// that failed while evaluating included, such as when a bucket key hook panicked.
+    /// The evaluation is the module's own, and what it returns replaces it. A
+    /// package's [`Evaluation::details`] may be shared between evaluations and are
+    /// read only: give new details, since a write through `Arc::make_mut` copies them.
     fn after_evaluation(&self, evaluation: Evaluation, options: &EvaluateOptions) -> Evaluation {
         let _ = options;
         evaluation

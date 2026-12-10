@@ -622,7 +622,7 @@ impl FeaturevisorModule for AuditModule {
 }
 ```
 
-`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one. `after_evaluation` runs only for an evaluation that completes, so one that failed skips it.
+`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one. `before_evaluation` gets its own copy of the options, made once for the phase, and returns them changed: the phase applies whole or not at all, so return every change rather than keeping one elsewhere. `after_evaluation` runs only for an evaluation that completes, so one that failed skips it, one that failed while evaluating included, such as when a bucket key hook panicked, though the call's default still applies to it. What `after_evaluation` returns replaces the evaluation. A package's details may be shared between evaluations and are read only, so give new ones.
 
 They run for a package's evaluations too, such as a [schema](#schemas) validation, whose type is `EvaluationType::Entry`. `EvaluateOptions::entry()` names the schema, its `kind` `schema` and its `key`, instead of a feature key, so context `before_evaluation` adds reaches the schema's conditions too, and the evaluation's `type_name()` is `schema`. A module that changes every evaluation in `after_evaluation` changes the validation's answer too, so check the type before changing one. `type_name()` names every evaluation's type as JavaScript does, `flag`, `variation`, `variable` or a package's own.
 
@@ -630,13 +630,13 @@ They run for a package's evaluations too, such as a [schema](#schemas) validatio
 
 The trait cannot tell which methods a module overrides, so every module takes part in evaluations. One that only sets up, such as a package's, returns `false` from `takes_part_in_evaluations`, and evaluations skip it and cost what they did without it.
 
-The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
+The before evaluation, after evaluation and observe phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
 ### Dependency evaluations
 
 [Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options carry `dependency_of`, naming the requesting evaluation, and `dependency_purpose`, `condition` for an eligibility check and `composition` for a consumed member value. Direct calls have neither.
 
-When tracking consumed evaluations, skip eligibility checks, not every read with `dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+When tracking consumed evaluations, skip eligibility checks, not every read with `dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, an evaluation that reads a dependency again with the same inputs and purpose gets it from memory, so callbacks can run fewer times than there are reads. Two evaluations that read the same dependency each have it evaluated and observed, since a module may answer each of them differently. Return the same result for the same input during one evaluation, and pass values that change through the context.
 
 ### Register a module
 
@@ -1158,6 +1158,9 @@ Cargo can only package the provider after that exact base crate version is visib
 - A schema validation answers through the new `evaluate`, so modules observe it, and its result follows what `after_evaluation` returns. A mutation whose condition fails, such as one reading a dependency cycle, fails the value closed with one `refineError`, where before it failed only itself. Checks in code run after the evaluation.
 - A failed evaluation is named as a successful one would be: its `key` and `feature_key` name the feature a module's `before_evaluation` redirected to, where they named the feature asked for before, and observers get the context the modules left. The `before_evaluation` phase applies whole or not at all, so when one module panics, none of the phase's changes apply, and the evaluation is named as asked and observed with the context it began with.
 - A dependency read twice in one evaluation is evaluated once whatever the context holds. A context with a negative zero, an infinity or a NaN made it evaluate, and reach `after_evaluation`, twice before.
+- An evaluation that fails while evaluating, such as one whose `bucketBy` cannot be read or whose bucket key hook panicked, never reaches `after_evaluation` and keeps the call's default variation or variable value. A variation or a variable whose flag failed reports one `evaluation_error`, where an unreadable `bucketBy` reported two and went through `after_evaluation` before.
+- A package evaluation's `evaluation_error`, from the module API's `read`, `evaluate` or `match_conditions`, reaches every diagnostic subscriber, the calling module's own included, as a getter's does. The calling module's own subscription missed it before.
+- Two threads adding modules with one name at once add one of them and report `duplicate_module` for the others, whose setup never runs. Both could be added before.
 - `get_feature_evaluations` evaluates a variation only for a feature with variations, as JavaScript does, so modules see no variation evaluation of a feature without them. The result changes too: a feature without variations no longer has a `variation`, where a default or sticky variation appeared before.
 
 ### Release notes for 3.1.0
