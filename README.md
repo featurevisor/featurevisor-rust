@@ -547,7 +547,7 @@ Every evaluation has a type, a `key` and a reason. `key` names the datafile entr
 - `variable_override_paths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
 - `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
 - `error` when evaluation failed
-- `details`, a package's answer, such as a [schema](#schemas) validation's
+- `details`, a package's answer, such as a [schema](#schemas) validation's, shared behind an `Arc`
 
 ### Evaluation reasons
 
@@ -1152,10 +1152,12 @@ Cargo can only package the provider after that exact base crate version is visib
 ### Release notes for the next release
 
 - Every evaluation runs four phases once each: `before_evaluation`, the evaluation, `after_evaluation` and the new `observe_evaluation`, which sees what the caller gets with where it came from, `Application`, `Dependency` or `Bulk`, in `ObserveEvaluationOptions`, which `ObserveEvaluationOptions::new` builds for a test of an observer. A panic in it reports `module_observer_error` once per module and datafile revision.
-- `Evaluation` gained public fields, `key`, the entry it read, and `details`, a package's answer, and `type_name()`. No code outside the crate can build an `Evaluation` with a struct literal, since it has private fields, so this breaks nothing. A package's evaluation writes its own type as `type`, such as `schema`, and every evaluation written as JSON reads back equal, a global variable's included, whose absent `featureKey` failed to read before.
+- `Evaluation` gained public fields, `key`, the entry it read, and `details`, a package's answer behind an `Arc`, and `type_name()`. No code outside the crate can build an `Evaluation` with a struct literal, since it has private fields, so this breaks nothing. A package's evaluation writes its own type as `type`, such as `schema`, and every evaluation written as JSON reads back equal, a global variable's included, whose absent `featureKey` failed to read before.
 - `EvaluationReason` gained `Package`, a package's own reason written as its text, and `as_str()`. It was already `#[non_exhaustive]`. Text that names no other reason now reads as `Package`, where reading it failed before.
 - The module API's `evaluate` was renamed `read`, unchanged, and a new `evaluate` answers for a package's entry with a `PackageAnswer`, through `after_evaluation` and `observe_evaluation`, returning an `Evaluation`. Its scope's `failed()` says when a condition has failed the answer. A package written for the old `evaluate` no longer compiles, as `featurevisor-schemas` 3.1 would not with this release, which is why the two crates release together with exact versions. `after_evaluation` now sees package evaluations, so a module that changes every evaluation without checking its type changes those too.
 - A schema validation answers through the new `evaluate`, so modules observe it, and its result follows what `after_evaluation` returns. A mutation whose condition fails, such as one reading a dependency cycle, fails the value closed with one `refineError`, where before it failed only itself. Checks in code run after the evaluation.
+- A failed evaluation is named as a successful one would be: its `key` and `feature_key` name the feature a module's `before_evaluation` redirected to, where they named the feature asked for before, and observers get the context the modules left.
+- A dependency read twice in one evaluation is evaluated once whatever the context holds. A context with a negative zero, an infinity or a NaN made it evaluate, and reach `after_evaluation`, twice before.
 - `get_feature_evaluations` evaluates a variation only for a feature with variations, as JavaScript does, so modules see no variation evaluation of a feature without them. The result changes too: a feature without variations no longer has a `variation`, where a default or sticky variation appeared before.
 
 ### Release notes for 3.1.0
