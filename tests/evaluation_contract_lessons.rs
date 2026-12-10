@@ -593,3 +593,53 @@ fn diagnostic_subscriptions_change_safely_while_other_threads_report() {
     assert!(!f.is_enabled("missing", None));
     assert_eq!(*received.lock().unwrap(), before);
 }
+
+#[test]
+fn a_modules_change_to_one_evaluations_context_stays_with_that_evaluation() {
+    // Marks the context of each evaluation with its feature, and records what each saw.
+    struct Marks(Lines);
+    impl FeaturevisorModule for Marks {
+        fn before_evaluation(&self, mut options: EvaluateOptions) -> EvaluateOptions {
+            let marks: Vec<&String> = options
+                .context
+                .keys()
+                .filter(|key| key.starts_with("seen-"))
+                .collect();
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {marks:?}", options.feature_key));
+            options
+                .context
+                .insert(format!("seen-{}", options.feature_key), true.into());
+            options
+        }
+    }
+    let marks = Lines::default();
+    let f = instance(features(), &Lines::default());
+    let _added = f.add_module(Arc::new(Marks(Arc::clone(&marks))));
+
+    // One call's evaluations begin from the same context, never one a module changed.
+    f.get_feature_evaluations(None, &["paid".to_string(), "plain".to_string()], None);
+    assert!(f.is_enabled("paid", None));
+    for line in lines(&marks) {
+        assert!(line.ends_with("[]"), "{line}");
+    }
+    assert!(f
+        .get_context(None)
+        .keys()
+        .all(|key| !key.starts_with("seen-")));
+}
+
+#[test]
+fn a_closed_instances_evaluate_fails_an_answered_error_too() {
+    let f = instance(features(), &Lines::default());
+    let api = api_of(&f);
+    f.close();
+    drop(f);
+    let evaluation = api.evaluate(&PackageEvaluationRequest::new("test", "first"), |_| {
+        PackageAnswer::new("error")
+    });
+    assert_eq!(evaluation.reason, EvaluationReason::Error);
+    assert!(evaluation.error.unwrap().contains("PackageAnswer::failed"));
+}

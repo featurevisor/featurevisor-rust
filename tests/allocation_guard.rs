@@ -198,4 +198,36 @@ fn plain_getters_do_not_copy_rule_or_variation_payloads() {
         );
         f.close();
     }
+
+    // A getter's debug diagnostic, with the evaluation written out, is built only when
+    // something receives that level: a handler at warn costs a getter nothing more.
+    let datafile = json!({"schemaVersion":"4","revision":"debug","segments":{},"variables":{},
+        "features":{"flag":{"hash":"f","bucketBy":"userId","traffic":[
+            {"key":"all","conditions":"*","percentage":100000}]}}});
+    let at = |level: Option<featurevisor::LogLevel>| {
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(datafile.to_string())),
+            log_level: level,
+            on_diagnostic: level.map(|_| {
+                std::sync::Arc::new(|_: &featurevisor::Diagnostic| {})
+                    as featurevisor::DiagnosticHandler
+            }),
+            ..Default::default()
+        });
+        assert!(f.is_enabled("flag", Some(&context)));
+        counts(|| {
+            std::hint::black_box(f.is_enabled("flag", Some(&context)));
+        })
+    };
+    let (nobody, warn, debug) = (
+        at(None),
+        at(Some(featurevisor::LogLevel::Warn)),
+        at(Some(featurevisor::LogLevel::Debug)),
+    );
+    eprintln!("debug diagnostics: nobody {nobody:?}, warn {warn:?}, debug {debug:?}");
+    assert_eq!(
+        nobody.0, warn.0,
+        "a debug diagnostic nobody receives was built"
+    );
+    assert!(debug.0 > warn.0, "a received debug diagnostic: {debug:?}");
 }
