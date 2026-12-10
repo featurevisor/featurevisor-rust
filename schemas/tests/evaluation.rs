@@ -311,3 +311,42 @@ fn a_field_in_a_root_view_with_a_check_is_observed_once() {
     // The root's issues the check reads are a read, so only the validation is observed.
     assert_eq!(observed.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn a_field_in_a_view_stops_at_a_condition_that_failed() {
+    let f = cyclic();
+    let worded = Arc::new(Mutex::new(Vec::new()));
+    let words = Arc::clone(&worded);
+    let s = Schemas::with_options(
+        &f,
+        SchemasOptions::new().translate(move |issue, _| {
+            words.lock().unwrap().push(issue.code.clone());
+            None
+        }),
+    );
+    // The view's mutation reads a feature that reads itself, so the field's own issue,
+    // a type, is never worded: only the root issue of the value failed closed is.
+    let email = s
+        .get("cyclic")
+        .with_input(&json!({ "country": "NL" }), None)
+        .field("email");
+
+    let result = email.validate(&json!(5), None);
+
+    assert_eq!(
+        result
+            .issues
+            .iter()
+            .map(|issue| issue.code.as_str())
+            .collect::<Vec<_>>(),
+        ["refineError"]
+    );
+    assert_eq!(*worded.lock().unwrap(), ["refineError"]);
+    // Describing a field in the view keeps its rules as they are: the mutation that would
+    // make country required is not applied.
+    let country = s
+        .get("cyclic")
+        .with_input(&json!({ "country": "NL" }), None)
+        .field("country");
+    assert!(!country.constraints().required);
+}
