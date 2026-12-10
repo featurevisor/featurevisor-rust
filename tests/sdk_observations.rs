@@ -76,6 +76,9 @@ impl FeaturevisorModule for CaseModule {
         if let Some(context) = before.get("context") {
             options.context.extend(context_of(context));
         }
+        if let Some(redirect) = before["featureKey"].get(&options.feature_key) {
+            options.feature_key = redirect.as_str().unwrap().to_string();
+        }
         options
     }
 
@@ -275,7 +278,11 @@ fn check_module_spec(name: &str, spec: &Value) {
         "a module's",
     );
     if let Some(before) = spec.get("beforeEvaluation") {
-        known(before, &["context", "throwFor"], "beforeEvaluation's");
+        known(
+            before,
+            &["context", "throwFor", "featureKey"],
+            "beforeEvaluation's",
+        );
     }
     if let Some(after) = spec.get("afterEvaluation") {
         known(after, &["type", "set"], "afterEvaluation's");

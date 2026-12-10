@@ -622,7 +622,7 @@ fn transformed_ancestor_only_cycles_on_next_prerequisite() {
 }
 
 #[test]
-fn negative_zero_context_conservatively_skips_memo() {
+fn every_context_is_memoized_whatever_its_values() {
     let datafile = json!({
         "schemaVersion":"2", "revision":"negative-zero", "segments":{}, "features":{},
         "variables": {
@@ -633,23 +633,35 @@ fn negative_zero_context_conservatively_skips_memo() {
             ]}
         }
     });
-    let visits = Arc::new(Mutex::new(Vec::new()));
-    let mut context = std::collections::HashMap::new();
-    context.insert("value".to_string(), AttributeValue::Double(-0.0));
-    let f = create_featurevisor(FeaturevisorOptions {
-        context: Some(context),
-        datafile: Some(DatafileInput::Json(datafile.to_string())),
-        modules: vec![Arc::new(SessionModule {
-            visits: Arc::clone(&visits),
-            transform_context: false,
-            instance: Arc::new(Mutex::new(None)),
-            reentered: Arc::new(AtomicBool::new(false)),
-        })],
-        ..Default::default()
-    });
-    assert_eq!(
-        f.get_global_variable("root", None, None),
-        Some(VariableValue::Integer(1))
-    );
-    assert_eq!(visits.lock().unwrap().len(), 3);
+    // Doubles compare by their bits in the memo, so -0, NaN and infinities, and dates,
+    // are remembered as any other value is: the leaf is read once for both conditions.
+    for value in [
+        AttributeValue::Double(-0.0),
+        AttributeValue::Double(f64::NAN),
+        AttributeValue::Double(f64::INFINITY),
+        AttributeValue::Array(vec![AttributeValue::Double(f64::NAN)]),
+        AttributeValue::Date(
+            chrono::DateTime::parse_from_rfc3339("2026-12-09T10:00:00+01:00").unwrap(),
+        ),
+    ] {
+        let visits = Arc::new(Mutex::new(Vec::new()));
+        let mut context = std::collections::HashMap::new();
+        context.insert("value".to_string(), value.clone());
+        let f = create_featurevisor(FeaturevisorOptions {
+            context: Some(context),
+            datafile: Some(DatafileInput::Json(datafile.to_string())),
+            modules: vec![Arc::new(SessionModule {
+                visits: Arc::clone(&visits),
+                transform_context: false,
+                instance: Arc::new(Mutex::new(None)),
+                reentered: Arc::new(AtomicBool::new(false)),
+            })],
+            ..Default::default()
+        });
+        assert_eq!(
+            f.get_global_variable("root", None, None),
+            Some(VariableValue::Integer(1))
+        );
+        assert_eq!(visits.lock().unwrap().len(), 2, "{value:?}");
+    }
 }

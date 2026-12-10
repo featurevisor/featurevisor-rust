@@ -319,7 +319,7 @@ impl PartialEq for DependencyKey {
             && self.feature_key == other.feature_key
             && self.variable_key == other.variable_key
             && self.global_variable == other.global_variable
-            && self.context == other.context
+            && same_context(&self.context, &other.context)
             && Arc::ptr_eq(&self.sticky_features, &other.sticky_features)
             && Arc::ptr_eq(&self.sticky_variables, &other.sticky_variables)
             && self.datafile == other.datafile
@@ -481,22 +481,30 @@ impl DependencyKey {
     }
 }
 
-fn unsupported_attribute_for_memo(value: &AttributeValue) -> bool {
-    match value {
-        AttributeValue::Double(number) => {
-            !number.is_finite() || (*number == 0.0 && number.is_sign_negative())
+/// Whether two context values are the same input, for the memo: doubles by their bits, so
+/// `-0` and `0` stay apart and `NaN` is the same as itself, and the memo serves every
+/// context whatever it holds, as a session remembers its dependencies.
+fn same_value(left: &AttributeValue, right: &AttributeValue) -> bool {
+    match (left, right) {
+        (AttributeValue::Double(left), AttributeValue::Double(right)) => {
+            left.to_bits() == right.to_bits()
         }
-        AttributeValue::Array(values) => values.iter().any(unsupported_attribute_for_memo),
-        AttributeValue::Object(values) => values.values().any(unsupported_attribute_for_memo),
-        _ => false,
+        (AttributeValue::Array(left), AttributeValue::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_value(l, r))
+        }
+        (AttributeValue::Object(left), AttributeValue::Object(right)) => same_context(left, right),
+        _ => left == right,
     }
 }
 
-fn memo_inputs_supported(options: &EvaluateOptions) -> bool {
-    options
-        .context
-        .values()
-        .all(|value| !unsupported_attribute_for_memo(value))
+fn same_context(
+    left: &HashMap<String, AttributeValue>,
+    right: &HashMap<String, AttributeValue>,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .all(|(key, value)| right.get(key).is_some_and(|other| same_value(value, other)))
 }
 
 #[cfg(test)]
@@ -1184,7 +1192,6 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     let dependency_key = options
         .dependency_of
         .as_ref()
-        .filter(|_| memo_inputs_supported(&options))
         .map(|_| DependencyKey::from_options(&options));
     if let Some(key) = &dependency_key {
         if let Some(cached) = options
@@ -1199,7 +1206,6 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
             return cached;
         }
     }
-    let original = (!options.modules.is_empty()).then(|| options.clone());
     // The membership the after phase read, which says whether the observe phase reads it again.
     let mut observers = None;
     let result = (|| -> EvaluationResult<Evaluation> {
@@ -1320,7 +1326,10 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     })();
     let mut outcome = match result {
         Ok(evaluation) => evaluation,
-        Err(error) => error_evaluation(original.as_ref().unwrap_or(&options), error),
+        // Named as a successful evaluation would be: by the options after every
+        // before_evaluation that ran, so the feature a module redirected to is the one
+        // named, and observers get the context those modules left.
+        Err(error) => error_evaluation(&options, error),
     };
     // Observed once the evaluation's session has ended, on what the caller gets, so an
     // observer that evaluates starts a session of its own.
@@ -1357,9 +1366,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
         outcome.variable_schema = None;
     }
     if let Some(key) = dependency_key {
-        let stable = original
-            .as_ref()
-            .unwrap_or(&options)
+        let stable = options
             .live_state
             .as_ref()
             .map_or(true, |refresh| refresh().generation == start_generation);

@@ -887,3 +887,99 @@ fn an_observer_can_be_called_in_a_test_of_its_own() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].3, EvaluationSource::Dependency);
 }
+
+#[test]
+fn a_failed_evaluation_is_named_and_observed_as_a_successful_one_would_be() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&seen);
+    let (f, _, _) = setup(vec![Hooks {
+        name: "redirect",
+        before: Some(Box::new(|mut options| {
+            options.context.insert("region".into(), "eu".into());
+            if options.feature_key == "old" {
+                options.feature_key = "paid".into();
+            }
+            if options.variable_key.as_deref() == Some("former") {
+                options.variable_key = Some("theme".into());
+            }
+            options
+        })),
+        // Fails after evaluating, so the evaluation failed in the after phase.
+        after: Some(Box::new(|evaluation| {
+            if evaluation.key == "paid" || evaluation.key == "theme" {
+                panic!("after failed");
+            }
+            evaluation
+        })),
+        observe: Some(Box::new(move |evaluation, options| {
+            observed.lock().unwrap().push((
+                evaluation.key.clone(),
+                evaluation.feature_key.clone(),
+                evaluation.reason.clone(),
+                options.context.get("region").cloned(),
+            ));
+        })),
+    }]);
+
+    let flag = f.evaluate_flag("old", None);
+    let global = f.evaluate_global_variable("former", None, None);
+
+    assert_eq!(
+        (flag.key.as_str(), flag.feature_key.as_str(), &flag.reason),
+        ("paid", "paid", &EvaluationReason::Error)
+    );
+    assert_eq!(
+        (global.key.as_str(), global.variable_key.as_deref()),
+        ("theme", Some("theme"))
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (
+                "paid".to_string(),
+                "paid".to_string(),
+                EvaluationReason::Error,
+                Some("eu".into())
+            ),
+            (
+                "theme".to_string(),
+                String::new(),
+                EvaluationReason::Error,
+                Some("eu".into())
+            )
+        ]
+    );
+}
+
+#[test]
+fn a_dependency_read_twice_is_observed_once_whatever_the_context_holds() {
+    let seen: Seen = Arc::default();
+    let (_f, api, _) = setup(vec![recorder(&seen)]);
+    let readers = HashMap::new();
+    let mut context = context!("region" => "eu");
+    context.insert(
+        "ratio".into(),
+        featurevisor::AttributeValue::Double(f64::NAN),
+    );
+    context.insert("zero".into(), featurevisor::AttributeValue::Double(-0.0));
+    context.insert(
+        "since".into(),
+        featurevisor::AttributeValue::Date(
+            featurevisor::chrono::DateTime::parse_from_rfc3339("2026-12-09T10:00:00Z").unwrap(),
+        ),
+    );
+
+    api.evaluate(&request().with_context(context), |scope| {
+        scope.match_conditions(&json!([{ "feature": "paid" }]), &readers);
+        scope.match_conditions(&json!([{ "feature": "paid" }]), &readers);
+        PackageAnswer::new("answered")
+    });
+
+    let keys: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|seen| seen.1.clone())
+        .collect();
+    assert_eq!(keys, ["paid", "first"]);
+}
