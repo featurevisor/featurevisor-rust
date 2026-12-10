@@ -368,7 +368,7 @@ fn a_package_block_holding_a_segment_that_fails_closed_does_not_match_even_under
             !api.match_conditions(&conditions, Some(&context!("country" => "de")), &options),
             "{conditions}"
         );
-        let evaluated = api.evaluate(
+        let evaluated = api.read(
             &PackageEvaluationRequest::new("schema", "signUp"),
             |scope| scope.match_conditions(&conditions, &options.readers),
         );
@@ -412,7 +412,7 @@ fn a_package_comparison_written_wrongly_does_not_match_and_not_around_it_matches
                     matches,
                     "{conditions}"
                 );
-                let evaluated = api.evaluate(
+                let evaluated = api.read(
                     &PackageEvaluationRequest::new("schema", "signUp"),
                     |scope| scope.match_conditions(&conditions, &options.readers),
                 );

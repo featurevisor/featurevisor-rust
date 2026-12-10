@@ -5,7 +5,8 @@ use crate::conditions::{
 use crate::diagnostics::{Diagnostic, LogLevel};
 use crate::helpers::{context_value, panic_message};
 use crate::modules::{
-    ConditionReader, ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule,
+    ConditionReader, ConfigureBucketKeyOptions, ConfigureBucketValueOptions, EvaluationSource,
+    FeaturevisorModule, ObserveEvaluationOptions,
 };
 use crate::mutations::apply_variable_operations;
 use crate::supported::Readers;
@@ -32,9 +33,11 @@ pub enum EvaluationType {
     Variation,
     /// Evaluate one variable from the feature.
     Variable,
-    /// An entry of a datafile section, such as a schema, whose package reads
-    /// flags and variables through its conditions. It names only a
-    /// dependency's requester, in [`EvaluationDependency::entry`].
+    /// An entry of a datafile section, such as a schema, which its package
+    /// evaluates through [`crate::ModuleApi::evaluate`]. The entry's kind is the
+    /// evaluation's [`Evaluation::type_name`], and its kind and key are in
+    /// [`EvaluateOptions::entry`] and, for a dependency's requester,
+    /// [`EvaluationDependency::entry`].
     Entry,
 }
 
@@ -78,15 +81,73 @@ pub enum EvaluationReason {
     Allocated,
     /// An evaluation error prevented a normal result.
     Error,
+    /// A package's own reason, such as a schema validation's `valid`, `invalid`
+    /// or `schema_not_found`, which only a package's evaluation, of type
+    /// [`EvaluationType::Entry`], has. It is written as its text, as the other
+    /// reasons are, and a reason given as `&'static str` is kept without copying.
+    #[serde(untagged)]
+    Package(Cow<'static, str>),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Every reason but a package's own, with its text, which `as_str` and
+/// `package_reason` read both ways.
+const REASONS: [(EvaluationReason, &str); 17] = [
+    (EvaluationReason::FeatureNotFound, "feature_not_found"),
+    (EvaluationReason::Disabled, "disabled"),
+    (EvaluationReason::NoVariations, "no_variations"),
+    (EvaluationReason::VariationDisabled, "variation_disabled"),
+    (EvaluationReason::VariableNotFound, "variable_not_found"),
+    (EvaluationReason::VariableDefault, "variable_default"),
+    (EvaluationReason::VariableDisabled, "variable_disabled"),
+    (EvaluationReason::ConditionsUnmet, "conditions_unmet"),
+    (EvaluationReason::VariableComposed, "variable_composed"),
+    (
+        EvaluationReason::VariableOverrideVariation,
+        "variable_override_variation",
+    ),
+    (
+        EvaluationReason::VariableOverrideRule,
+        "variable_override_rule",
+    ),
+    (EvaluationReason::NoMatch, "no_match"),
+    (EvaluationReason::Forced, "forced"),
+    (EvaluationReason::Sticky, "sticky"),
+    (EvaluationReason::Rule, "rule"),
+    (EvaluationReason::Allocated, "allocated"),
+    (EvaluationReason::Error, "error"),
+];
+
+impl EvaluationReason {
+    /// The reason as JSON writes it, such as `feature_not_found`, or a package's
+    /// own, such as `valid`.
+    pub fn as_str(&self) -> &str {
+        if let Self::Package(reason) = self {
+            return reason;
+        }
+        REASONS
+            .iter()
+            .find(|(known, _)| known == self)
+            .map_or("", |(_, text)| text)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-/// Detailed result information for a flag, variation, or variable evaluation.
+/// Detailed result information for a flag, variation, variable or package
+/// evaluation. Every evaluation has a type, a key and a reason, and an error when
+/// the reason is [`EvaluationReason::Error`].
 #[allow(missing_docs)]
 pub struct Evaluation {
-    #[serde(rename = "type")]
+    // A package's evaluation writes its own type, from `package_type`, instead.
+    #[serde(rename = "type", skip_serializing_if = "is_entry")]
     pub evaluation_type: EvaluationType,
+    /// The datafile entry the evaluation read: the feature's key for flags,
+    /// variations and a feature's variables, the feature a module's
+    /// `before_evaluation` redirected to when one did, a global variable's own
+    /// key, and a package entry's key. A global variable's evaluation has an empty
+    /// `feature_key`, which tells it from a feature's variable of the same name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub feature_key: String,
     pub reason: EvaluationReason,
@@ -130,6 +191,18 @@ pub struct Evaluation {
     pub variable_override_path: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variable_override_paths: Option<Vec<Vec<String>>>,
+    /// A package's answer, such as a schema validation's `{ "valid": true }`.
+    /// Only a package's evaluation has it. Shared, so a package can answer the
+    /// same details every time without copying them.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_details"
+    )]
+    pub details: Option<Arc<JsonValue>>,
+    // A package's own type, such as `schema`, for every evaluation of type Entry and
+    // only for those, written as `type`. A boxed text keeps the evaluation small.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub(crate) package_type: Option<Box<str>>,
     #[serde(skip)]
     pub(crate) requirement_cycle: bool,
     #[serde(skip)]
@@ -174,6 +247,10 @@ pub struct EvaluateOptions {
     pub(crate) call_context: Context,
     pub(crate) synthetic_segment_gate: bool,
     pub(crate) entry: Option<DependencyEntry>,
+    /// Set for the reads `get_feature_evaluations` and
+    /// `get_global_variable_evaluations` make, passed down the call rather than
+    /// kept on the instance, since evaluations run on several threads at once.
+    pub(crate) bulk: bool,
 }
 
 #[derive(Clone)]
@@ -246,7 +323,7 @@ impl PartialEq for DependencyKey {
             && self.feature_key == other.feature_key
             && self.variable_key == other.variable_key
             && self.global_variable == other.global_variable
-            && self.context == other.context
+            && same_context(&self.context, &other.context)
             && Arc::ptr_eq(&self.sticky_features, &other.sticky_features)
             && Arc::ptr_eq(&self.sticky_variables, &other.sticky_variables)
             && self.datafile == other.datafile
@@ -408,22 +485,30 @@ impl DependencyKey {
     }
 }
 
-fn unsupported_attribute_for_memo(value: &AttributeValue) -> bool {
-    match value {
-        AttributeValue::Double(number) => {
-            !number.is_finite() || (*number == 0.0 && number.is_sign_negative())
+/// Whether two context values are the same input, for the memo: doubles by their bits, so
+/// `-0` and `0` stay apart and `NaN` is the same as itself, and the memo serves every
+/// context whatever it holds, as a session remembers its dependencies.
+fn same_value(left: &AttributeValue, right: &AttributeValue) -> bool {
+    match (left, right) {
+        (AttributeValue::Double(left), AttributeValue::Double(right)) => {
+            left.to_bits() == right.to_bits()
         }
-        AttributeValue::Array(values) => values.iter().any(unsupported_attribute_for_memo),
-        AttributeValue::Object(values) => values.values().any(unsupported_attribute_for_memo),
-        _ => false,
+        (AttributeValue::Array(left), AttributeValue::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_value(l, r))
+        }
+        (AttributeValue::Object(left), AttributeValue::Object(right)) => same_context(left, right),
+        _ => left == right,
     }
 }
 
-fn memo_inputs_supported(options: &EvaluateOptions) -> bool {
-    options
-        .context
-        .values()
-        .all(|value| !unsupported_attribute_for_memo(value))
+fn same_context(
+    left: &HashMap<String, AttributeValue>,
+    right: &HashMap<String, AttributeValue>,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .all(|(key, value)| right.get(key).is_some_and(|other| same_value(value, other)))
 }
 
 #[cfg(test)]
@@ -575,6 +660,7 @@ fn error_evaluation(options: &EvaluateOptions, error: EvaluationError) -> Evalua
         options.feature_key.clone(),
         EvaluationReason::Error,
     );
+    evaluation.key = entry_key(options);
     evaluation.variable_key = options.variable_key.clone();
     evaluation.requirement_cycle = matches!(error, EvaluationError::Dependency(_));
     evaluation.requirement_input_error = matches!(error, EvaluationError::Input(_));
@@ -697,7 +783,26 @@ impl EvaluationData {
     }
 }
 
-fn diag_for(evaluation: &Evaluation, level: LogLevel, code: &str, message: &str) -> Diagnostic {
+/// An evaluation as a diagnostic shows it: as a detailed getter returns it, with
+/// `key`, which a value getter's evaluation gets only where someone sees it, so it
+/// goes into the text here rather than into every evaluation.
+fn evaluation_json(evaluation: &Evaluation, options: &EvaluateOptions) -> JsonValue {
+    let mut value = serde_json::to_value(evaluation).unwrap_or(JsonValue::Null);
+    if evaluation.key.is_empty() {
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert("key".into(), JsonValue::String(entry_key(options)));
+        }
+    }
+    value
+}
+
+fn diag_for(
+    evaluation: &Evaluation,
+    options: &EvaluateOptions,
+    level: LogLevel,
+    code: &str,
+    message: &str,
+) -> Diagnostic {
     let mut diagnostic = Diagnostic::new(level, code, message);
     diagnostic.details.insert(
         "featureKey".to_string(),
@@ -718,7 +823,7 @@ fn diag_for(evaluation: &Evaluation, level: LogLevel, code: &str, message: &str)
     }
     diagnostic.details.insert(
         "evaluation".to_string(),
-        serde_json::to_value(evaluation).unwrap_or(JsonValue::Null),
+        evaluation_json(evaluation, options),
     );
     diagnostic
 }
@@ -736,9 +841,9 @@ fn apply_diagnostic(
         {
             let mut detailed = evaluation.clone();
             materialize_details(&mut detailed, options);
-            (options.report)(diag_for(&detailed, level, code, message));
+            (options.report)(diag_for(&detailed, options, level, code, message));
         } else {
-            (options.report)(diag_for(evaluation, level, code, message));
+            (options.report)(diag_for(evaluation, options, level, code, message));
         }
     }
 }
@@ -820,7 +925,7 @@ fn refresh_live_state(options: &mut EvaluateOptions) {
     options.seen_generation = live.generation;
 }
 
-fn module_options(options: &EvaluateOptions) -> EvaluateOptions {
+pub(crate) fn module_options(options: &EvaluateOptions) -> EvaluateOptions {
     let mut public = options.clone();
     public.session = Arc::new(EvaluationSession::default());
     public.live_state = None;
@@ -832,32 +937,224 @@ fn module_options(options: &EvaluateOptions) -> EvaluateOptions {
     public
 }
 
-fn restore_internal_options(options: &mut EvaluateOptions, previous: &EvaluateOptions) {
-    options.dependency_of = previous.dependency_of.clone();
-    options.dependency_purpose = previous.dependency_purpose;
-    options.global_variable = previous.global_variable;
-    options.plain_getter = previous.plain_getter;
-    options.sticky_features = previous.sticky_features.clone();
-    options.sticky_variables = previous.sticky_variables.clone();
-    options.session = Arc::clone(&previous.session);
-    options.data = Arc::clone(&previous.data);
-    options.modules = Arc::clone(&previous.modules);
-    options.module_source = previous.module_source.clone();
-    options.report = Arc::clone(&previous.report);
-    options.should_report = Arc::clone(&previous.should_report);
-    options.live_state = previous.live_state.clone();
-    options.segment_source = previous.segment_source.clone();
-    options.seen_generation = previous.seen_generation;
-    options.stored_context_snapshot = previous.stored_context_snapshot.clone();
-    options.call_context = previous.call_context.clone();
+/// Runs every module's `before_evaluation` in registration order, each on what the one
+/// before it returned, and applies what the last returned only once every module has: the
+/// phase applies whole or not at all, so a module that panics leaves none of the changes
+/// before it, and the failed evaluation is named and observed as the application asked.
+/// Modules see a copy without the SDK's own fields, made once for the phase, and only the
+/// fields a module can set come back. A package's type and entry stay its own.
+fn before_phase(
+    modules: &[Arc<dyn FeaturevisorModule>],
+    options: &mut EvaluateOptions,
+    package: bool,
+) -> EvaluationResult<()> {
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let mut phase = module_options(options);
+    for module in modules {
+        phase = callback(|| module.before_evaluation(phase))?;
+    }
+    if !package {
+        options.evaluation_type = phase.evaluation_type;
+    }
+    options.feature_key = phase.feature_key;
+    options.variable_key = phase.variable_key;
+    options.context = phase.context;
+    options.default_variation_value = phase.default_variation_value;
+    options.default_variable_value = phase.default_variable_value;
+    Ok(())
 }
 
 impl EvaluateOptions {
     /// The package's entry, such as schema `signUp`, when the evaluation is a
-    /// package's own, made by [`crate::ModuleApi::evaluate`], with an
-    /// [`EvaluationType::Entry`] type.
+    /// package's own, made by [`crate::ModuleApi::evaluate`] or
+    /// [`crate::ModuleApi::read`], with an [`EvaluationType::Entry`] type.
     pub fn entry(&self) -> Option<&DependencyEntry> {
         self.entry.as_ref()
+    }
+}
+
+fn serialize_details<S: serde::Serializer>(
+    details: &Option<Arc<JsonValue>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    details.as_deref().serialize(serializer)
+}
+
+fn is_entry(evaluation_type: &EvaluationType) -> bool {
+    *evaluation_type == EvaluationType::Entry
+}
+
+/// Read by hand, so a package's own type, such as `schema`, reads back as
+/// [`EvaluationType::Entry`] with that type kept, and a round trip is equal. Every
+/// other field reads as a derived reader would, an absent text as empty and an
+/// absent option as `None`.
+impl<'de> Deserialize<'de> for Evaluation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        type Fields = serde_json::Map<String, JsonValue>;
+        fn field<T: serde::de::DeserializeOwned + Default, E: Error>(
+            fields: &mut Fields,
+            key: &'static str,
+        ) -> Result<T, E> {
+            fields
+                .remove(key)
+                .map_or_else(|| Ok(T::default()), |value| serde_json::from_value(value))
+                .map_err(E::custom)
+        }
+        let mut fields = Fields::deserialize(deserializer)?;
+        let (evaluation_type, package_type) = match fields.remove("type") {
+            Some(JsonValue::String(text)) => match text.as_str() {
+                "flag" => (EvaluationType::Flag, None),
+                "variation" => (EvaluationType::Variation, None),
+                "variable" => (EvaluationType::Variable, None),
+                _ => (EvaluationType::Entry, Some(text.into_boxed_str())),
+            },
+            Some(other) => return Err(D::Error::custom(format!("invalid type {other}"))),
+            None => return Err(D::Error::missing_field("type")),
+        };
+        let reason = match fields.remove("reason") {
+            Some(value) => serde_json::from_value(value).map_err(D::Error::custom)?,
+            None => return Err(D::Error::missing_field("reason")),
+        };
+        let mut evaluation = basic(evaluation_type, field(&mut fields, "featureKey")?, reason);
+        evaluation.package_type = package_type;
+        evaluation.key = field(&mut fields, "key")?;
+        evaluation.bucket_key = field(&mut fields, "bucketKey")?;
+        evaluation.bucket_value = field(&mut fields, "bucketValue")?;
+        evaluation.rule_key = field(&mut fields, "ruleKey")?;
+        evaluation.error = field(&mut fields, "error")?;
+        evaluation.enabled = field(&mut fields, "enabled")?;
+        evaluation.traffic = field(&mut fields, "traffic")?;
+        evaluation.force_index = field(&mut fields, "forceIndex")?;
+        evaluation.force = field(&mut fields, "force")?;
+        evaluation.conditions = field(&mut fields, "conditions")?;
+        evaluation.sticky_feature = field(&mut fields, "stickyFeature")?;
+        evaluation.variation = field(&mut fields, "variation")?;
+        evaluation.variation_value = field(&mut fields, "variationValue")?;
+        evaluation.variable_key = field(&mut fields, "variableKey")?;
+        evaluation.variable_value = field(&mut fields, "variableValue")?;
+        evaluation.variable_schema = field(&mut fields, "variableSchema")?;
+        evaluation.variable = field(&mut fields, "variable")?;
+        evaluation.variable_override_index = field(&mut fields, "variableOverrideIndex")?;
+        evaluation.variable_override_key = field(&mut fields, "variableOverrideKey")?;
+        evaluation.variable_override_path = field(&mut fields, "variableOverridePath")?;
+        evaluation.variable_override_paths = field(&mut fields, "variableOverridePaths")?;
+        evaluation.details = field::<Option<JsonValue>, _>(&mut fields, "details")?.map(Arc::new);
+        Ok(evaluation)
+    }
+}
+
+impl Evaluation {
+    /// The evaluation's type as text, as JavaScript names it and JSON writes it:
+    /// `flag`, `variation` or `variable`, or for a package's evaluation, of type
+    /// [`EvaluationType::Entry`], the package's own type, such as `schema`, the
+    /// kind its request named. A module that reports evaluations of every type
+    /// names them by it.
+    pub fn type_name(&self) -> &str {
+        if let Some(package_type) = &self.package_type {
+            return package_type;
+        }
+        match self.evaluation_type {
+            EvaluationType::Flag => "flag",
+            EvaluationType::Variation => "variation",
+            EvaluationType::Variable => "variable",
+            EvaluationType::Entry => "entry",
+        }
+    }
+}
+
+/// The datafile entry an evaluation reads, its `key`: the feature's key, after
+/// every `before_evaluation`, or a global variable's own.
+fn entry_key(options: &EvaluateOptions) -> String {
+    if options.global_variable {
+        options.variable_key.clone().unwrap_or_default()
+    } else {
+        options.feature_key.clone()
+    }
+}
+
+/// A package's evaluation of its entry, its type and key moved in: the answer's
+/// reason and details, or `error` with the failure.
+pub(crate) fn package_evaluation(
+    package_type: String,
+    key: String,
+    reason: EvaluationReason,
+    details: Option<Arc<JsonValue>>,
+    error: Option<String>,
+) -> Evaluation {
+    let mut evaluation = basic(EvaluationType::Entry, String::new(), reason);
+    evaluation.key = key;
+    evaluation.details = details;
+    evaluation.error = error;
+    evaluation.package_type = Some(package_type.into_boxed_str());
+    evaluation
+}
+
+/// A package's reason from its text, `error` meaning what it means in every type.
+/// A package's reason from its text: a text another reason has, such as
+/// `feature_not_found`, is that reason, as reading it from JSON gives it.
+pub(crate) fn package_reason(reason: Cow<'static, str>) -> EvaluationReason {
+    REASONS
+        .iter()
+        .find(|(_, text)| *text == reason)
+        .map_or(EvaluationReason::Package(reason), |(known, _)| {
+            known.clone()
+        })
+}
+
+/// Hands an evaluation the caller gets to every module in `observers`, with where it
+/// came from: `dependency` when another evaluation asked for it, `bulk` for the reads
+/// the bulk getters make, and `application` otherwise. A dependency that failed is
+/// not handed on, since its failure reaches the evaluation that asked for it. An
+/// observer that panics changes nothing, and is reported once per module and
+/// datafile revision.
+pub(crate) fn observe(
+    observers: &[Arc<dyn FeaturevisorModule>],
+    evaluation: &Evaluation,
+    options: &EvaluateOptions,
+) {
+    if options.dependency_of.is_some()
+        && (evaluation.requirement_cycle || evaluation.requirement_input_error)
+    {
+        return;
+    }
+    let source = if options.dependency_of.is_some() {
+        EvaluationSource::Dependency
+    } else if options.bulk {
+        EvaluationSource::Bulk
+    } else {
+        EvaluationSource::Application
+    };
+    let observed = ObserveEvaluationOptions::new(source, &options.context);
+    for module in observers {
+        let Err(error) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            module.observe_evaluation(evaluation, &observed)
+        })) else {
+            continue;
+        };
+        let first = options
+            .module_source
+            .as_ref()
+            .map_or(true, |source| source.first_observer_failure(module));
+        if !first {
+            continue;
+        }
+        let mut diagnostic = Diagnostic::new(
+            LogLevel::Error,
+            "module_observer_error",
+            "observeEvaluation failed",
+        );
+        diagnostic.module_name = module.name().map(str::to_string);
+        diagnostic.original_error = Some(panic_message(error.as_ref()));
+        diagnostic
+            .details
+            .insert("type".into(), evaluation.type_name().into());
+        diagnostic
+            .details
+            .insert("key".into(), JsonValue::String(evaluation.key.clone()));
+        (options.report)(diagnostic);
     }
 }
 
@@ -865,14 +1162,7 @@ impl EvaluateOptions {
 /// for a package's own entry, keeping what each module's options would otherwise lose.
 pub(crate) fn before_modules(mut options: EvaluateOptions) -> Result<EvaluateOptions, String> {
     let modules = Arc::clone(&options.modules);
-    for module in modules.iter() {
-        let previous = options.clone();
-        options = callback(|| module.before_evaluation(module_options(&options)))
-            .map_err(|error| error.to_string())?;
-        restore_internal_options(&mut options, &previous);
-        options.evaluation_type = previous.evaluation_type;
-        options.entry = previous.entry.clone();
-    }
+    before_phase(&modules, &mut options, true).map_err(|error| error.to_string())?;
     if !modules.is_empty() {
         if let Some(refresh) = &options.live_state {
             let current = refresh();
@@ -904,6 +1194,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
             options.feature_key.clone(),
             EvaluationReason::Error,
         );
+        cycle.key = entry_key(&options);
         cycle.variable_key = options.variable_key.clone();
         cycle.error = Some(message.to_string());
         cycle.requirement_cycle = true;
@@ -913,7 +1204,6 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     let dependency_key = options
         .dependency_of
         .as_ref()
-        .filter(|_| memo_inputs_supported(&options))
         .map(|_| DependencyKey::from_options(&options));
     if let Some(key) = &dependency_key {
         if let Some(cached) = options
@@ -928,14 +1218,11 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
             return cached;
         }
     }
-    let original = (!options.modules.is_empty()).then(|| options.clone());
+    // The membership the after phase read, which says whether the observe phase reads it again.
+    let mut observers = None;
     let result = (|| -> EvaluationResult<Evaluation> {
         let modules = Arc::clone(&options.modules);
-        for module in modules.iter() {
-            let previous = options.clone();
-            options = callback(|| module.before_evaluation(module_options(&options)))?;
-            restore_internal_options(&mut options, &previous);
-        }
+        before_phase(&modules, &mut options, false)?;
         if let Some(original_frame) = &module_frame {
             let transformed_frame = EvaluationFrameIdentity::from_options(&options);
             if &transformed_frame != original_frame {
@@ -960,28 +1247,28 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
             .as_ref()
             .map(|source| source.modules())
             .unwrap_or_else(|| Arc::clone(&options.modules));
+        // `key` goes on what someone sees: a detailed getter's caller, a module or an
+        // observer. A value getter's evaluation is seen by nobody.
+        if !options.plain_getter || !after_modules.is_empty() {
+            evaluation.key = entry_key(&options);
+        }
         if !after_modules.is_empty() {
             materialize_details(&mut evaluation, &options);
         }
-        if let Some(default) = options.default_variation_value.clone() {
-            if evaluation.evaluation_type == EvaluationType::Variation
-                && evaluation.variation_value.is_none()
-                && evaluation.variation.is_none()
-            {
-                evaluation.variation_value = Some(default);
+        apply_defaults(&mut evaluation, &options);
+        if !after_modules.is_empty() {
+            // One copy for the phase, which every module reads.
+            let view = module_options(&options);
+            for module in after_modules.iter() {
+                evaluation = callback(|| module.after_evaluation(evaluation, &view))?;
+                // A new evaluation without a key keeps the one it replaced, before the next
+                // module or an observer sees it. It is the key set above.
+                if evaluation.key.is_empty() {
+                    evaluation.key = entry_key(&options);
+                }
             }
         }
-        if let Some(default) = options.default_variable_value.clone() {
-            if evaluation.evaluation_type == EvaluationType::Variable
-                && evaluation.variable_value.is_none()
-            {
-                evaluation.variable_value = Some(default);
-            }
-        }
-        for module in after_modules.iter() {
-            evaluation =
-                callback(|| module.after_evaluation(evaluation, &module_options(&options)))?;
-        }
+        observers = Some(after_modules);
         if options.global_variable {
             if evaluation.reason != EvaluationReason::Sticky
                 && evaluation
@@ -989,6 +1276,8 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                     .as_ref()
                     .is_some_and(|variable| variable.deprecated == Some(true))
             {
+                // Its handlers may add a module, so the observe phase reads the membership.
+                observers = None;
                 let variable_key = evaluation.variable_key.clone().unwrap_or_default();
                 let mut diagnostic = Diagnostic::new(
                     LogLevel::Warn,
@@ -1000,11 +1289,12 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                     .insert("variableKey".to_string(), JsonValue::String(variable_key));
                 diagnostic.details.insert(
                     "evaluation".to_string(),
-                    serde_json::to_value(&evaluation).unwrap_or(JsonValue::Null),
+                    evaluation_json(&evaluation, &options),
                 );
                 options.report.as_ref()(diagnostic);
             }
             if (options.should_report)(LogLevel::Debug) {
+                observers = None;
                 let mut diagnostic = Diagnostic::new(
                     LogLevel::Debug,
                     format_reason(&evaluation.reason),
@@ -1027,11 +1317,10 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                     detailed
                 });
                 let diagnostic_evaluation = enriched.as_ref().unwrap_or(&evaluation);
-                diagnostic.details = serde_json::to_value(diagnostic_evaluation)
-                    .ok()
-                    .and_then(|value| value.as_object().cloned())
-                    .map(|value| value.into_iter().collect())
-                    .unwrap_or_default();
+                diagnostic.details = match evaluation_json(diagnostic_evaluation, &options) {
+                    JsonValue::Object(fields) => fields.into_iter().collect(),
+                    _ => HashMap::new(),
+                };
                 options.report.as_ref()(diagnostic);
             }
         }
@@ -1042,8 +1331,42 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     })();
     let mut outcome = match result {
         Ok(evaluation) => evaluation,
-        Err(error) => error_evaluation(original.as_ref().unwrap_or(&options), error),
+        // Named as a successful evaluation would be: by the options after every
+        // before_evaluation that ran, so the feature a module redirected to is the one
+        // named, and observers get the context those modules left.
+        Err(error) => {
+            let mut evaluation = error_evaluation(&options, error);
+            // The call's default applies whatever failed: a module's phase, the evaluation
+            // itself or its dependencies. A dependency read for another evaluation runs
+            // without the caller's defaults, so it never gets them.
+            apply_defaults(&mut evaluation, &options);
+            evaluation
+        }
     };
+    // Observed once the evaluation's session has ended, on what the caller gets, so an
+    // observer that evaluates starts a session of its own.
+    drop(frames);
+    // The observe phase uses the membership installed when it starts, as every phase
+    // does, so a module the after phase removed and closed no longer observes. It is
+    // read again unless the after phase had no modules and nothing of the application's
+    // ran since, such as a diagnostic's handler: then nothing could have installed one,
+    // and a getter without modules reads nothing more.
+    let observers = match observers {
+        Some(after) if after.is_empty() => after,
+        _ => options
+            .module_source
+            .as_ref()
+            .map(|source| source.modules())
+            .unwrap_or_else(|| Arc::clone(&options.modules)),
+    };
+    if !observers.is_empty() {
+        // A module that joined after the after phase, with none before it, sees a value
+        // getter's evaluation, which has no key until someone sees it.
+        if outcome.key.is_empty() {
+            outcome.key = entry_key(&options);
+        }
+        observe(&observers, &outcome, &options);
+    }
     if options.dependency_of.is_some() && options.evaluation_type == EvaluationType::Variable {
         // Memoize ordinary getter values, including failed JSON reads, rather
         // than decoding the raw evaluation again on every dependency hit.
@@ -1061,9 +1384,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
         outcome.variable_schema = None;
     }
     if let Some(key) = dependency_key {
-        let stable = original
-            .as_ref()
-            .unwrap_or(&options)
+        let stable = options
             .live_state
             .as_ref()
             .map_or(true, |refresh| refresh().generation == start_generation);
@@ -1077,6 +1398,25 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
         }
     }
     outcome
+}
+
+/// The call's default variation or variable value, for an evaluation that found none.
+fn apply_defaults(evaluation: &mut Evaluation, options: &EvaluateOptions) {
+    if let Some(default) = &options.default_variation_value {
+        if evaluation.evaluation_type == EvaluationType::Variation
+            && evaluation.variation_value.is_none()
+            && evaluation.variation.is_none()
+        {
+            evaluation.variation_value = Some(default.clone());
+        }
+    }
+    if let Some(default) = &options.default_variable_value {
+        if evaluation.evaluation_type == EvaluationType::Variable
+            && evaluation.variable_value.is_none()
+        {
+            evaluation.variable_value = Some(default.clone());
+        }
+    }
 }
 
 fn minimal_dependency_evaluation(evaluation: &Evaluation) -> Evaluation {
@@ -1122,11 +1462,13 @@ fn evaluate_feature(options: &EvaluateOptions, flag_only: bool) -> EvaluationRes
     let report = options.report.as_ref();
 
     if type_ != EvaluationType::Flag {
-        // Preserve the outer getter identity for all dependency callbacks.
+        // Preserve the outer getter identity for all dependency callbacks. A flag that fails
+        // fails this evaluation, which reports it once: every failure is an `Err` here.
         let flag = evaluate_feature(options, true)?;
         if flag.enabled == Some(false) {
             let mut evaluation = Evaluation {
                 evaluation_type: type_,
+                key: String::new(),
                 feature_key: key.clone(),
                 reason: EvaluationReason::Disabled,
                 bucket_key: None,
@@ -1149,6 +1491,8 @@ fn evaluate_feature(options: &EvaluateOptions, flag_only: bool) -> EvaluationRes
                 variable_override_key: None,
                 variable_override_path: None,
                 variable_override_paths: None,
+                details: None,
+                package_type: None,
                 requirement_cycle: false,
                 requirement_input_error: false,
                 deferred_traffic_index: None,
@@ -1198,6 +1542,7 @@ fn evaluate_feature(options: &EvaluateOptions, flag_only: bool) -> EvaluationRes
         if type_ == EvaluationType::Flag {
             let evaluation = Evaluation {
                 evaluation_type: type_,
+                key: String::new(),
                 feature_key: key.clone(),
                 reason: EvaluationReason::Sticky,
                 bucket_key: None,
@@ -1220,6 +1565,8 @@ fn evaluate_feature(options: &EvaluateOptions, flag_only: bool) -> EvaluationRes
                 variable_override_key: None,
                 variable_override_path: None,
                 variable_override_paths: None,
+                details: None,
+                package_type: None,
                 requirement_cycle: false,
                 requirement_input_error: false,
                 deferred_traffic_index: None,
@@ -1443,21 +1790,10 @@ fn evaluate_feature(options: &EvaluateOptions, flag_only: bool) -> EvaluationRes
         return Ok(evaluation);
     }
 
-    let mut bucket_key = match get_bucket_key(&key, &feature.bucket_by, &options.context, report) {
-        Ok(bucket_key) => bucket_key,
-        Err(error) => {
-            let mut evaluation = basic(type_, key.clone(), EvaluationReason::Error);
-            evaluation.error = Some(error);
-            apply_diagnostic(
-                options,
-                &evaluation,
-                LogLevel::Error,
-                "evaluation_error",
-                "Error during evaluation",
-            );
-            return Ok(evaluation);
-        }
-    };
+    // A failure while evaluating fails the evaluation, as a bucket key hook's panic does: it
+    // skips after_evaluation, and a variation or variable whose flag failed reports it once.
+    let mut bucket_key = get_bucket_key(&key, &feature.bucket_by, &options.context, report)
+        .map_err(EvaluationError::Evaluation)?;
     let bucket_key_modules = options
         .module_source
         .as_ref()
@@ -1797,6 +2133,7 @@ fn basic(
 ) -> Evaluation {
     Evaluation {
         evaluation_type,
+        key: String::new(),
         feature_key,
         reason,
         bucket_key: None,
@@ -1819,6 +2156,8 @@ fn basic(
         variable_override_key: None,
         variable_override_path: None,
         variable_override_paths: None,
+        details: None,
+        package_type: None,
         requirement_cycle: false,
         requirement_input_error: false,
         deferred_traffic_index: None,
@@ -1849,10 +2188,7 @@ fn variable_evaluation(
     evaluation
 }
 fn format_reason(reason: &EvaluationReason) -> String {
-    serde_json::to_string(reason)
-        .unwrap_or_else(|_| "evaluation".to_string())
-        .trim_matches('"')
-        .to_string()
+    reason.as_str().to_string()
 }
 
 fn variable_selector_matches(
@@ -2781,16 +3117,20 @@ pub(crate) fn evaluate_all(
                 feature_key: key.clone(),
                 ..options.clone()
             });
-            let variation = evaluate_with_modules(EvaluateOptions {
-                evaluation_type: EvaluationType::Variation,
-                feature_key: key.clone(),
-                ..options.clone()
-            });
-            let variables = options
-                .data
-                .datafile
-                .features
-                .get(key)
+            let feature = options.data.datafile.features.get(key);
+            // A variation only for a feature that has some, as JavaScript reads it, so
+            // modules and observers see no evaluation nobody asked for.
+            let variation = feature
+                .and_then(|feature| feature.variations.as_ref())
+                .is_some_and(|variations| !variations.is_empty())
+                .then(|| {
+                    evaluate_with_modules(EvaluateOptions {
+                        evaluation_type: EvaluationType::Variation,
+                        feature_key: key.clone(),
+                        ..options.clone()
+                    })
+                });
+            let variables = feature
                 .and_then(|feature| feature.variables_schema.as_ref())
                 .map(|schemas| {
                     schemas
@@ -2812,9 +3152,11 @@ pub(crate) fn evaluate_all(
                 key.clone(),
                 EvaluatedFeature {
                     enabled: flag.enabled.unwrap_or(false),
-                    variation: variation
-                        .variation_value
-                        .or_else(|| variation.variation.map(|value| value.value)),
+                    variation: variation.and_then(|variation| {
+                        variation
+                            .variation_value
+                            .or_else(|| variation.variation.map(|value| value.value))
+                    }),
                     variables,
                 },
             )

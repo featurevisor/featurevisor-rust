@@ -53,7 +53,12 @@ fn unmet_feature_prerequisites_use_the_same_reason_in_evaluations_and_diagnostic
 
 #[test]
 fn required_is_not_an_evaluation_reason_alias() {
-    assert!(serde_json::from_value::<EvaluationReason>(json!("required")).is_err());
+    // A reason no feature evaluation has reads as a package's own, never as a feature's.
+    assert_eq!(
+        serde_json::from_value::<EvaluationReason>(json!("required")).unwrap(),
+        EvaluationReason::Package("required".into())
+    );
+    assert!(serde_json::from_value::<EvaluationReason>(json!(5)).is_err());
     assert_eq!(
         serde_json::from_value::<EvaluationReason>(json!("conditions_unmet")).unwrap(),
         EvaluationReason::ConditionsUnmet

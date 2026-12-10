@@ -145,7 +145,7 @@ fn run(fixture: &Value, case: &Value, given: &Value, form: &str) -> usize {
             request = request.with_context(context.clone());
         }
         let readers = readers_of(names, &input);
-        api.evaluate(&request, |scope| {
+        api.read(&request, |scope| {
             scope.match_conditions(conditions, &readers)
         })
     };

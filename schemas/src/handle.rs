@@ -10,7 +10,7 @@ use crate::store::{self, Store, Walk};
 use crate::values;
 use crate::views;
 use crate::{CheckError, Core, HandleOptions};
-use featurevisor::Context;
+use featurevisor::{Context, EvaluationReason, PackageAnswer};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::any::Any;
@@ -42,11 +42,13 @@ struct Check {
 
 struct Located {
     validate: Validator,
-    node: Value,
+    // Shared, since only checks in code read it, and copying a schema on every
+    // validation cost more than validating it.
+    node: Arc<Value>,
     lookup: Lookup,
 }
 
-type FieldCache = Option<(Option<String>, Validator, Value, Lookup)>;
+type FieldCache = Option<(Option<String>, Validator, Arc<Value>, Lookup)>;
 
 #[derive(Default)]
 struct Memo {
@@ -134,39 +136,23 @@ impl SchemaHandle {
     /// Validates a value. Checks in code run in order, after the rules.
     /// A context given is merged over the instance's.
     pub fn validate(&self, value: &Value, context: Option<&Context>) -> ValidationResult {
-        // The rules and the checks in code run in the schema's evaluation.
-        self.evaluated(context, |sources, matcher| {
-            self.validate_in(value, context, sources, matcher)
-        })
-    }
-
-    fn validate_in(
-        &self,
-        value: &Value,
-        context: Option<&Context>,
-        sources: &Sources,
-        matcher: Matcher<'_>,
-    ) -> ValidationResult {
-        let store = self.store();
-        let mut run = Run::new(
-            &self.inner.key,
-            sources,
-            self.inner.core.translate.as_ref(),
-            store,
-            matcher,
-        );
-        let located = self.apply_rules(value, &mut run);
-        // Last, once mutations have named their issues.
-        engine::translate(&mut run, 0);
+        // The rules answer in the schema's evaluation, which modules see through every
+        // phase, and checks in code run after it.
+        let (rule_issues, located, sources) = self.answered(value, context);
         let checks = if located.is_some() {
             self.checks()
         } else {
             Vec::new()
         };
         let Some(located) = located.filter(|_| !checks.is_empty()) else {
-            return ValidationResult { issues: run.issues };
+            return ValidationResult {
+                issues: rule_issues,
+            };
         };
-        let rule_issues = run.issues;
+        let store = self.store();
+        let sources = &sources;
+        // After the evaluation, so wording a check's issue matches no conditions.
+        let matcher: Matcher<'_> = &|_, _| false;
         // In a view from the root, a field's checks see the whole input with the value in its place,
         // as they would validating the schema, and the issues of the fields they read hold them back.
         let whole = self.is_root_view();
@@ -238,6 +224,105 @@ impl SchemaHandle {
             }
         }
         ValidationResult { issues }
+    }
+
+    /// Validates the value against the schema's rules in the schema's evaluation, as an
+    /// answer, so modules see it through every phase and observers count it, and keeps
+    /// what comes back: `valid` drops the rules' issues, and an evaluation that failed, or
+    /// `invalid` with no issue to show, fails the value closed with one `refineError` at
+    /// the root, since no value can be shown to meet rules that could not be read. The
+    /// schema resolves once, and its hash comes from what resolved.
+    fn answered(
+        &self,
+        value: &Value,
+        given: Option<&Context>,
+    ) -> (Vec<Issue>, Option<Located>, Sources) {
+        let store = self.store();
+        let merged = self.context_for(given);
+        let mut ran = None;
+        let evaluation = store.evaluate(
+            &self.inner.key,
+            Some(&merged),
+            |context, matcher, failed| {
+                let root = store.resolve(&self.inner.key);
+                let sources = self.sources(context);
+                let mut run = Run::new(
+                    &self.inner.key,
+                    &sources,
+                    self.inner.core.translate.as_ref(),
+                    store,
+                    matcher,
+                );
+                // A condition that failed fails the value closed, so nothing words the rest.
+                run.halted = failed;
+                let located = self.apply_rules(value, &mut run, root.as_ref());
+                if failed() {
+                    ran = Some((Vec::new(), None, sources));
+                    return PackageAnswer::new("invalid");
+                }
+                // Last, once mutations have named their issues.
+                engine::translate(&mut run, 0);
+                let answer = match &root {
+                    // A valid answer is the same every time, so it is shared.
+                    Some((node, _)) if !run.failed => {
+                        match store.valid_details(&self.inner.key, node) {
+                            Some(details) => PackageAnswer::new("valid").with_details(details),
+                            None => validation_answer(&run, Some(node)),
+                        }
+                    }
+                    _ => validation_answer(&run, root.as_ref().map(|(node, _)| &**node)),
+                };
+                let issues = run.issues;
+                ran = Some((issues, located, sources));
+                answer
+            },
+        );
+        let (mut issues, mut located, sources) =
+            ran.unwrap_or_else(|| (Vec::new(), None, self.sources(&merged)));
+        match &evaluation.reason {
+            EvaluationReason::Package(reason) if reason == "valid" => issues.clear(),
+            reason if *reason == EvaluationReason::Error || issues.is_empty() => {
+                located = None;
+                let mut run = Run::new(
+                    &self.inner.key,
+                    &sources,
+                    self.inner.core.translate.as_ref(),
+                    store,
+                    &|_, _| false,
+                );
+                let at = Position {
+                    path: Vec::new(),
+                    lookup: Lookup::default(),
+                };
+                engine::report(&mut run, &at, "refineError", Map::new(), None);
+                engine::translate(&mut run, 0);
+                issues = run.issues;
+            }
+            _ => {}
+        }
+        (issues, located, sources)
+    }
+
+    /// The context a call evaluates with: a view's, with one given to the call merged over it.
+    fn context_for(&self, given: Option<&Context>) -> Context {
+        let mut merged = self
+            .inner
+            .view
+            .as_ref()
+            .map(|view| view.context.clone())
+            .unwrap_or_default();
+        merged.extend(given.cloned().unwrap_or_default());
+        merged
+    }
+
+    /// Where messages come from, with the evaluation's context for a translator.
+    fn sources(&self, context: &Context) -> Sources {
+        let context = context.clone();
+        Sources {
+            form: Arc::clone(&self.inner.form),
+            app: Arc::clone(&self.inner.core.messages),
+            info: MessageInfo::new(move || context.clone()),
+        }
     }
 
     /// Whether a value passes.
@@ -433,31 +518,16 @@ impl SchemaHandle {
         }))
     }
 
-    /// Runs the body with the sources and matcher of the schema's package evaluation, so
-    /// modules see it and its conditions read the context they leave. A view's context
-    /// comes first, with one given to the call merged over it.
-    fn evaluated<T>(
-        &self,
-        given: Option<&Context>,
-        body: impl FnOnce(&Sources, Matcher<'_>) -> T,
-    ) -> T {
-        let mut merged = self
-            .inner
-            .view
-            .as_ref()
-            .map(|view| view.context.clone())
-            .unwrap_or_default();
-        merged.extend(given.cloned().unwrap_or_default());
-        self.store()
-            .evaluate(&self.inner.key, Some(&merged), |context, matcher| {
-                let context = context.clone();
-                let sources = Sources {
-                    form: Arc::clone(&self.inner.form),
-                    app: Arc::clone(&self.inner.core.messages),
-                    info: MessageInfo::new(move || context.clone()),
-                };
-                body(&sources, matcher)
-            })
+    /// Runs the body with the sources and matcher of a read of the schema, so modules'
+    /// `before_evaluation` sees it and its conditions read the context they leave, for
+    /// what answers nothing on its own. A view's context comes first, with one given to
+    /// the call merged over it.
+    fn read<T>(&self, given: Option<&Context>, body: impl FnOnce(&Sources, Matcher<'_>) -> T) -> T {
+        self.store().read(
+            &self.inner.key,
+            Some(&self.context_for(given)),
+            |context, matcher| body(&self.sources(context), matcher),
+        )
     }
 
     fn check_info(&self, context: Option<&Context>) -> CheckInfo {
@@ -469,20 +539,25 @@ impl SchemaHandle {
             .unwrap_or(Value::Null);
         CheckInfo {
             input,
-            context: self.evaluated(context, |sources, _| sources.info.context().clone()),
+            context: self.read(context, |sources, _| sources.info.context().clone()),
         }
     }
 
     /// Where this handle's field sits in its schema, or None when the datafile lacks
     /// it. In a view, the fields around it read the view's values, with the value
     /// being validated in the field's place.
-    fn locate(&self, value: &Value, run: &Run<'_>) -> Option<Located> {
+    fn locate(
+        &self,
+        value: &Value,
+        run: &Run<'_>,
+        root: Option<&(Arc<Value>, Validator)>,
+    ) -> Option<Located> {
         let store = self.store();
-        let (node, validate) = store.resolve(&self.inner.key)?;
+        let (node, validate) = root?.clone();
         if self.inner.steps.is_empty() && self.inner.view.is_none() {
             return Some(Located {
                 validate,
-                node: (*node).clone(),
+                node,
                 lookup: Lookup::default(),
             });
         }
@@ -493,7 +568,7 @@ impl SchemaHandle {
                 if *cached == version {
                     return Some(Located {
                         validate: Arc::clone(validate),
-                        node: node.clone(),
+                        node: Arc::clone(node),
                         lookup: lookup.clone(),
                     });
                 }
@@ -501,15 +576,16 @@ impl SchemaHandle {
             let field = store::locate(store, &node, &self.inner.steps, &[], &[], None)?;
             let validate = engine::compile_node(&field.node, store);
             let lookup = engine::lookup(field.mpath, field.scopes, None, None);
+            let node = Arc::new(field.node);
             *lock(&self.inner.compiled) = Some((
                 version,
                 Arc::clone(&validate),
-                field.node.clone(),
+                Arc::clone(&node),
                 lookup.clone(),
             ));
             return Some(Located {
                 validate,
-                node: field.node,
+                node,
                 lookup,
             });
         };
@@ -525,15 +601,20 @@ impl SchemaHandle {
         let field = store::locate(store, &node, &self.inner.steps, &[], &[], Some(&walk))?;
         Some(Located {
             validate: engine::compile_node(&field.node, store),
-            node: field.node,
+            node: Arc::new(field.node),
             lookup: engine::lookup(field.mpath, field.scopes, None, None),
         })
     }
 
-    fn apply_rules(&self, value: &Value, run: &mut Run<'_>) -> Option<Located> {
-        let Some(located) = self.locate(value, run) else {
+    fn apply_rules(
+        &self,
+        value: &Value,
+        run: &mut Run<'_>,
+        root: Option<&(Arc<Value>, Validator)>,
+    ) -> Option<Located> {
+        let Some(located) = self.locate(value, run, root) else {
             // A field the schema lacks is not a schema the datafile lacks.
-            if self.store().entry(&self.inner.key).is_none() {
+            if root.is_none() {
                 self.store().report_missing(&self.inner.key);
             }
             let mut params = Map::new();
@@ -632,7 +713,7 @@ impl SchemaHandle {
         let Some((_, validate)) = store.resolve(&self.inner.key) else {
             return Vec::new();
         };
-        self.evaluated(given, |sources, matcher| {
+        self.read(given, |sources, matcher| {
             let mut run = Run::new(&self.inner.key, sources, None, store, matcher);
             validate(
                 input,
@@ -735,8 +816,8 @@ impl SchemaHandle {
             let field = store::locate(store, &root, &self.inner.steps, &[], &[], None)?;
             return Some((field.node, field.required));
         };
-        // A view's mutations match in the schema's evaluation, with the view's context.
-        store.evaluate(&self.inner.key, Some(&view.context), |_, matcher| {
+        // A view's mutations match in a read of the schema, with the view's context.
+        store.read(&self.inner.key, Some(&view.context), |_, matcher| {
             let adjust = views::adjuster(matcher);
             let walk = Walk {
                 value: Some(view.values.clone()),
@@ -878,6 +959,45 @@ fn is_blocked(
                 .iter()
                 .any(|issue| paths::matches_steps(&issue.path, read))
         })
+}
+
+/// What a validation of the schema's rules answers for modules: its reason, and in its
+/// details each issue by its path, its code and its mutation, never a value or a message,
+/// since either can carry what people typed, with the schema's hash when it has one.
+fn validation_answer(run: &Run<'_>, entry: Option<&Value>) -> PackageAnswer {
+    let reason = match (entry.is_some(), run.failed) {
+        (false, _) => "schema_not_found",
+        (true, false) => "valid",
+        (true, true) => "invalid",
+    };
+    let mut details = Map::new();
+    details.insert("valid".into(), Value::Bool(!run.failed));
+    if let Some(hash) = entry.and_then(|entry| values::string(entry, "hash")) {
+        details.insert("hash".into(), Value::from(hash));
+    }
+    // A valid answer's list is empty, which allocates nothing.
+    let issues = if run.failed {
+        run.issues
+            .iter()
+            .map(|issue| {
+                let mut item = Map::new();
+                let path = issue.path.iter().map(|part| match part {
+                    PathPart::Key(key) => Value::from(key.as_str()),
+                    PathPart::Index(index) => Value::from(*index),
+                });
+                item.insert("path".into(), Value::Array(path.collect()));
+                item.insert("code".into(), Value::from(issue.code.as_str()));
+                if let Some(mutation) = &issue.mutation {
+                    item.insert("mutation".into(), Value::from(mutation.as_str()));
+                }
+                Value::Object(item)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    details.insert("issues".into(), Value::Array(issues));
+    PackageAnswer::new(reason).with_details(Value::Object(details))
 }
 
 #[cfg(test)]

@@ -73,8 +73,9 @@ pub use instance::{
     create_featurevisor, Featurevisor, FeaturevisorOptions, OverrideOptions, SpawnOptions,
 };
 pub use modules::{
-    ConditionReader, ConfigureBucketKeyOptions, ConfigureBucketValueOptions, FeaturevisorModule,
-    MatchConditionsOptions, ModuleApi, PackageEvaluationRequest, PackageEvaluationScope,
+    ConditionReader, ConfigureBucketKeyOptions, ConfigureBucketValueOptions, EvaluationSource,
+    FeaturevisorModule, MatchConditionsOptions, ModuleApi, ObserveEvaluationOptions, PackageAnswer,
+    PackageEvaluationRequest, PackageEvaluationScope,
 };
 pub use mutations::apply_variable_operations;
 pub use types::{

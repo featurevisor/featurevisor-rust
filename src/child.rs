@@ -113,6 +113,7 @@ impl FeaturevisorChild {
             live: self.refresh_callback(),
             call_context: context.cloned().unwrap_or_default(),
             plain_getter: false,
+            bulk: false,
         }
     }
 
@@ -514,16 +515,29 @@ impl FeaturevisorChild {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Evaluation {
+        self.global_variable_evaluation(variable_key, context, options, false)
+    }
+
+    /// A global variable's evaluation, for the application or, `bulk`, for the bulk getter.
+    fn global_variable_evaluation(
+        &self,
+        variable_key: &str,
+        context: Option<&Context>,
+        options: Option<&OverrideOptions>,
+        bulk: bool,
+    ) -> Evaluation {
         let (stored, sticky_features, sticky_variables) = self.options();
         let mut merged = stored;
         if let Some(context) = context {
             merged.extend(context.clone());
         }
+        let mut child = self.evaluation_state(sticky_features, sticky_variables, context);
+        child.bulk = bulk;
         self.parent.evaluate_global_variable_with_sticky(
             variable_key,
             Some(&merged),
             options,
-            self.evaluation_state(sticky_features, sticky_variables, context),
+            child,
         )
     }
 
@@ -534,7 +548,18 @@ impl FeaturevisorChild {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Option<VariableValue> {
-        let evaluation = self.evaluate_global_variable(variable_key, context, options);
+        self.global_variable_value(variable_key, context, options, false)
+    }
+
+    /// A global variable's value, for the application or, `bulk`, for the bulk getter.
+    fn global_variable_value(
+        &self,
+        variable_key: &str,
+        context: Option<&Context>,
+        options: Option<&OverrideOptions>,
+        bulk: bool,
+    ) -> Option<VariableValue> {
+        let evaluation = self.global_variable_evaluation(variable_key, context, options, bulk);
         self.parent.normalized_getter_value(&evaluation)
     }
 
@@ -638,7 +663,7 @@ impl FeaturevisorChild {
         };
         keys.into_iter()
             .filter_map(|key| {
-                self.get_global_variable(&key, context, options)
+                self.global_variable_value(&key, context, options, true)
                     .map(|value| (key, value))
             })
             .collect()

@@ -3,8 +3,9 @@ use crate::conditions::ConditionCache;
 use crate::diagnostics::{Diagnostic, DiagnosticHandler, LogLevel};
 use crate::emitter::Emitter;
 use crate::evaluate::{
-    evaluate_all, evaluate_with_modules, normalized_variable_value, EvaluateOptions, Evaluation,
-    EvaluationData, EvaluationType, LiveState,
+    evaluate_all, evaluate_with_modules, module_options, normalized_variable_value, observe,
+    package_evaluation, package_reason, DependencyEntry, EvaluateOptions, Evaluation,
+    EvaluationData, EvaluationReason, EvaluationType, LiveState,
 };
 use crate::events::{
     ContextSetDetails, DatafileSetDetails, EventDetails, EventHandler, EventName,
@@ -13,7 +14,7 @@ use crate::events::{
 use crate::helpers::panic_message;
 use crate::modules::{
     ConditionReader, FeaturevisorModule, MatchConditionsOptions, ModuleApi, ModuleSubscription,
-    PackageEvaluationRequest, PackageEvaluationScope,
+    PackageAnswer, PackageEvaluationRequest, PackageEvaluationScope,
 };
 use crate::sections::Sections;
 use crate::types::{
@@ -22,6 +23,7 @@ use crate::types::{
     VariableValue,
 };
 use serde_json::Value as JsonValue;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +45,7 @@ pub(crate) struct ChildEvaluationState {
     pub live: Arc<dyn Fn() -> LiveState + Send + Sync>,
     pub call_context: Context,
     pub plain_getter: bool,
+    pub bulk: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,8 +85,14 @@ struct Inner {
     log_level: LogLevel,
     on_diagnostic: Option<DiagnosticHandler>,
     modules: Vec<ModuleRecord>,
-    // Phases share membership without allocating another callback list.
+    // Names of modules being set up, so two threads adding one name cannot both add it.
+    pending_names: Vec<String>,
+    // Phases share membership without allocating another callback list. Observers
+    // are these modules too, read with the after phase's membership.
     module_snapshot: Arc<Vec<Arc<dyn FeaturevisorModule>>>,
+    // Modules whose observer panicked, reported once per datafile revision. Weak, so
+    // an address stays theirs while listed.
+    failed_observers: Vec<Weak<dyn FeaturevisorModule>>,
     subscriptions: Vec<ModuleSubscription>,
     emitter: Emitter,
     regex_cache: Arc<RwLock<HashMap<String, regex::Regex>>>,
@@ -151,6 +160,25 @@ impl WeakFeaturevisor {
             .unwrap_or_default()
     }
 
+    /// Whether this is the first panic of a module's observer for the current
+    /// datafile revision, which is reported, or a later one, which is not.
+    pub(crate) fn first_observer_failure(&self, module: &Arc<dyn FeaturevisorModule>) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return true;
+        };
+        let mut inner = inner.lock().unwrap_or_else(|error| error.into_inner());
+        let address = Arc::as_ptr(module) as *const ();
+        if inner
+            .failed_observers
+            .iter()
+            .any(|failed| failed.as_ptr() as *const () == address)
+        {
+            return false;
+        }
+        inner.failed_observers.push(Arc::downgrade(module));
+        true
+    }
+
     fn upgrade(&self) -> Option<Featurevisor> {
         Some(Featurevisor {
             inner: self.inner.upgrade()?,
@@ -172,7 +200,9 @@ pub fn create_featurevisor(options: FeaturevisorOptions) -> Featurevisor {
             on_diagnostic: options.on_diagnostic,
             dependency_index: None,
             modules: Vec::new(),
+            pending_names: Vec::new(),
             module_snapshot: Arc::new(Vec::new()),
+            failed_observers: Vec::new(),
             subscriptions: Vec::new(),
             emitter: Emitter::default(),
             regex_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -248,16 +278,28 @@ impl Featurevisor {
         let instance_for_evaluate = self.downgrade();
         let module_name = name.clone();
         let conditions_module_name = name.clone();
-        let evaluate_module_name = name.clone();
         ModuleApi {
-            evaluate: Arc::new(move |request, body| match instance_for_evaluate.upgrade() {
-                Some(instance) => {
-                    instance.evaluate_package(request, body, id, evaluate_module_name.clone())
+            evaluate: Arc::new(move |request, body, strict| {
+                match instance_for_evaluate.upgrade() {
+                    Some(instance) => instance.evaluate_package(request, body, strict),
+                    // A closed instance's modules are gone, so the callback answers alone.
+                    None => {
+                        let context = request.context.clone().unwrap_or_default();
+                        let scope = PackageEvaluationScope::new(&context, &|_, _| false, &|| false);
+                        if !strict {
+                            body(&scope);
+                            return None;
+                        }
+                        Some(match catch_unwind(AssertUnwindSafe(|| body(&scope))) {
+                            Ok(Some(answer)) => match answer_failure(request, &answer) {
+                                Some(error) => failed(request, error),
+                                None => answered(request, answer),
+                            },
+                            Ok(None) => failed(request, "evaluate's callback did not run".into()),
+                            Err(error) => failed(request, panic_message(error.as_ref())),
+                        })
+                    }
                 }
-                None => body(&PackageEvaluationScope::new(
-                    request.context.clone().unwrap_or_default(),
-                    &|_, _| false,
-                )),
             }),
             get_entry: Arc::new(move |section, key| {
                 instance_for_entry
@@ -276,7 +318,6 @@ impl Featurevisor {
                         conditions,
                         context,
                         options,
-                        id,
                         conditions_module_name.clone(),
                     )
                 })
@@ -309,36 +350,43 @@ impl Featurevisor {
             .unwrap_or_default()
     }
 
-    /// A package's own entry, evaluated with the module phases a getter runs before
-    /// evaluating, its body answering conditions in one dependency session.
+    /// A package's own entry, for the module API's `read` and, `strict`, its
+    /// `evaluate`. The request's context is merged over the instance's and every
+    /// module's `before_evaluation` runs, then the callback runs with the scope, its
+    /// conditions answering in one dependency session. `read` returns nothing here,
+    /// its callback keeping its own result. `evaluate` keeps the first failure, a
+    /// module's or a condition's, fails every condition after it, and answers
+    /// through `after_evaluation` and `observe_evaluation`, with `error` after any
+    /// failure. The failure is a local, not a record of closures per evaluation.
     fn evaluate_package(
         &self,
         request: &PackageEvaluationRequest,
-        body: &mut dyn FnMut(&PackageEvaluationScope<'_>),
-        module_id: u64,
-        module_name: Option<String>,
-    ) {
+        body: &mut dyn FnMut(&PackageEvaluationScope<'_>) -> Option<PackageAnswer>,
+        strict: bool,
+    ) -> Option<Evaluation> {
         let mut options =
             self.evaluate_options(EvaluationType::Entry, "", request.context.as_ref(), None);
-        options.entry = Some(crate::evaluate::DependencyEntry {
+        options.entry = Some(DependencyEntry {
             kind: request.kind.clone(),
             key: Some(request.key.clone()),
         });
+        let failure: RefCell<Option<String>> = RefCell::new(None);
         let evaluated = match crate::evaluate::before_modules(options.clone()) {
             Ok(evaluated) => evaluated,
             Err(error) => {
-                self.report_package_error(
-                    "beforeEvaluation failed",
-                    error,
-                    request,
-                    module_id,
-                    module_name.clone(),
-                );
+                if strict {
+                    *failure.borrow_mut() = Some(error);
+                } else {
+                    self.report_package_error("beforeEvaluation failed", error, request);
+                }
                 options
             }
         };
         let matcher = |conditions: &JsonValue, readers: &HashMap<String, ConditionReader>| {
-            let failure = match catch_unwind(AssertUnwindSafe(|| {
+            if failure.borrow().is_some() {
+                return false;
+            }
+            let error = match catch_unwind(AssertUnwindSafe(|| {
                 crate::package_conditions::matches(
                     conditions,
                     &evaluated,
@@ -351,19 +399,98 @@ impl Featurevisor {
                 Ok(Err(error)) => error.to_string(),
                 Err(error) => panic_message(error.as_ref()),
             };
-            self.report_package_error(
-                "matchConditions failed",
-                failure,
-                request,
-                module_id,
-                module_name.clone(),
-            );
+            if strict {
+                // Kept, so every later condition fails too and the answer is an error.
+                *failure.borrow_mut() = Some(error);
+            } else {
+                self.report_package_error("matchConditions failed", error, request);
+            }
             false
         };
-        body(&PackageEvaluationScope::new(
-            evaluated.context.clone(),
-            &matcher,
-        ));
+        let has_failed = || failure.borrow().is_some();
+        let scope = PackageEvaluationScope::new(&evaluated.context, &matcher, &has_failed);
+        if !strict {
+            body(&scope);
+            return None;
+        }
+        let answer = if failure.borrow().is_some() {
+            None
+        } else {
+            match catch_unwind(AssertUnwindSafe(|| body(&scope))) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    *failure.borrow_mut() = Some(panic_message(error.as_ref()));
+                    None
+                }
+            }
+        };
+        let mut evaluated = evaluated;
+        // The membership at the after phase, which observes too.
+        let modules = evaluated
+            .module_source
+            .as_ref()
+            .map(|source| source.modules())
+            .unwrap_or_default();
+        // The evaluation is a new value, built once, with the text the options hold.
+        let answer = match (failure.into_inner(), answer) {
+            (Some(error), _) => Err(error),
+            (None, None) => Err("evaluate's callback did not run".to_string()),
+            (None, Some(answer)) => match answer_failure(request, &answer) {
+                Some(error) => Err(error),
+                None => Ok(answer),
+            },
+        };
+        let failure = match answer {
+            Err(error) => error,
+            Ok(answer) => {
+                // What modules see of the request, before its entry moves into the evaluation.
+                let options = (!modules.is_empty()).then(|| module_options(&evaluated));
+                // Moved, so the evaluation copies no text.
+                let (package_type, key) = match evaluated.entry.take() {
+                    Some(DependencyEntry {
+                        kind,
+                        key: Some(key),
+                    }) => (kind, key),
+                    _ => (request.kind.clone(), request.key.clone()),
+                };
+                let evaluation = package_evaluation(
+                    package_type,
+                    key,
+                    package_reason(answer.reason),
+                    answer.details,
+                    None,
+                );
+                let Some(options) = options else {
+                    return Some(evaluation);
+                };
+                match after_phase(&modules, evaluation, &options, &request.key) {
+                    Ok(evaluation) => {
+                        observe(&self.observers(&evaluated), &evaluation, &evaluated);
+                        return Some(evaluation);
+                    }
+                    Err(error) => error,
+                }
+            }
+        };
+        let error = failure;
+        self.report_package_error("Package evaluation failed", error.clone(), request);
+        let evaluation = failed(request, error);
+        // Read when the observe phase starts, after the report, whose handlers may have
+        // added a module, as every phase reads the membership when it starts.
+        let observers = self.observers(&evaluated);
+        if !observers.is_empty() {
+            observe(&observers, &evaluation, &evaluated);
+        }
+        Some(evaluation)
+    }
+
+    /// The membership the observe phase uses, read when it starts.
+    fn observers(&self, options: &EvaluateOptions) -> Arc<Vec<Arc<dyn FeaturevisorModule>>> {
+        options
+            .module_source
+            .as_ref()
+            .map(|source| source.modules())
+            .unwrap_or_default()
     }
 
     fn report_package_error(
@@ -371,11 +498,8 @@ impl Featurevisor {
         message: &str,
         failure: String,
         request: &PackageEvaluationRequest,
-        module_id: u64,
-        module_name: Option<String>,
     ) {
         let mut diagnostic = Diagnostic::new(LogLevel::Error, "evaluation_error", message);
-        diagnostic.module = module_name;
         diagnostic.original_error = Some(failure);
         diagnostic
             .details
@@ -383,7 +507,9 @@ impl Featurevisor {
         diagnostic
             .details
             .insert("key".into(), JsonValue::String(request.key.clone()));
-        self.report_diagnostic(diagnostic, Some(module_id));
+        // Every subscriber gets it, the calling module's own included, as a getter's failure
+        // reaches everyone: it is the SDK's report, not one the module made.
+        self.report_diagnostic(diagnostic, None);
     }
 
     /// Answers a package's conditions for a module, in one dependency session whose root is the package's entry.
@@ -392,7 +518,6 @@ impl Featurevisor {
         conditions: &JsonValue,
         context: Option<&Context>,
         options: &MatchConditionsOptions,
-        module_id: u64,
         module_name: Option<String>,
     ) -> bool {
         let kind = options
@@ -423,7 +548,6 @@ impl Featurevisor {
             "evaluation_error",
             "matchConditions failed",
         );
-        diagnostic.module = module_name;
         diagnostic.original_error = Some(failure);
         diagnostic
             .details
@@ -433,7 +557,7 @@ impl Featurevisor {
                 .details
                 .insert("key".into(), JsonValue::String(key.clone()));
         }
-        self.report_diagnostic(diagnostic, Some(module_id));
+        self.report_diagnostic(diagnostic, None);
         false
     }
 
@@ -631,6 +755,8 @@ impl Featurevisor {
             inner.sections = sections;
             inner.datafile = Arc::new(next);
             inner.state_generation += 1;
+            // An observer that panicked is reported again for the next revision.
+            inner.failed_observers.clear();
             // Old evaluations retain their own cache and immutable snapshot.
             // New definitions cannot repopulate a previous generation's cache.
             inner.condition_cache = Arc::new(cache);
@@ -943,11 +1069,14 @@ impl Featurevisor {
             if inner.closed {
                 return None;
             }
+            // A name is checked and kept in one critical section, so a module another thread
+            // is still setting up holds its name too.
             if name.as_ref().is_some_and(|name| {
-                inner
-                    .modules
-                    .iter()
-                    .any(|existing| existing.name.as_ref() == Some(name))
+                inner.pending_names.contains(name)
+                    || inner
+                        .modules
+                        .iter()
+                        .any(|existing| existing.name.as_ref() == Some(name))
             }) {
                 let mut diagnostic =
                     Diagnostic::new(LogLevel::Error, "duplicate_module", "Duplicate module name");
@@ -956,6 +1085,9 @@ impl Featurevisor {
                 self.report_diagnostic(diagnostic, None);
                 return None;
             }
+            if let Some(name) = &name {
+                inner.pending_names.push(name.clone());
+            }
             let id = inner.next_module_id;
             inner.next_module_id += 1;
             (id, name)
@@ -963,6 +1095,7 @@ impl Featurevisor {
         let api = self.module_api(id, name.clone());
         let setup = catch_unwind(AssertUnwindSafe(|| module.setup(&api)));
         if let Err(error) = setup {
+            self.release_name(name.as_deref());
             self.clear_module_subscriptions(id);
             let mut diagnostic =
                 Diagnostic::new(LogLevel::Error, "module_setup_error", "Module setup failed");
@@ -973,6 +1106,9 @@ impl Featurevisor {
             return None;
         }
         if let Ok(mut inner) = self.inner.lock() {
+            if let Some(name) = &name {
+                inner.pending_names.retain(|pending| pending != name);
+            }
             if inner.closed {
                 drop(inner);
                 self.clear_module_subscriptions(id);
@@ -1001,6 +1137,16 @@ impl Featurevisor {
                 instance.remove_module_by_id(id);
             }
         }))
+    }
+
+    /// Gives up the name of a module whose setup failed.
+    fn release_name(&self, name: Option<&str>) {
+        let Some(name) = name else {
+            return;
+        };
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.pending_names.retain(|pending| pending != name);
+        }
     }
 
     fn remove_module_by_id(&self, id: u64) {
@@ -1115,6 +1261,7 @@ impl Featurevisor {
             dependency_purpose: None,
             synthetic_segment_gate: false,
             entry: None,
+            bulk: false,
             session: Arc::new(crate::evaluate::EvaluationSession::default()),
             data: live.data,
             modules: live.modules,
@@ -1353,11 +1500,23 @@ impl Featurevisor {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Option<VariableValue> {
+        self.global_variable_value(variable_key, context, options, false)
+    }
+
+    /// A global variable's value, for the application or, `bulk`, for the bulk getter.
+    fn global_variable_value(
+        &self,
+        variable_key: &str,
+        context: Option<&Context>,
+        options: Option<&OverrideOptions>,
+        bulk: bool,
+    ) -> Option<VariableValue> {
         let mut evaluate_options =
             self.evaluate_options(EvaluationType::Variable, "", context, options);
         evaluate_options.global_variable = true;
         evaluate_options.variable_key = Some(variable_key.to_string());
         evaluate_options.plain_getter = true;
+        evaluate_options.bulk = bulk;
         let evaluation = evaluate_with_modules(evaluate_options);
         self.normalized_getter_value(&evaluation)
     }
@@ -1461,7 +1620,7 @@ impl Featurevisor {
         };
         keys.into_iter()
             .filter_map(|key| {
-                self.get_global_variable(&key, context, options)
+                self.global_variable_value(&key, context, options, true)
                     .map(|value| (key, value))
             })
             .collect()
@@ -1473,7 +1632,8 @@ impl Featurevisor {
         feature_keys: &[String],
         options: Option<&OverrideOptions>,
     ) -> EvaluatedFeatures {
-        let eval_options = self.evaluate_options(EvaluationType::Flag, "", context, options);
+        let mut eval_options = self.evaluate_options(EvaluationType::Flag, "", context, options);
+        eval_options.bulk = true;
         let keys = if feature_keys.is_empty() {
             self.get_feature_keys()
         } else {
@@ -1540,6 +1700,7 @@ impl Featurevisor {
         options.stored_context_snapshot = current.stored_context;
         options.call_context = child.call_context;
         options.plain_getter = child.plain_getter;
+        options.bulk = child.bulk;
     }
 
     pub(crate) fn evaluate_child(
@@ -1590,6 +1751,7 @@ impl Featurevisor {
             self.evaluate_options(EvaluationType::Flag, "", context, options);
         evaluate_options.sticky_features = sticky_features;
         evaluate_options.sticky_variables = sticky_variables;
+        evaluate_options.bulk = true;
         let keys = if feature_keys.is_empty() {
             self.get_feature_keys()
         } else {
@@ -1597,6 +1759,63 @@ impl Featurevisor {
         };
         evaluate_all(&evaluate_options, &keys)
     }
+}
+
+/// Every module's `after_evaluation` on a package's evaluation, in order, or the
+/// first panic's message. A new evaluation a module returns without a key keeps the
+/// entry's, the request's key, before the next module or an observer sees it.
+fn after_phase(
+    modules: &[Arc<dyn FeaturevisorModule>],
+    mut evaluation: Evaluation,
+    options: &EvaluateOptions,
+    key: &str,
+) -> Result<Evaluation, String> {
+    for module in modules {
+        evaluation = catch_unwind(AssertUnwindSafe(|| {
+            module.after_evaluation(evaluation, options)
+        }))
+        .map_err(|error| panic_message(error.as_ref()))?;
+        if evaluation.key.is_empty() {
+            evaluation.key = key.to_string();
+        }
+    }
+    Ok(evaluation)
+}
+
+/// The failure an answer is: its own, or an answer of reason `error`, which fails as
+/// one so every `error` evaluation has its error, its diagnostic and no after phase.
+fn answer_failure(request: &PackageEvaluationRequest, answer: &PackageAnswer) -> Option<String> {
+    if let Some(error) = &answer.failure {
+        return Some(error.clone());
+    }
+    (answer.reason == "error").then(|| {
+        format!(
+            "The callback of evaluate for {} \"{}\" answered error. Answer PackageAnswer::failed with the error instead.",
+            request.kind, request.key
+        )
+    })
+}
+
+/// A package's evaluation built from its callback's answer, a new value.
+fn answered(request: &PackageEvaluationRequest, answer: PackageAnswer) -> Evaluation {
+    package_evaluation(
+        request.kind.clone(),
+        request.key.clone(),
+        package_reason(answer.reason),
+        answer.details,
+        None,
+    )
+}
+
+/// A package's evaluation that failed.
+fn failed(request: &PackageEvaluationRequest, error: String) -> Evaluation {
+    package_evaluation(
+        request.kind.clone(),
+        request.key.clone(),
+        EvaluationReason::Error,
+        None,
+        Some(error),
+    )
 }
 
 fn merge_datafile(previous: &DatafileContent, incoming: DatafileContent) -> DatafileContent {

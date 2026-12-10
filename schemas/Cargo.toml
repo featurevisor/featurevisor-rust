@@ -1,6 +1,6 @@
 [package]
 name = "featurevisor-schemas"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 rust-version = "1.74.0"
 description = "Validate data against the schemas a Featurevisor datafile carries"
@@ -20,7 +20,7 @@ default = []
 cli = ["featurevisor/cli", "dep:clap"]
 
 [dependencies]
-featurevisor = { path = "..", version = "=3.1.0" }
+featurevisor = { path = "..", version = "=3.2.0" }
 clap = { version = "4.5", features = ["derive"], optional = true }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

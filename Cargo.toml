@@ -1,6 +1,6 @@
 [package]
 name = "featurevisor"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 rust-version = "1.74.0"
 description = "Featurevisor SDK for Rust: feature flags, experiments, and remote configuration"
@@ -23,7 +23,7 @@ default = []
 cli = ["dep:clap", "dep:uuid"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1.0.164", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 stacker = "0.1.24"

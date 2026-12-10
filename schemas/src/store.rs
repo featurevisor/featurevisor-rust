@@ -7,11 +7,12 @@ use crate::messages::Scope;
 use crate::paths::Step;
 use crate::values;
 use featurevisor::{
-    ConditionReader, Context, Diagnostic, EventName, Featurevisor, FeaturevisorModule, LogLevel,
-    ModuleApi, PackageEvaluationRequest, Unsubscribe,
+    ConditionReader, Context, Diagnostic, Evaluation, EventName, Featurevisor, FeaturevisorModule,
+    LogLevel, ModuleApi, PackageAnswer, PackageEvaluationRequest, Unsubscribe,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +42,8 @@ impl FeaturevisorModule for SchemasModule {
 struct Compiled {
     entry: Arc<Value>,
     validate: Validator,
+    /// What a valid validation of the schema answers modules, the same every time.
+    valid: Arc<Value>,
 }
 
 pub(crate) struct Store {
@@ -175,6 +178,12 @@ impl Store {
             }
         }
         let validate = engine::compile_node(&entry, self);
+        let mut valid = serde_json::Map::new();
+        valid.insert("valid".into(), Value::Bool(true));
+        if let Some(hash) = values::string(&entry, "hash") {
+            valid.insert("hash".into(), Value::from(hash));
+        }
+        valid.insert("issues".into(), Value::Array(Vec::new()));
         self.compiled
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -183,31 +192,78 @@ impl Store {
                 Compiled {
                     entry: Arc::clone(&entry),
                     validate: Arc::clone(&validate),
+                    valid: Arc::new(Value::Object(valid)),
                 },
             );
         Some((entry, validate))
     }
 
-    /// Runs the body in the schema's package evaluation, so modules see it as they see a
-    /// getter, and its conditions read the context they leave. Conditions read through the
-    /// SDK, so a segment means in a schema what it means in a flag.
-    pub(crate) fn evaluate<T>(
+    /// The details a valid validation of the schema answers, shared by every one, as
+    /// `resolve` compiled them for this entry.
+    pub(crate) fn valid_details(&self, key: &str, entry: &Arc<Value>) -> Option<Arc<Value>> {
+        self.compiled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(key)
+            .filter(|compiled| Arc::ptr_eq(&compiled.entry, entry))
+            .map(|compiled| Arc::clone(&compiled.valid))
+    }
+
+    /// Runs the body in a read of the schema, so modules' `before_evaluation` sees it as it
+    /// sees a getter, and its conditions read the context they leave. Conditions read
+    /// through the SDK, so a segment means in a schema what it means in a flag. Nothing is
+    /// observed, for what answers nothing on its own, such as a field's description.
+    pub(crate) fn read<T>(
         &self,
         schema: &str,
         context: Option<&Context>,
         body: impl FnOnce(&Context, Matcher<'_>) -> T,
     ) -> T {
-        let mut request = PackageEvaluationRequest::new("schema", schema);
-        if let Some(context) = context {
-            request = request.with_context(context.clone());
-        }
-        self.api.evaluate(&request, |scope| {
+        self.api.read(&request(schema, context), |scope| {
             let matcher = |conditions: &Value, reader: &ConditionReader| {
-                let readers = HashMap::from([("input".to_string(), Arc::clone(reader))]);
-                scope.match_conditions(conditions, &readers)
+                scope.match_conditions(conditions, &input_reader(reader))
             };
             body(scope.context(), &matcher)
         })
+    }
+
+    /// Runs the body in the schema's evaluation, through every module phase, as `read`
+    /// does and then `after_evaluation` and `observe_evaluation`, so modules see the
+    /// validation. The body answers the reason and details, and its third argument
+    /// says whether the evaluation has failed, a condition such as one reading a
+    /// dependency cycle having failed, which makes the answer `error`: the body stops
+    /// wording issues then. A panic of the application's own code in the body, such as
+    /// a translator's, reaches the caller once modules have seen the evaluation fail,
+    /// unless a condition had already failed it, as JavaScript's does.
+    pub(crate) fn evaluate(
+        &self,
+        schema: &str,
+        context: Option<&Context>,
+        body: impl FnOnce(&Context, Matcher<'_>, &dyn Fn() -> bool) -> PackageAnswer,
+    ) -> Evaluation {
+        let mut thrown = None;
+        let evaluation = self.api.evaluate(&request(schema, context), |scope| {
+            let matcher = |conditions: &Value, reader: &ConditionReader| {
+                scope.match_conditions(conditions, &input_reader(reader))
+            };
+            let failed = || scope.failed();
+            match catch_unwind(AssertUnwindSafe(|| {
+                body(scope.context(), &matcher, &failed)
+            })) {
+                Ok(answer) => answer,
+                Err(panic) => {
+                    let failure = panic_text(panic.as_ref());
+                    if !scope.failed() {
+                        thrown = Some(panic);
+                    }
+                    PackageAnswer::failed(failure)
+                }
+            }
+        });
+        if let Some(panic) = thrown {
+            resume_unwind(panic);
+        }
+        evaluation
     }
 
     /// Whether this is the first time of an id for the current datafile revision.
@@ -322,6 +378,28 @@ impl Store {
             );
         }
     }
+}
+
+fn request(schema: &str, context: Option<&Context>) -> PackageEvaluationRequest {
+    let request = PackageEvaluationRequest::new("schema", schema);
+    match context {
+        Some(context) => request.with_context(context.clone()),
+        None => request,
+    }
+}
+
+/// The readers a schema's conditions read with: `input`, the value at the node they sit on.
+fn input_reader(reader: &ConditionReader) -> HashMap<String, ConditionReader> {
+    HashMap::from([("input".to_string(), Arc::clone(reader))])
+}
+
+/// A panic's message, as the SDK reports a module's.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| text.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "the validation panicked".to_string())
 }
 
 /// Where a path leads in a schema.
