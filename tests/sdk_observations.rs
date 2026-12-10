@@ -6,7 +6,8 @@ use featurevisor::{
     create_featurevisor, AttributeValue, ConfigureBucketKeyOptions, Context, DatafileContent,
     DatafileInput, Diagnostic, EvaluateOptions, Evaluation, EvaluationReason, EvaluationType,
     Featurevisor, FeaturevisorModule, FeaturevisorOptions, LogLevel, ModuleApi,
-    ObserveEvaluationOptions, PackageAnswer, PackageEvaluationRequest, SpawnOptions,
+    ObserveEvaluationOptions, OverrideOptions, PackageAnswer, PackageEvaluationRequest,
+    SpawnOptions, VariableValue,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -66,7 +67,11 @@ impl FeaturevisorModule for CaseModule {
                         .as_str()
                         .unwrap()
                         .to_string(),
-                    options.feature_key.clone(),
+                    // A global variable has no feature, so its own key names it.
+                    match (&options.feature_key, &options.variable_key) {
+                        (feature, Some(variable)) if feature.is_empty() => variable.clone(),
+                        (feature, _) => feature.clone(),
+                    },
                 ),
             };
             if throw_for["type"] == kind.as_str() && throw_for["key"] == key.as_str() {
@@ -93,10 +98,15 @@ impl FeaturevisorModule for CaseModule {
         let Some(after) = self.spec.get("afterEvaluation") else {
             return evaluation;
         };
+        if let Some(throw_for) = after.get("throwFor") {
+            if throw_for["type"] == evaluation.type_name() && throw_for["key"] == evaluation.key {
+                panic!("module failed");
+            }
+        }
         if after["type"] != evaluation.type_name() {
             return evaluation;
         }
-        for (field, value) in after["set"].as_object().unwrap() {
+        for (field, value) in after["set"].as_object().into_iter().flatten() {
             match field.as_str() {
                 "enabled" => evaluation.enabled = value.as_bool(),
                 "reason" => evaluation.reason = serde_json::from_value(value.clone()).unwrap(),
@@ -203,20 +213,44 @@ fn keys(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A call's getter options, which only name the two defaults.
+fn options_of(call: &Value) -> Option<OverrideOptions> {
+    let options = call.get("options")?;
+    for key in options.as_object().expect("an object").keys() {
+        assert!(
+            key == "defaultVariationValue" || key == "defaultVariableValue",
+            "the runner cannot pass option {key}"
+        );
+    }
+    Some(OverrideOptions {
+        default_variation_value: options["defaultVariationValue"]
+            .as_str()
+            .map(str::to_string),
+        default_variable_value: options
+            .get("defaultVariableValue")
+            .map(|value| VariableValue::from_json(value.clone())),
+    })
+}
+
 /// A getter call on the instance or a child, with the fixture's arguments.
 fn get(f: &Featurevisor, call: &Value) -> Value {
+    // A call's options come after its keys and its context, an empty one when args give none.
+    let options = options_of(call);
+    let options = options.as_ref();
+    let empty = Context::default();
+    let context = options.map(|_| &empty);
     let args = call["args"].as_array().map(Vec::len).unwrap_or(0);
     let method = call["method"].as_str().unwrap();
     if let Some(child) = call.get("child") {
         let child = f.spawn(context_of(child), SpawnOptions::default());
         return match (method, args) {
             ("isEnabled", _) => json!(child.is_enabled(arg_str(call, 0), None)),
-            ("getVariation", _) => json!(child.get_variation(arg_str(call, 0), None, None)),
+            ("getVariation", _) => json!(child.get_variation(arg_str(call, 0), context, options)),
             ("getVariable", 1) => json!(child
-                .get_global_variable(arg_str(call, 0), None, None)
+                .get_global_variable(arg_str(call, 0), context, options)
                 .map(|v| v.to_json())),
             ("getVariable", _) => json!(child
-                .get_variable(arg_str(call, 0), arg_str(call, 1), None, None)
+                .get_variable(arg_str(call, 0), arg_str(call, 1), context, options)
                 .map(|v| v.to_json())),
             ("getFeatureEvaluations", _) => json!(child.get_feature_evaluations(
                 Some(&context_of(&call["args"][0])),
@@ -237,12 +271,12 @@ fn get(f: &Featurevisor, call: &Value) -> Value {
     }
     match (method, args) {
         ("isEnabled", _) => json!(f.is_enabled(arg_str(call, 0), None)),
-        ("getVariation", _) => json!(f.get_variation(arg_str(call, 0), None, None)),
+        ("getVariation", _) => json!(f.get_variation(arg_str(call, 0), context, options)),
         ("getVariable", 1) => json!(f
-            .get_global_variable(arg_str(call, 0), None, None)
+            .get_global_variable(arg_str(call, 0), context, options)
             .map(|v| v.to_json())),
         ("getVariable", _) => json!(f
-            .get_variable(arg_str(call, 0), arg_str(call, 1), None, None)
+            .get_variable(arg_str(call, 0), arg_str(call, 1), context, options)
             .map(|v| v.to_json())),
         ("getFeatureEvaluations", _) => json!(f.get_feature_evaluations(
             Some(&context_of(&call["args"][0])),
@@ -297,9 +331,9 @@ fn check_module_spec(name: &str, spec: &Value) {
         );
     }
     if let Some(after) = spec.get("afterEvaluation") {
-        known(after, &["type", "set"], "afterEvaluation's");
+        known(after, &["type", "set", "throwFor"], "afterEvaluation's");
         known(
-            &after["set"],
+            after.get("set").unwrap_or(&json!({})),
             &["enabled", "reason", "details"],
             "a field to set,",
         );

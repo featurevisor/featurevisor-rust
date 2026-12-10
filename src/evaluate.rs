@@ -1220,9 +1220,6 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     }
     // The membership the after phase read, which says whether the observe phase reads it again.
     let mut observers = None;
-    // Whether the evaluation itself failed, rather than a module's phase, so the call's
-    // default still applies to the error, as it does to every evaluation that ends.
-    let mut while_evaluating = false;
     let result = (|| -> EvaluationResult<Evaluation> {
         let modules = Arc::clone(&options.modules);
         before_phase(&modules, &mut options, false)?;
@@ -1244,10 +1241,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                 }
             }
         }
-        let mut evaluation = evaluate(&options).map_err(|error| {
-            while_evaluating = true;
-            error
-        })?;
+        let mut evaluation = evaluate(&options)?;
         let after_modules = options
             .module_source
             .as_ref()
@@ -1342,14 +1336,10 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
         // named, and observers get the context those modules left.
         Err(error) => {
             let mut evaluation = error_evaluation(&options, error);
-            // A dependency failure fails the whole call, which answers no default, as in
-            // JavaScript. Any other failure while evaluating keeps the call's default.
-            if while_evaluating
-                && !evaluation.requirement_cycle
-                && !evaluation.requirement_input_error
-            {
-                apply_defaults(&mut evaluation, &options);
-            }
+            // The call's default applies whatever failed: a module's phase, the evaluation
+            // itself or its dependencies. A dependency read for another evaluation runs
+            // without the caller's defaults, so it never gets them.
+            apply_defaults(&mut evaluation, &options);
             evaluation
         }
     };

@@ -3,10 +3,10 @@
 //! values and panics, observers that evaluate, and sources passed down the call across threads.
 
 use featurevisor::{
-    context, create_featurevisor, DatafileInput, Diagnostic, EvaluateOptions, Evaluation,
+    context, create_featurevisor, Context, DatafileInput, Diagnostic, EvaluateOptions, Evaluation,
     EvaluationReason, EvaluationSource, EvaluationType, Featurevisor, FeaturevisorModule,
-    FeaturevisorOptions, LogLevel, ModuleApi, ObserveEvaluationOptions, PackageAnswer,
-    PackageEvaluationRequest,
+    FeaturevisorOptions, LogLevel, ModuleApi, ObserveEvaluationOptions, OverrideOptions,
+    PackageAnswer, PackageEvaluationRequest, SpawnOptions, VariableValue,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1032,4 +1032,97 @@ fn a_before_phase_that_fails_leaves_none_of_its_changes() {
     assert_eq!(*seen.lock().unwrap(), [("paid".to_string(), None)]);
     // A read goes on with the options before the modules, none of the phase applied.
     assert_eq!(region, None);
+}
+
+/// A failed variation or variable gives the call's default whatever failed, a module's
+/// `after_evaluation`, its `before_evaluation` for a global variable, or the dependency
+/// session, and the detailed evaluation carries it with reason `error`.
+macro_rules! assert_defaults_on_failure {
+    ($reader:expr) => {{
+        let reader = $reader;
+        let variation_default = OverrideOptions {
+            default_variation_value: Some("fallback".into()),
+            ..Default::default()
+        };
+        let variable_default = |value: VariableValue| OverrideOptions {
+            default_variable_value: Some(value),
+            ..Default::default()
+        };
+        let none = Context::default();
+
+        let variation = reader.evaluate_variation("plain", Some(&none), Some(&variation_default));
+        assert_eq!(variation.reason, EvaluationReason::Error);
+        assert_eq!(variation.variation_value.as_deref(), Some("fallback"));
+        assert_eq!(
+            reader.get_variation("plain", Some(&none), Some(&variation_default)),
+            Some("fallback".to_string())
+        );
+        assert_eq!(reader.get_variation("plain", None, None), None);
+
+        let limit = reader.evaluate_variable(
+            "plain",
+            "limit",
+            Some(&none),
+            Some(&variable_default(VariableValue::Integer(3))),
+        );
+        assert_eq!(limit.reason, EvaluationReason::Error);
+        assert_eq!(limit.variable_value, Some(VariableValue::Integer(3)));
+        assert_eq!(
+            reader.get_variable(
+                "plain",
+                "limit",
+                Some(&none),
+                Some(&variable_default(VariableValue::Integer(3)))
+            ),
+            Some(VariableValue::Integer(3))
+        );
+        assert_eq!(reader.get_variable("plain", "limit", None, None), None);
+
+        let dark = variable_default(VariableValue::String("dark".into()));
+        let theme = reader.evaluate_global_variable("theme", Some(&none), Some(&dark));
+        assert_eq!(theme.reason, EvaluationReason::Error);
+        assert_eq!(
+            theme.variable_value,
+            Some(VariableValue::String("dark".into()))
+        );
+        assert_eq!(
+            reader.get_global_variable("theme", Some(&none), Some(&dark)),
+            Some(VariableValue::String("dark".into()))
+        );
+        assert_eq!(reader.get_global_variable("theme", None, None), None);
+
+        // A dependency cycle fails the evaluation that asked for it.
+        assert_eq!(
+            reader.get_variation("loop", Some(&none), Some(&variation_default)),
+            Some("fallback".to_string())
+        );
+    }};
+}
+
+#[test]
+fn a_failed_variation_or_variable_gives_the_calls_default_whatever_failed() {
+    let failing = || Hooks {
+        name: "failing",
+        before: Some(Box::new(|options| {
+            if options.evaluation_type == EvaluationType::Variable && options.feature_key.is_empty()
+            {
+                panic!("before failed");
+            }
+            options
+        })),
+        after: Some(Box::new(|evaluation| {
+            if evaluation.evaluation_type == EvaluationType::Variation || evaluation.key == "plain"
+            {
+                panic!("after failed");
+            }
+            evaluation
+        })),
+        ..Default::default()
+    };
+
+    let (f, _api, _diagnostics) = setup(vec![failing()]);
+    assert_defaults_on_failure!(f);
+
+    let (f, _api, _diagnostics) = setup(vec![failing()]);
+    assert_defaults_on_failure!(f.spawn(Context::default(), SpawnOptions::default()));
 }

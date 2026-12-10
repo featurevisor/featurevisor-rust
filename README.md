@@ -252,6 +252,8 @@ let label = f.get_variable(
 
 A default counts as given whenever it is `Some`, so `""`, `0`, `false` and `VariableValue::Null` are all valid defaults.
 
+A failed variation or variable gives the default too, whatever failed. The detailed evaluation carries it with reason `Error`.
+
 ## Evaluate everything at once
 
 `get_feature_evaluations` evaluates every loaded feature, or only the keys you pass:
@@ -1159,6 +1161,7 @@ Cargo can only package the provider after that exact base crate version is visib
 - A failed evaluation is named as a successful one would be: its `key` and `feature_key` name the feature a module's `before_evaluation` redirected to, where they named the feature asked for before, and observers get the context the modules left. The `before_evaluation` phase applies whole or not at all, so when one module panics, none of the phase's changes apply, and the evaluation is named as asked and observed with the context it began with.
 - A dependency read twice in one evaluation is evaluated once whatever the context holds. A context with a negative zero, an infinity or a NaN made it evaluate, and reach `after_evaluation`, twice before. The memo is off for a read when anything changes meanwhile, such as a module, the datafile, the context or sticky values, on another thread or from a callback. Then the dependency is evaluated and observed twice, and the answers stay right.
 - An evaluation that fails while evaluating, such as one whose `bucketBy` cannot be read or whose bucket key hook panicked, never reaches `after_evaluation` and keeps the call's default variation or variable value. A variation or a variable whose flag failed reports one `evaluation_error`, where an unreadable `bucketBy` reported two and went through `after_evaluation` before.
+- A failed variation or variable returns the call's default whatever failed, a module's `before_evaluation` or `after_evaluation`, the evaluation or its dependencies, a global variable's included, and the detailed evaluation carries it with reason `Error`. Before, only a failure while evaluating gave the default, and the others gave `None`. A call without a default still gives `None`, and a failed flag is still `false`.
 - A package evaluation's `evaluation_error`, from the module API's `read`, `evaluate` or `match_conditions`, reaches every diagnostic subscriber, the calling module's own included, as a getter's does. The calling module's own subscription missed it before. These diagnostics no longer carry the calling module's name in `module`, as the JavaScript SDK's carry none, so the field is `None` for them.
 - Observers are read once per read, so a module that starts observing in the middle of an evaluation may miss that one evaluation.
 - A panic in a module's hook, setup or close is caught, whatever it panics with, and fails the evaluation or is reported as a diagnostic. A build with `panic = "abort"` ends the process instead, since nothing can catch one.
