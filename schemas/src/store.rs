@@ -209,26 +209,33 @@ impl Store {
 
     /// Runs the body in the schema's evaluation, through every module phase, as `read`
     /// does and then `after_evaluation` and `observe_evaluation`, so modules see the
-    /// validation. The body answers the reason and details. A condition that fails, such
-    /// as one reading a dependency cycle, makes the answer `error`, while a panic of the
-    /// application's own code in the body, such as a translator's, reaches the caller
-    /// once modules have seen the evaluation fail.
+    /// validation. The body answers the reason and details, and its third argument
+    /// says whether the evaluation has failed, a condition such as one reading a
+    /// dependency cycle having failed, which makes the answer `error`: the body stops
+    /// wording issues then. A panic of the application's own code in the body, such as
+    /// a translator's, reaches the caller once modules have seen the evaluation fail,
+    /// unless a condition had already failed it, as JavaScript's does.
     pub(crate) fn evaluate(
         &self,
         schema: &str,
         context: Option<&Context>,
-        body: impl FnOnce(&Context, Matcher<'_>) -> PackageAnswer,
+        body: impl FnOnce(&Context, Matcher<'_>, &dyn Fn() -> bool) -> PackageAnswer,
     ) -> Evaluation {
         let mut thrown = None;
         let evaluation = self.api.evaluate(&request(schema, context), |scope| {
             let matcher = |conditions: &Value, reader: &ConditionReader| {
                 scope.match_conditions(conditions, &input_reader(reader))
             };
-            match catch_unwind(AssertUnwindSafe(|| body(scope.context(), &matcher))) {
+            let failed = || scope.failed();
+            match catch_unwind(AssertUnwindSafe(|| {
+                body(scope.context(), &matcher, &failed)
+            })) {
                 Ok(answer) => answer,
                 Err(panic) => {
                     let failure = panic_text(panic.as_ref());
-                    thrown = Some(panic);
+                    if !scope.failed() {
+                        thrown = Some(panic);
+                    }
                     PackageAnswer::failed(failure)
                 }
             }

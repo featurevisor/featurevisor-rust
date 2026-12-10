@@ -1,7 +1,8 @@
 //! A schema validation as an evaluation, beyond what conformance/schemas-evaluations.json
 //! pins: reads are not observed, details never carry a value or a message, an application's
-//! panic reaches the caller once modules saw the evaluation fail, and checks in code run after
-//! the evaluation with the context modules left.
+//! panic reaches the caller once modules saw the evaluation fail, a condition that failed
+//! stops the wording, and checks in code run after the evaluation with the context modules
+//! left.
 
 use featurevisor::{
     context, create_featurevisor, DatafileInput, EvaluateOptions, Evaluation, Featurevisor,
@@ -187,4 +188,126 @@ fn a_panic_of_the_applications_own_reaches_the_caller_once_modules_saw_the_evalu
         observed.lock().unwrap()[0].error.as_deref(),
         Some("translator broke")
     );
+}
+
+/// An instance whose `cyclic` schema has a mutation reading a feature that reads itself.
+fn cyclic() -> Featurevisor {
+    create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(
+            json!({
+                "schemaVersion": "4",
+                "revision": "1",
+                "segments": {},
+                "features": {
+                    "loop": { "hash": "f2", "bucketBy": "userId", "traffic": [{ "key": "self", "conditions": [{ "feature": "loop" }], "percentage": 100000 }] }
+                },
+                "variables": {},
+                "schemas": {
+                    "cyclic": {
+                        "hash": "s3",
+                        "type": "object",
+                        "properties": { "email": { "type": "string" }, "country": { "type": "string" } },
+                        "required": ["email"],
+                        "mutations": [{
+                            "key": "loops",
+                            "conditions": [{ "feature": "loop" }],
+                            "operations": [{ "op": "set", "path": ["required"], "value": ["email", "country"] }]
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        )),
+        context: Some(context!("userId" => "user-1")),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn the_translator_words_the_root_issue_of_a_value_failed_closed() {
+    let f = cyclic();
+    let s = Schemas::with_options(
+        &f,
+        SchemasOptions::new().translate(|issue, _| Some(format!("worded {}", issue.code))),
+    );
+
+    let result = s.validate("cyclic", &json!({ "email": "a@b" }), None);
+
+    assert_eq!(result.issues.len(), 1);
+    assert_eq!(result.issues[0].code, "refineError");
+    assert_eq!(result.issues[0].message, "worded refineError");
+}
+
+#[test]
+fn a_condition_that_failed_stops_the_wording_of_issues_nobody_sees() {
+    let f = cyclic();
+    let (observed, _) = audited(&f);
+    let worded = Arc::new(Mutex::new(Vec::new()));
+    let words = Arc::clone(&worded);
+    let s = Schemas::with_options(
+        &f,
+        SchemasOptions::new().translate(move |issue, _| {
+            words.lock().unwrap().push(issue.code.clone());
+            if issue.code == "required" {
+                panic!("the translator cannot word required");
+            }
+            None
+        }),
+    );
+
+    // A missing email is an issue the result never shows, since the mutation's condition
+    // failed the evaluation, so its wording never runs and cannot fail the caller.
+    let result = s.validate("cyclic", &json!({}), None);
+
+    assert_eq!(
+        result
+            .issues
+            .iter()
+            .map(|issue| issue.code.as_str())
+            .collect::<Vec<_>>(),
+        ["refineError"]
+    );
+    assert_eq!(*worded.lock().unwrap(), ["refineError"]);
+    let reasons: Vec<Value> = observed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|evaluation| json!(evaluation.reason.as_str()))
+        .collect();
+    assert_eq!(reasons, [json!("error")]);
+}
+
+#[test]
+fn a_field_in_a_root_view_with_a_check_is_observed_once() {
+    let f = instance();
+    let (observed, _) = audited(&f);
+    let s = Schemas::new(&f);
+    let handle = s.get_with(
+        "signUp",
+        HandleOptions::new().refine(
+            Refinement::new("domain", "email", |value, _| {
+                Ok(value
+                    .as_str()
+                    .is_some_and(|email| email.ends_with("@example.com")))
+            })
+            .reads(["country"]),
+        ),
+    );
+    let field = handle
+        .with_input(&json!({ "email": "a@b", "country": "NL" }), None)
+        .field("email");
+
+    let result = field.validate(&json!("ada@elsewhere.com"), None);
+
+    assert_eq!(
+        result
+            .issues
+            .iter()
+            .map(|issue| issue.code.as_str())
+            .collect::<Vec<_>>(),
+        ["refine"]
+    );
+    // The root's issues the check reads are a read, so only the validation is observed.
+    assert_eq!(observed.lock().unwrap().len(), 1);
 }

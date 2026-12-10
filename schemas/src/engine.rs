@@ -30,6 +30,13 @@ pub(crate) struct Run<'a> {
     pub depth: usize,
     // Answers conditions in the schema's package evaluation, with the context its modules leave.
     pub matcher: Matcher<'a>,
+    // Whether the evaluation has failed, a condition it read having failed, so no
+    // issue is kept or worded: the value fails closed whatever the rules found.
+    pub halted: &'a dyn Fn() -> bool,
+}
+
+fn never() -> bool {
+    false
 }
 
 /// Answers a schema's conditions in its package evaluation, with input leaves reading the value at the node.
@@ -49,6 +56,7 @@ impl<'a> Run<'a> {
             translate,
             store,
             matcher,
+            halted: &never,
             issues: Vec::new(),
             trial: false,
             failed: false,
@@ -146,7 +154,8 @@ pub(crate) fn report(
     if SHAPE_CODES.contains(&code) {
         run.shapes.push(at.path.clone());
     }
-    if run.trial {
+    // Nothing words an issue of an evaluation that failed, so no application code runs for it.
+    if run.trial || (run.halted)() {
         return;
     }
     // The field's title, so a message can say {title} is required.
@@ -170,6 +179,9 @@ pub(crate) fn translate(run: &mut Run<'_>, from: usize) {
     let Some(translate) = run.translate else {
         return;
     };
+    if (run.halted)() {
+        return;
+    }
     for issue in run.issues.iter_mut().skip(from) {
         if let Some(translated) = translate(issue, &run.sources.info) {
             issue.message = translated;

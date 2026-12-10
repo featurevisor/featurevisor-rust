@@ -240,24 +240,34 @@ impl SchemaHandle {
         let store = self.store();
         let merged = self.context_for(given);
         let mut ran = None;
-        let evaluation = store.evaluate(&self.inner.key, Some(&merged), |context, matcher| {
-            let root = store.resolve(&self.inner.key);
-            let sources = self.sources(context);
-            let mut run = Run::new(
-                &self.inner.key,
-                &sources,
-                self.inner.core.translate.as_ref(),
-                store,
-                matcher,
-            );
-            let located = self.apply_rules(value, &mut run, root.as_ref());
-            // Last, once mutations have named their issues.
-            engine::translate(&mut run, 0);
-            let answer = validation_answer(&run, root.as_ref().map(|(node, _)| &**node));
-            let issues = run.issues;
-            ran = Some((issues, located, sources));
-            answer
-        });
+        let evaluation = store.evaluate(
+            &self.inner.key,
+            Some(&merged),
+            |context, matcher, failed| {
+                let root = store.resolve(&self.inner.key);
+                let sources = self.sources(context);
+                let mut run = Run::new(
+                    &self.inner.key,
+                    &sources,
+                    self.inner.core.translate.as_ref(),
+                    store,
+                    matcher,
+                );
+                // A condition that failed fails the value closed, so nothing words the rest.
+                run.halted = failed;
+                let located = self.apply_rules(value, &mut run, root.as_ref());
+                if failed() {
+                    ran = Some((Vec::new(), None, sources));
+                    return PackageAnswer::new("invalid");
+                }
+                // Last, once mutations have named their issues.
+                engine::translate(&mut run, 0);
+                let answer = validation_answer(&run, root.as_ref().map(|(node, _)| &**node));
+                let issues = run.issues;
+                ran = Some((issues, located, sources));
+                answer
+            },
+        );
         let (mut issues, mut located, sources) =
             ran.unwrap_or_else(|| (Vec::new(), None, self.sources(&merged)));
         match &evaluation.reason {
