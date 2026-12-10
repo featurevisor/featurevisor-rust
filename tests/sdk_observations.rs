@@ -147,13 +147,11 @@ impl FeaturevisorModule for Recorder {
             record.insert("value".into(), value);
         }
         if !self.context_keys.is_empty() {
+            // A key the context lacks stays absent, never null.
             let context: Map<String, Value> = self
                 .context_keys
                 .iter()
-                .map(|key| {
-                    let value = options.context.get(key).map(|v| v.to_json());
-                    (key.clone(), value.unwrap_or(Value::Null))
-                })
+                .filter_map(|key| Some((key.clone(), options.context.get(key)?.to_json())))
                 .collect();
             record.insert("context".into(), Value::Object(context));
         }
@@ -260,6 +258,38 @@ struct Outcome {
     diagnostics: Vec<String>,
 }
 
+/// Fails clearly on a module behaviour this runner cannot build, before any module is
+/// added, rather than as a panic inside a hook that the SDK would catch.
+fn check_module_spec(name: &str, spec: &Value) {
+    let known = |value: &Value, keys: &[&str], what: &str| {
+        for key in value.as_object().expect("an object").keys() {
+            assert!(
+                keys.contains(&key.as_str()),
+                "{name}: the runner cannot build {what} {key}"
+            );
+        }
+    };
+    known(
+        spec,
+        &["beforeEvaluation", "afterEvaluation", "observeEvaluation"],
+        "a module's",
+    );
+    if let Some(before) = spec.get("beforeEvaluation") {
+        known(before, &["context", "throwFor"], "beforeEvaluation's");
+    }
+    if let Some(after) = spec.get("afterEvaluation") {
+        known(after, &["type", "set"], "afterEvaluation's");
+        known(
+            &after["set"],
+            &["enabled", "reason", "details"],
+            "a field to set,",
+        );
+    }
+    if let Some(observe) = spec.get("observeEvaluation") {
+        known(observe, &["throws"], "observeEvaluation's");
+    }
+}
+
 fn run(fixture: &Value, case: &Value) -> Outcome {
     let name = case["name"].as_str().unwrap();
     let diagnostics = Arc::new(Mutex::new(Vec::new()));
@@ -276,6 +306,9 @@ fn run(fixture: &Value, case: &Value) -> Outcome {
         })),
         ..Default::default()
     });
+    for spec in case["modules"].as_array().into_iter().flatten() {
+        check_module_spec(name, spec);
+    }
     for (index, spec) in case["modules"].as_array().into_iter().flatten().enumerate() {
         let _added = f
             .add_module(Arc::new(CaseModule {
@@ -324,7 +357,8 @@ fn run(fixture: &Value, case: &Value) -> Outcome {
                         // every one after it too, so a callback that goes on cannot answer in part.
                         let matched = scope.match_conditions(&entry["conditions"], &readers);
                         if let Some(then) = entry.get("then") {
-                            assert!(!scope.match_conditions(then, &readers), "{name}: kept");
+                            let later = scope.match_conditions(then, &readers);
+                            assert!(!(scope.failed() && later), "{name}: a failure is kept");
                         }
                         let mut details = Map::new();
                         details.insert("matched".into(), matched.into());

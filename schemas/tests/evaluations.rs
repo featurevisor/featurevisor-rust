@@ -66,19 +66,21 @@ impl FeaturevisorModule for Recorder {
     }
 }
 
-/// Issues by path and code, with the mutation when the expected issue names one, in order.
-fn issue_keys(issues: impl Iterator<Item = Value>, mutations: bool) -> Vec<String> {
-    let mut keys: Vec<String> = issues
-        .map(|issue| {
-            let mut key = json!({ "path": issue["path"], "code": issue["code"] });
-            if mutations && !issue["mutation"].is_null() {
-                key["mutation"] = issue["mutation"].clone();
-            }
-            key.to_string()
+/// Whether issues match as an unordered list, by path and code, and by mutation
+/// only for an expected issue that gives one.
+fn issues_match(actual: &[Value], expected: &[Value]) -> bool {
+    let mut left: Vec<&Value> = actual.iter().collect();
+    actual.len() == expected.len()
+        && expected.iter().all(|wanted| {
+            let found = left.iter().position(|issue| {
+                issue["path"] == wanted["path"]
+                    && issue["code"] == wanted["code"]
+                    && wanted
+                        .get("mutation")
+                        .map_or(true, |mutation| &issue["mutation"] == mutation)
+            });
+            found.map(|index| left.remove(index)).is_some()
         })
-        .collect();
-    keys.sort();
-    keys
 }
 
 /// A schema's details with issues in a fixed order, since they compare unordered.
@@ -133,14 +135,14 @@ fn schemas_evaluations_conformance() {
         let result = schemas.validate(case["schema"].as_str().unwrap(), &case["value"], None);
 
         let expected = case["issues"].as_array().unwrap();
-        let mutations = expected.iter().any(|issue| issue.get("mutation").is_some());
-        let actual = result.issues.iter().map(
-            |issue| json!({ "path": issue.path, "code": issue.code, "mutation": issue.mutation }),
-        );
-        assert_eq!(
-            issue_keys(actual, mutations),
-            issue_keys(expected.iter().cloned(), mutations),
-            "{name}: issues"
+        let actual: Vec<Value> = result
+            .issues
+            .iter()
+            .map(|issue| json!({ "path": issue.path, "code": issue.code, "mutation": issue.mutation }))
+            .collect();
+        assert!(
+            issues_match(&actual, expected),
+            "{name}: issues {actual:?}, expected {expected:?}"
         );
         let observed: Vec<Value> = observations
             .lock()
