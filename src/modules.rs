@@ -113,7 +113,7 @@ impl<'a> PackageEvaluationScope<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackageAnswer {
     pub(crate) reason: Cow<'static, str>,
-    pub(crate) details: Option<JsonValue>,
+    pub(crate) details: Option<Arc<JsonValue>>,
     pub(crate) failure: Option<String>,
 }
 
@@ -130,9 +130,10 @@ impl PackageAnswer {
     }
 
     /// The same answer with the package's details, which modules read in
-    /// [`Evaluation::details`], such as a validation's `{ "valid": true }`.
-    pub fn with_details(mut self, details: JsonValue) -> Self {
-        self.details = Some(details);
+    /// [`Evaluation::details`], such as a validation's `{ "valid": true }`. Pass an
+    /// `Arc` to share details a package answers again and again.
+    pub fn with_details(mut self, details: impl Into<Arc<JsonValue>>) -> Self {
+        self.details = Some(details.into());
         self
     }
 

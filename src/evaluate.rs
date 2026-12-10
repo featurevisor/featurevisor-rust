@@ -192,9 +192,13 @@ pub struct Evaluation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variable_override_paths: Option<Vec<Vec<String>>>,
     /// A package's answer, such as a schema validation's `{ "valid": true }`.
-    /// Only a package's evaluation has it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<JsonValue>,
+    /// Only a package's evaluation has it. Shared, so a package can answer the
+    /// same details every time without copying them.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_details"
+    )]
+    pub details: Option<Arc<JsonValue>>,
     // A package's own type, such as `schema`, for every evaluation of type Entry and
     // only for those, written as `type`. A boxed text keeps the evaluation small.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -963,6 +967,13 @@ impl EvaluateOptions {
     }
 }
 
+fn serialize_details<S: serde::Serializer>(
+    details: &Option<Arc<JsonValue>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    details.as_deref().serialize(serializer)
+}
+
 fn is_entry(evaluation_type: &EvaluationType) -> bool {
     *evaluation_type == EvaluationType::Entry
 }
@@ -1022,7 +1033,7 @@ impl<'de> Deserialize<'de> for Evaluation {
         evaluation.variable_override_key = field(&mut fields, "variableOverrideKey")?;
         evaluation.variable_override_path = field(&mut fields, "variableOverridePath")?;
         evaluation.variable_override_paths = field(&mut fields, "variableOverridePaths")?;
-        evaluation.details = field(&mut fields, "details")?;
+        evaluation.details = field::<Option<JsonValue>, _>(&mut fields, "details")?.map(Arc::new);
         Ok(evaluation)
     }
 }
@@ -1062,7 +1073,7 @@ pub(crate) fn package_evaluation(
     package_type: String,
     key: String,
     reason: EvaluationReason,
-    details: Option<JsonValue>,
+    details: Option<Arc<JsonValue>>,
     error: Option<String>,
 ) -> Evaluation {
     let mut evaluation = basic(EvaluationType::Entry, String::new(), reason);

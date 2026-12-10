@@ -92,7 +92,7 @@ fn details_name_each_issue_never_a_value_or_a_message() {
     assert_eq!(result.issues.len(), 1);
     let observed = observed.lock().unwrap();
     assert_eq!(observed.len(), 1);
-    let details = observed[0].details.clone().unwrap();
+    let details = observed[0].details.as_deref().cloned().unwrap();
     assert_eq!(
         details,
         json!({

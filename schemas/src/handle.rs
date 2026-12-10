@@ -262,7 +262,16 @@ impl SchemaHandle {
                 }
                 // Last, once mutations have named their issues.
                 engine::translate(&mut run, 0);
-                let answer = validation_answer(&run, root.as_ref().map(|(node, _)| &**node));
+                let answer = match &root {
+                    // A valid answer is the same every time, so it is shared.
+                    Some((node, _)) if !run.failed => {
+                        match store.valid_details(&self.inner.key, node) {
+                            Some(details) => PackageAnswer::new("valid").with_details(details),
+                            None => validation_answer(&run, Some(node)),
+                        }
+                    }
+                    _ => validation_answer(&run, root.as_ref().map(|(node, _)| &**node)),
+                };
                 let issues = run.issues;
                 ran = Some((issues, located, sources));
                 answer

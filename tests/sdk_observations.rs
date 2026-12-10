@@ -93,7 +93,7 @@ impl FeaturevisorModule for CaseModule {
             match field.as_str() {
                 "enabled" => evaluation.enabled = value.as_bool(),
                 "reason" => evaluation.reason = serde_json::from_value(value.clone()).unwrap(),
-                "details" => evaluation.details = Some(value.clone()),
+                "details" => evaluation.details = Some(Arc::new(value.clone())),
                 other => panic!("the runner cannot set {other}"),
             }
         }
@@ -136,7 +136,7 @@ impl FeaturevisorModule for Recorder {
                 .or_else(|| evaluation.variation.as_ref().map(|v| v.value.clone()))
                 .map(Value::String),
             EvaluationType::Variable => evaluation.variable_value.as_ref().map(|v| v.to_json()),
-            _ => evaluation.details.clone(),
+            _ => evaluation.details.as_deref().cloned(),
         };
         let mut record = Map::new();
         record.insert("type".into(), evaluation.type_name().into());
@@ -380,7 +380,11 @@ fn run(fixture: &Value, case: &Value) -> Outcome {
                         "reason": reason_of(&evaluation),
                     });
                     if evaluation.reason != EvaluationReason::Error {
-                        value["details"] = evaluation.details.clone().unwrap_or(Value::Null);
+                        value["details"] = evaluation
+                            .details
+                            .as_deref()
+                            .cloned()
+                            .unwrap_or(Value::Null);
                     }
                     value
                 }

@@ -31,7 +31,7 @@ impl FeaturevisorModule for Sets {
         for (field, value) in self.0["set"].as_object().unwrap() {
             match field.as_str() {
                 "reason" => evaluation.reason = serde_json::from_value(value.clone()).unwrap(),
-                "details" => evaluation.details = Some(value.clone()),
+                "details" => evaluation.details = Some(Arc::new(value.clone())),
                 other => panic!("the runner cannot set {other}"),
             }
         }
@@ -46,7 +46,7 @@ impl FeaturevisorModule for Recorder {
     fn observe_evaluation(&self, evaluation: &Evaluation, options: &ObserveEvaluationOptions<'_>) {
         let value = match evaluation.evaluation_type {
             EvaluationType::Flag => evaluation.enabled.map(Value::Bool),
-            _ => evaluation.details.clone(),
+            _ => evaluation.details.as_deref().cloned(),
         };
         let mut record = Map::new();
         record.insert("type".into(), evaluation.type_name().into());

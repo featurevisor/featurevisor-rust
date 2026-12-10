@@ -419,7 +419,10 @@ fn evaluate_answers_through_every_phase_with_an_evaluation_built_from_the_answer
         evaluation.reason,
         EvaluationReason::Package("changed".into())
     );
-    assert_eq!(evaluation.details, Some(json!(["eu", "pro", true])));
+    assert_eq!(
+        evaluation.details.as_deref(),
+        Some(&json!(["eu", "pro", true]))
+    );
     assert_eq!(evaluation.error, None);
     assert_eq!(
         *calls.lock().unwrap(),

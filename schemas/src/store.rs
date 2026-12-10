@@ -42,6 +42,8 @@ impl FeaturevisorModule for SchemasModule {
 struct Compiled {
     entry: Arc<Value>,
     validate: Validator,
+    /// What a valid validation of the schema answers modules, the same every time.
+    valid: Arc<Value>,
 }
 
 pub(crate) struct Store {
@@ -176,6 +178,12 @@ impl Store {
             }
         }
         let validate = engine::compile_node(&entry, self);
+        let mut valid = serde_json::Map::new();
+        valid.insert("valid".into(), Value::Bool(true));
+        if let Some(hash) = values::string(&entry, "hash") {
+            valid.insert("hash".into(), Value::from(hash));
+        }
+        valid.insert("issues".into(), Value::Array(Vec::new()));
         self.compiled
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -184,9 +192,21 @@ impl Store {
                 Compiled {
                     entry: Arc::clone(&entry),
                     validate: Arc::clone(&validate),
+                    valid: Arc::new(Value::Object(valid)),
                 },
             );
         Some((entry, validate))
+    }
+
+    /// The details a valid validation of the schema answers, shared by every one, as
+    /// `resolve` compiled them for this entry.
+    pub(crate) fn valid_details(&self, key: &str, entry: &Arc<Value>) -> Option<Arc<Value>> {
+        self.compiled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(key)
+            .filter(|compiled| Arc::ptr_eq(&compiled.entry, entry))
+            .map(|compiled| Arc::clone(&compiled.valid))
     }
 
     /// Runs the body in a read of the schema, so modules' `before_evaluation` sees it as it
