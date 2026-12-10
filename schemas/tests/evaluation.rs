@@ -350,3 +350,94 @@ fn a_field_in_a_view_stops_at_a_condition_that_failed() {
         .field("country");
     assert!(!country.constraints().required);
 }
+
+/// Returns each schema evaluation as a copy of its own, made the way a module may make one.
+struct Copies(&'static str);
+
+impl FeaturevisorModule for Copies {
+    fn after_evaluation(&self, evaluation: Evaluation, _: &EvaluateOptions) -> Evaluation {
+        if evaluation.type_name() != "schema" {
+            return evaluation;
+        }
+        match self.0 {
+            "clone" => evaluation.clone(),
+            "json" => serde_json::from_value(serde_json::to_value(&evaluation).unwrap()).unwrap(),
+            // A new evaluation built from the fields JavaScript writes, the reason as text.
+            _ => serde_json::from_value(json!({
+                "type": evaluation.type_name(),
+                "key": evaluation.key,
+                "reason": evaluation.reason.as_str(),
+                "details": evaluation.details.as_deref(),
+            }))
+            .unwrap(),
+        }
+    }
+}
+
+#[test]
+fn a_module_that_returns_a_copy_of_a_validation_changes_nothing() {
+    let valid = json!({ "email": "a@b.c" });
+    let invalid = json!({ "email": "a", "country": "US" });
+    let issues = |result: &featurevisor_schemas::ValidationResult| {
+        let mut issues: Vec<(String, String)> = result
+            .issues
+            .iter()
+            .map(|issue| (format!("{:?}", issue.path), issue.code.clone()))
+            .collect();
+        issues.sort();
+        issues
+    };
+    let expected = {
+        let s = Schemas::new(&instance());
+        (
+            s.validate("signUp", &valid, None),
+            s.validate("signUp", &invalid, None),
+        )
+    };
+    assert!(expected.0.is_valid() && !expected.1.is_valid());
+    for copy in ["clone", "json", "built"] {
+        let f = instance();
+        let _added = f.add_module(Arc::new(Copies(copy)));
+        let s = Schemas::new(&f);
+        let passed = s.validate("signUp", &valid, None);
+        let failed = s.validate("signUp", &invalid, None);
+        assert!(passed.is_valid(), "{copy}");
+        assert!(!failed.is_valid(), "{copy}");
+        assert_eq!(issues(&failed), issues(&expected.1), "{copy}");
+    }
+}
+
+/// Writes into the first validation's details through `Arc::make_mut`.
+struct Writes(std::sync::atomic::AtomicBool);
+
+impl FeaturevisorModule for Writes {
+    fn after_evaluation(&self, mut evaluation: Evaluation, _: &EvaluateOptions) -> Evaluation {
+        if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(details) = evaluation.details.as_mut() {
+                Arc::make_mut(details)["touched"] = json!(true);
+            }
+        }
+        evaluation
+    }
+}
+
+#[test]
+fn details_shared_between_validations_stay_as_they_were_when_a_module_writes_its_own() {
+    let f = instance();
+    let _writes = f.add_module(Arc::new(Writes(Default::default())));
+    let (observed, _) = audited(&f);
+    let s = Schemas::new(&f);
+    let valid = json!({ "email": "a@b.c" });
+
+    assert!(s.validate("signUp", &valid, None).is_valid());
+    assert!(s.validate("signUp", &valid, None).is_valid());
+
+    // The shared valid answer is read only: a write copies it, and the next validation
+    // answers the details it always had.
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed[0].details.as_deref().unwrap()["touched"], true);
+    assert_eq!(
+        observed[1].details.as_deref().cloned().unwrap(),
+        json!({ "valid": true, "hash": "s1", "issues": [] })
+    );
+}

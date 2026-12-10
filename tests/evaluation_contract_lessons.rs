@@ -235,6 +235,81 @@ fn a_dependency_is_observed_once_for_each_evaluation_that_reads_it() {
     );
 }
 
+#[test]
+fn a_dependency_that_cannot_be_evaluated_fails_the_call_once() {
+    let codes = Lines::default();
+    let datafile = json!({
+        "schemaVersion": "4",
+        "revision": "1",
+        "segments": {},
+        "features": {
+            "unsafe": { "hash": "f1", "bucketBy": "userId", "traffic": [{ "key": "x", "conditions": [{ "variable": "obj", "path": ["__proto__"], "operator": "equals", "value": 1 }], "percentage": 100000 }] },
+            "top": { "hash": "f2", "bucketBy": "userId", "traffic": [{ "key": "x", "conditions": [{ "feature": "unsafe" }], "percentage": 100000 }] }
+        },
+        "variables": {
+            "obj": { "hash": "v1", "type": "object", "defaultValue": { "a": 1 } },
+            "base": { "hash": "v2", "type": "string", "defaultValue": "x" },
+            "inner": { "hash": "v3", "type": "object", "compose": [{ "key": "__proto__", "variable": "base" }] },
+            "outer": { "hash": "v4", "type": "object", "compose": [{ "key": "a", "variable": "inner" }] }
+        }
+    });
+    let f = instance(datafile, &codes);
+    let (module, observed, _) = recorder();
+    let _added = f.add_module(module);
+
+    // A comparison that cannot read its path fails the whole call, which reports once.
+    assert!(!f.is_enabled("top", None));
+    assert_eq!(lines(&codes), ["evaluation_error"]);
+    assert_eq!(
+        lines(&observed),
+        [
+            "variable obj variable_default Dependency",
+            "flag top error Application"
+        ]
+    );
+
+    // A malformed nested composition is a dependency failure: not observed, seen through
+    // the call that read it, with one diagnostic.
+    codes.lock().unwrap().clear();
+    observed.lock().unwrap().clear();
+    let evaluation = f.evaluate_global_variable("outer", None, None);
+    assert_eq!(evaluation.reason, EvaluationReason::Error);
+    assert_eq!(lines(&codes), ["evaluation_error"]);
+    assert_eq!(lines(&observed), ["variable outer error Application"]);
+}
+
+#[test]
+fn a_modules_panic_in_a_nested_evaluation_fails_that_evaluation_alone() {
+    struct Broken;
+    impl FeaturevisorModule for Broken {
+        fn name(&self) -> Option<&str> {
+            Some("broken")
+        }
+        fn before_evaluation(&self, options: EvaluateOptions) -> EvaluateOptions {
+            if options.feature_key == "paid" && options.dependency_of.is_some() {
+                panic!("before failed");
+            }
+            options
+        }
+    }
+    let codes = Lines::default();
+    let f = instance(features(), &codes);
+    let _broken = f.add_module(Arc::new(Broken));
+    let (module, observed, _) = recorder();
+    let _added = f.add_module(module);
+
+    // The dependency failed on its own, so it is observed, and its asker reads it as off.
+    assert!(!f.is_enabled("first", None));
+    assert_eq!(lines(&codes), ["evaluation_error"]);
+    assert_eq!(
+        lines(&observed),
+        [
+            "flag paid error Dependency",
+            "flag first no_match Application"
+        ]
+    );
+}
+
 /// Subscribes to diagnostics in setup, and keeps the API to read with.
 struct Subscriber {
     api: Arc<Mutex<Option<ModuleApi>>>,
@@ -335,6 +410,112 @@ fn the_observe_phase_reads_the_membership_when_it_starts_whatever_ran_before() {
     assert!(*added.lock().unwrap());
     assert_eq!(lines(&observed), ["test first error Application"]);
 }
+
+#[test]
+fn evaluations_are_written_as_javascript_writes_them() {
+    struct Broken;
+    impl FeaturevisorModule for Broken {
+        fn before_evaluation(&self, options: EvaluateOptions) -> EvaluateOptions {
+            if options.feature_key == "plain" {
+                panic!("before failed");
+            }
+            options
+        }
+    }
+    let f = instance(features(), &Lines::default());
+
+    // A feature evaluation's fields at the top level, as JavaScript writes them.
+    let flag = serde_json::to_value(f.evaluate_flag("paid", None)).unwrap();
+    assert_eq!(flag["type"], "flag");
+    assert_eq!(flag["key"], "paid");
+    assert_eq!(flag["featureKey"], "paid");
+    assert_eq!(flag["reason"], "rule");
+    assert_eq!(flag["enabled"], true);
+    assert_eq!(flag["ruleKey"], "everyone");
+    assert!(flag["bucketValue"].is_u64());
+    assert!(flag.get("details").is_none());
+    let variable = serde_json::to_value(f.evaluate_variable("plain", "limit", None, None)).unwrap();
+    assert_eq!(
+        (&variable["variableKey"], &variable["variableValue"]),
+        (&json!("limit"), &json!(5))
+    );
+
+    // An error as its message, with nothing of the language before it.
+    let _added = f.add_module(Arc::new(Broken));
+    let failed = serde_json::to_value(f.evaluate_variation("plain", None, None)).unwrap();
+    assert_eq!(failed["type"], "variation");
+    assert_eq!(failed["reason"], "error");
+    assert_eq!(failed["error"], "before failed");
+}
+
+#[test]
+fn a_context_of_nothing_still_remembers_a_dependency_read_twice() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(features().to_string())),
+        ..Default::default()
+    });
+    let (module, observed, _) = recorder();
+    let _added = f.add_module(module);
+    let api = api_of(&f);
+    let readers = HashMap::new();
+    api.evaluate(&PackageEvaluationRequest::new("test", "first"), |scope| {
+        assert!(scope.context().is_empty());
+        scope.match_conditions(&json!([{ "feature": "paid" }]), &readers);
+        scope.match_conditions(&json!([{ "feature": "paid" }]), &readers);
+        PackageAnswer::new("answered")
+    });
+    assert_eq!(
+        lines(&observed),
+        [
+            "flag paid rule Dependency",
+            "test first answered Application"
+        ]
+    );
+}
+
+#[test]
+fn context_merges_from_threads_lose_no_update() {
+    let f = instance(features(), &Lines::default());
+    let child = f.spawn(context!("country" => "nl"), Default::default());
+    let barrier = Barrier::new(8);
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            let (f, child, barrier) = (&f, &child, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for index in 0..50 {
+                    let key = format!("t{thread}-{index}");
+                    f.set_context(context!(key.clone() => index), false);
+                    child.set_context(context!(key => index), false);
+                    f.set_sticky_features(
+                        [(
+                            format!("s{thread}-{index}"),
+                            featurevisor::EvaluatedFeature {
+                                enabled: true,
+                                variation: None,
+                                variables: None,
+                            },
+                        )]
+                        .into_iter()
+                        .collect(),
+                        false,
+                    );
+                }
+            });
+        }
+    });
+    let stored = f.get_context(None);
+    let own = child.get_context(None);
+    for thread in 0..8 {
+        for index in 0..50 {
+            let key = format!("t{thread}-{index}");
+            assert!(stored.contains_key(&key), "{key} in the instance");
+            assert!(own.contains_key(&key), "{key} in the child");
+            assert!(f.is_enabled(&format!("s{thread}-{index}"), None));
+        }
+    }
+}
+
 #[test]
 fn modules_added_at_once_under_one_name_keep_the_name_unique() {
     struct Slow(Arc<Mutex<usize>>);
@@ -374,4 +555,41 @@ fn modules_added_at_once_under_one_name_keep_the_name_unique() {
     assert_eq!(*setups.lock().unwrap(), 1, "only the module added sets up");
     assert_eq!(count(&codes, "duplicate_module"), 7);
     assert!(f.has_module("same"));
+}
+
+#[test]
+fn diagnostic_subscriptions_change_safely_while_other_threads_report() {
+    let f = instance(features(), &Lines::default());
+    let api = api_of(&f);
+    let received = Arc::new(Mutex::new(0usize));
+    let barrier = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let (api, received, barrier) = (&api, Arc::clone(&received), &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..200 {
+                    let received = Arc::clone(&received);
+                    let handler: DiagnosticHandler = Arc::new(move |_: &Diagnostic| {
+                        *received.lock().unwrap() += 1;
+                    });
+                    let unsubscribe = api.on_diagnostic(handler, Some(LogLevel::Warn));
+                    unsubscribe();
+                }
+            });
+        }
+        for _ in 0..2 {
+            let (f, barrier) = (&f, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..200 {
+                    assert!(!f.is_enabled("missing", None));
+                }
+            });
+        }
+    });
+    // Every subscription was removed: reports reach no handler now.
+    let before = *received.lock().unwrap();
+    assert!(!f.is_enabled("missing", None));
+    assert_eq!(*received.lock().unwrap(), before);
 }
