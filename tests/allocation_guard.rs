@@ -224,7 +224,6 @@ fn plain_getters_do_not_copy_rule_or_variation_payloads() {
         at(Some(featurevisor::LogLevel::Warn)),
         at(Some(featurevisor::LogLevel::Debug)),
     );
-    eprintln!("debug diagnostics: nobody {nobody:?}, warn {warn:?}, debug {debug:?}");
     assert_eq!(
         nobody.0, warn.0,
         "a debug diagnostic nobody receives was built"
