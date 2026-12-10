@@ -65,7 +65,7 @@ The Featurevisor Rust SDK evaluates flags, variations and variables in Rust appl
 
 ```toml
 [dependencies]
-featurevisor = "3.1"
+featurevisor = "3.2"
 ```
 
 The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --precise 0.1.26` if dependency resolution selects a `psm` release that needs a newer compiler. Upgrading an existing application? Follow the [Rust migration guide](https://featurevisor.com/docs/migrations/v4/rust/).
@@ -73,7 +73,7 @@ The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --p
 The [CLI](#cli-usage) is behind the `cli` feature:
 
 ```toml
-featurevisor = { version = "3.1", features = ["cli"] }
+featurevisor = { version = "3.2", features = ["cli"] }
 ```
 
 ## Create an instance
@@ -686,8 +686,8 @@ They are a separate crate, released with the same version as the SDK:
 
 ```toml
 [dependencies]
-featurevisor = "3.1"
-featurevisor-schemas = "3.1"
+featurevisor = "3.2"
+featurevisor-schemas = "3.2"
 ```
 
 Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
@@ -968,8 +968,8 @@ The provider supports the official OpenFeature Rust SDK 0.3.0 and requires Rust 
 
 ```toml
 [dependencies]
-featurevisor = "3.1"
-featurevisor-openfeature = "3.1"
+featurevisor = "3.2"
+featurevisor-openfeature = "3.2"
 open-feature = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -1151,7 +1151,7 @@ To release, update both versions, run the checks, merge the change, and tag the 
 
 Cargo can only package the provider after that exact base crate version is visible on crates.io. Pull request checks therefore build, test, lint, and document the provider. The tagged release performs the final provider package inspection after publishing the base crate.
 
-### Release notes for the next release
+### Release notes for 3.2.0
 
 - Every evaluation runs four phases once each: `before_evaluation`, the evaluation, `after_evaluation` and the new `observe_evaluation`, which sees what the caller gets with where it came from, `Application`, `Dependency` or `Bulk`, in `ObserveEvaluationOptions`, which `ObserveEvaluationOptions::new` builds for a test of an observer. A panic in it reports `module_observer_error` once per module and datafile revision.
 - `Evaluation` gained public fields, `key`, the entry it read, and `details`, a package's answer behind an `Arc`, and `type_name()`. No code outside the crate can build an `Evaluation` with a struct literal, since it has private fields, so this breaks nothing. A package's evaluation writes its own type as `type`, such as `schema`, and every evaluation written as JSON reads back equal, a global variable's included, whose absent `featureKey` failed to read before.

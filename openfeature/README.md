@@ -6,8 +6,8 @@ This crate adapts the Featurevisor Rust SDK to the official OpenFeature Rust SDK
 
 ```toml
 [dependencies]
-featurevisor = "3.1"
-featurevisor-openfeature = "3.1"
+featurevisor = "3.2"
+featurevisor-openfeature = "3.2"
 open-feature = "0.3.0"
 ```
 
