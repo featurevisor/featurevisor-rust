@@ -361,6 +361,43 @@ fn a_package_failure_reaches_every_subscriber_the_calling_modules_own_included()
     assert_eq!(lines(&codes), ["evaluation_error"; 3]);
 }
 
+#[test]
+fn a_package_failure_names_no_module_as_the_javascript_sdk_does() {
+    let modules: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&modules);
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(features().to_string())),
+        context: Some(context!("userId" => "user-1")),
+        log_level: Some(LogLevel::Warn),
+        on_diagnostic: Some(Arc::new(move |diagnostic: &Diagnostic| {
+            if diagnostic.code == "evaluation_error" {
+                recorded.lock().unwrap().push(diagnostic.module.clone());
+            }
+        })),
+        ..Default::default()
+    });
+    let api = Arc::new(Mutex::new(None));
+    let _added = f.add_module(Arc::new(Subscriber {
+        api: Arc::clone(&api),
+        codes: Lines::default(),
+    }));
+    let api = api.lock().unwrap().clone().unwrap();
+    let readers = HashMap::new();
+    let request = PackageEvaluationRequest::new("test", "first");
+    let cycle = json!([{ "feature": "loop" }]);
+
+    assert!(!api.read(&request, |scope| scope.match_conditions(&cycle, &readers)));
+    let evaluation = api.evaluate(&request, |scope| {
+        scope.match_conditions(&cycle, &readers);
+        PackageAnswer::new("answered")
+    });
+    assert_eq!(evaluation.reason, EvaluationReason::Error);
+    assert!(!api.match_conditions(&cycle, None, &Default::default()));
+
+    // Every package failure is the SDK's report, so none names the calling module.
+    assert_eq!(*modules.lock().unwrap(), vec![None; 3]);
+}
+
 /// Adds an observer the first time a diagnostic with its code arrives.
 fn add_observer_on(f: &Featurevisor, code: &'static str, observed: &Lines) -> Arc<Mutex<bool>> {
     let added = Arc::new(Mutex::new(false));

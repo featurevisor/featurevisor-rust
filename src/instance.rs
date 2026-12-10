@@ -278,16 +278,10 @@ impl Featurevisor {
         let instance_for_evaluate = self.downgrade();
         let module_name = name.clone();
         let conditions_module_name = name.clone();
-        let evaluate_module_name = name.clone();
         ModuleApi {
             evaluate: Arc::new(move |request, body, strict| {
                 match instance_for_evaluate.upgrade() {
-                    Some(instance) => instance.evaluate_package(
-                        request,
-                        body,
-                        strict,
-                        evaluate_module_name.clone(),
-                    ),
+                    Some(instance) => instance.evaluate_package(request, body, strict),
                     // A closed instance's modules are gone, so the callback answers alone.
                     None => {
                         let context = request.context.clone().unwrap_or_default();
@@ -369,7 +363,6 @@ impl Featurevisor {
         request: &PackageEvaluationRequest,
         body: &mut dyn FnMut(&PackageEvaluationScope<'_>) -> Option<PackageAnswer>,
         strict: bool,
-        module_name: Option<String>,
     ) -> Option<Evaluation> {
         let mut options =
             self.evaluate_options(EvaluationType::Entry, "", request.context.as_ref(), None);
@@ -384,12 +377,7 @@ impl Featurevisor {
                 if strict {
                     *failure.borrow_mut() = Some(error);
                 } else {
-                    self.report_package_error(
-                        "beforeEvaluation failed",
-                        error,
-                        request,
-                        module_name.clone(),
-                    );
+                    self.report_package_error("beforeEvaluation failed", error, request);
                 }
                 options
             }
@@ -415,12 +403,7 @@ impl Featurevisor {
                 // Kept, so every later condition fails too and the answer is an error.
                 *failure.borrow_mut() = Some(error);
             } else {
-                self.report_package_error(
-                    "matchConditions failed",
-                    error,
-                    request,
-                    module_name.clone(),
-                );
+                self.report_package_error("matchConditions failed", error, request);
             }
             false
         };
@@ -490,12 +473,7 @@ impl Featurevisor {
             }
         };
         let error = failure;
-        self.report_package_error(
-            "Package evaluation failed",
-            error.clone(),
-            request,
-            module_name,
-        );
+        self.report_package_error("Package evaluation failed", error.clone(), request);
         let evaluation = failed(request, error);
         // Read when the observe phase starts, after the report, whose handlers may have
         // added a module, as every phase reads the membership when it starts.
@@ -520,10 +498,8 @@ impl Featurevisor {
         message: &str,
         failure: String,
         request: &PackageEvaluationRequest,
-        module_name: Option<String>,
     ) {
         let mut diagnostic = Diagnostic::new(LogLevel::Error, "evaluation_error", message);
-        diagnostic.module = module_name;
         diagnostic.original_error = Some(failure);
         diagnostic
             .details
@@ -572,7 +548,6 @@ impl Featurevisor {
             "evaluation_error",
             "matchConditions failed",
         );
-        diagnostic.module = module_name;
         diagnostic.original_error = Some(failure);
         diagnostic
             .details
