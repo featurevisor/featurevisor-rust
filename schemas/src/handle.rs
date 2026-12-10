@@ -42,11 +42,13 @@ struct Check {
 
 struct Located {
     validate: Validator,
-    node: Value,
+    // Shared, since only checks in code read it, and copying a schema on every
+    // validation cost more than validating it.
+    node: Arc<Value>,
     lookup: Lookup,
 }
 
-type FieldCache = Option<(Option<String>, Validator, Value, Lookup)>;
+type FieldCache = Option<(Option<String>, Validator, Arc<Value>, Lookup)>;
 
 #[derive(Default)]
 struct Memo {
@@ -536,7 +538,7 @@ impl SchemaHandle {
         if self.inner.steps.is_empty() && self.inner.view.is_none() {
             return Some(Located {
                 validate,
-                node: (*node).clone(),
+                node,
                 lookup: Lookup::default(),
             });
         }
@@ -547,7 +549,7 @@ impl SchemaHandle {
                 if *cached == version {
                     return Some(Located {
                         validate: Arc::clone(validate),
-                        node: node.clone(),
+                        node: Arc::clone(node),
                         lookup: lookup.clone(),
                     });
                 }
@@ -555,15 +557,16 @@ impl SchemaHandle {
             let field = store::locate(store, &node, &self.inner.steps, &[], &[], None)?;
             let validate = engine::compile_node(&field.node, store);
             let lookup = engine::lookup(field.mpath, field.scopes, None, None);
+            let node = Arc::new(field.node);
             *lock(&self.inner.compiled) = Some((
                 version,
                 Arc::clone(&validate),
-                field.node.clone(),
+                Arc::clone(&node),
                 lookup.clone(),
             ));
             return Some(Located {
                 validate,
-                node: field.node,
+                node,
                 lookup,
             });
         };
@@ -579,7 +582,7 @@ impl SchemaHandle {
         let field = store::locate(store, &node, &self.inner.steps, &[], &[], Some(&walk))?;
         Some(Located {
             validate: engine::compile_node(&field.node, store),
-            node: field.node,
+            node: Arc::new(field.node),
             lookup: engine::lookup(field.mpath, field.scopes, None, None),
         })
     }
