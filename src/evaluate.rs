@@ -937,25 +937,33 @@ pub(crate) fn module_options(options: &EvaluateOptions) -> EvaluateOptions {
     public
 }
 
-fn restore_internal_options(options: &mut EvaluateOptions, previous: &EvaluateOptions) {
-    options.dependency_of = previous.dependency_of.clone();
-    options.dependency_purpose = previous.dependency_purpose;
-    options.global_variable = previous.global_variable;
-    options.plain_getter = previous.plain_getter;
-    options.bulk = previous.bulk;
-    options.sticky_features = previous.sticky_features.clone();
-    options.sticky_variables = previous.sticky_variables.clone();
-    options.session = Arc::clone(&previous.session);
-    options.data = Arc::clone(&previous.data);
-    options.modules = Arc::clone(&previous.modules);
-    options.module_source = previous.module_source.clone();
-    options.report = Arc::clone(&previous.report);
-    options.should_report = Arc::clone(&previous.should_report);
-    options.live_state = previous.live_state.clone();
-    options.segment_source = previous.segment_source.clone();
-    options.seen_generation = previous.seen_generation;
-    options.stored_context_snapshot = previous.stored_context_snapshot.clone();
-    options.call_context = previous.call_context.clone();
+/// Runs every module's `before_evaluation` in registration order, each on what the one
+/// before it returned, and applies what the last returned only once every module has: the
+/// phase applies whole or not at all, so a module that panics leaves none of the changes
+/// before it, and the failed evaluation is named and observed as the application asked.
+/// Modules see a copy without the SDK's own fields, made once for the phase, and only the
+/// fields a module can set come back. A package's type and entry stay its own.
+fn before_phase(
+    modules: &[Arc<dyn FeaturevisorModule>],
+    options: &mut EvaluateOptions,
+    package: bool,
+) -> EvaluationResult<()> {
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let mut phase = module_options(options);
+    for module in modules {
+        phase = callback(|| module.before_evaluation(phase))?;
+    }
+    if !package {
+        options.evaluation_type = phase.evaluation_type;
+    }
+    options.feature_key = phase.feature_key;
+    options.variable_key = phase.variable_key;
+    options.context = phase.context;
+    options.default_variation_value = phase.default_variation_value;
+    options.default_variable_value = phase.default_variable_value;
+    Ok(())
 }
 
 impl EvaluateOptions {
@@ -1154,14 +1162,7 @@ pub(crate) fn observe(
 /// for a package's own entry, keeping what each module's options would otherwise lose.
 pub(crate) fn before_modules(mut options: EvaluateOptions) -> Result<EvaluateOptions, String> {
     let modules = Arc::clone(&options.modules);
-    for module in modules.iter() {
-        let previous = options.clone();
-        options = callback(|| module.before_evaluation(module_options(&options)))
-            .map_err(|error| error.to_string())?;
-        restore_internal_options(&mut options, &previous);
-        options.evaluation_type = previous.evaluation_type;
-        options.entry = previous.entry.clone();
-    }
+    before_phase(&modules, &mut options, true).map_err(|error| error.to_string())?;
     if !modules.is_empty() {
         if let Some(refresh) = &options.live_state {
             let current = refresh();
@@ -1221,11 +1222,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     let mut observers = None;
     let result = (|| -> EvaluationResult<Evaluation> {
         let modules = Arc::clone(&options.modules);
-        for module in modules.iter() {
-            let previous = options.clone();
-            options = callback(|| module.before_evaluation(module_options(&options)))?;
-            restore_internal_options(&mut options, &previous);
-        }
+        before_phase(&modules, &mut options, false)?;
         if let Some(original_frame) = &module_frame {
             let transformed_frame = EvaluationFrameIdentity::from_options(&options);
             if &transformed_frame != original_frame {
@@ -1273,9 +1270,12 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                 evaluation.variable_value = Some(default);
             }
         }
-        for module in after_modules.iter() {
-            evaluation =
-                callback(|| module.after_evaluation(evaluation, &module_options(&options)))?;
+        if !after_modules.is_empty() {
+            // One copy for the phase, which every module reads.
+            let view = module_options(&options);
+            for module in after_modules.iter() {
+                evaluation = callback(|| module.after_evaluation(evaluation, &view))?;
+            }
         }
         observers = Some(after_modules);
         if options.global_variable {

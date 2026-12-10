@@ -986,3 +986,50 @@ fn a_dependency_read_twice_is_observed_once_whatever_the_context_holds() {
         .collect();
     assert_eq!(keys, ["paid", "first"]);
 }
+
+#[test]
+fn a_before_phase_that_fails_leaves_none_of_its_changes() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&seen);
+    let (f, api, _) = setup(vec![
+        Hooks {
+            name: "redirect",
+            before: Some(Box::new(|mut options| {
+                options.context.insert("region".into(), "eu".into());
+                if options.feature_key == "paid" {
+                    options.feature_key = "plain".into();
+                }
+                options
+            })),
+            ..Default::default()
+        },
+        Hooks {
+            name: "broken",
+            before: Some(Box::new(|options| {
+                if options.feature_key == "plain" || options.entry().is_some() {
+                    panic!("before failed");
+                }
+                options
+            })),
+            observe: Some(Box::new(move |evaluation, options| {
+                observed.lock().unwrap().push((
+                    evaluation.key.clone(),
+                    options.context.get("region").cloned(),
+                ));
+            })),
+            ..Default::default()
+        },
+    ]);
+
+    let flag = f.evaluate_flag("paid", None);
+    let region = api.read(&request(), |scope| scope.context().get("region").cloned());
+
+    // Named as the application asked, with the context the evaluation began with.
+    assert_eq!(
+        (flag.key.as_str(), &flag.reason),
+        ("paid", &EvaluationReason::Error)
+    );
+    assert_eq!(*seen.lock().unwrap(), [("paid".to_string(), None)]);
+    // A read goes on with the options before the modules, none of the phase applied.
+    assert_eq!(region, None);
+}
