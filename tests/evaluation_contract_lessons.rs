@@ -643,3 +643,47 @@ fn a_closed_instances_evaluate_fails_an_answered_error_too() {
     assert_eq!(evaluation.reason, EvaluationReason::Error);
     assert!(evaluation.error.unwrap().contains("PackageAnswer::failed"));
 }
+
+#[test]
+fn a_new_evaluation_a_module_returns_without_a_key_keeps_its_key_before_anyone_sees_it() {
+    // Returns every evaluation anew, built from JSON without a key, and records the keys
+    // the modules after it and the observers see.
+    struct Fresh;
+    impl FeaturevisorModule for Fresh {
+        fn after_evaluation(&self, evaluation: Evaluation, _: &EvaluateOptions) -> Evaluation {
+            let mut written = serde_json::to_value(&evaluation).unwrap();
+            written.as_object_mut().unwrap().remove("key");
+            serde_json::from_value(written).unwrap()
+        }
+    }
+    let f = instance(features(), &Lines::default());
+    let _fresh = f.add_module(Arc::new(Fresh));
+    let (module, observed, after) = recorder();
+    let _added = f.add_module(module);
+    let api = api_of(&f);
+
+    let flag = f.evaluate_flag("paid", None);
+    let global = f.evaluate_global_variable("theme", None, None);
+    let package = api.evaluate(&PackageEvaluationRequest::new("test", "first"), |_| {
+        PackageAnswer::new("answered")
+    });
+    assert!(f.is_enabled("paid", None));
+
+    assert_eq!(
+        (flag.key.as_str(), global.key.as_str(), package.key.as_str()),
+        ("paid", "theme", "first")
+    );
+    assert_eq!(
+        lines(&after),
+        ["flag paid", "variable theme", "test first", "flag paid"]
+    );
+    assert_eq!(
+        lines(&observed),
+        [
+            "flag paid rule Application",
+            "variable theme variable_default Application",
+            "test first answered Application",
+            "flag paid rule Application"
+        ]
+    );
+}

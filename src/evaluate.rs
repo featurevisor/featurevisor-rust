@@ -1267,6 +1267,11 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
             let view = module_options(&options);
             for module in after_modules.iter() {
                 evaluation = callback(|| module.after_evaluation(evaluation, &view))?;
+                // A new evaluation without a key keeps the one it replaced, before the next
+                // module or an observer sees it. It is the key set above.
+                if evaluation.key.is_empty() {
+                    evaluation.key = entry_key(&options);
+                }
             }
         }
         observers = Some(after_modules);

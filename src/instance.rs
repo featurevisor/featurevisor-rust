@@ -480,7 +480,7 @@ impl Featurevisor {
                 let Some(options) = options else {
                     return Some(evaluation);
                 };
-                match after_phase(&modules, evaluation, &options) {
+                match after_phase(&modules, evaluation, &options, &request.key) {
                     Ok(evaluation) => {
                         observe(&self.observers(&evaluated), &evaluation, &evaluated);
                         return Some(evaluation);
@@ -1787,17 +1787,22 @@ impl Featurevisor {
 }
 
 /// Every module's `after_evaluation` on a package's evaluation, in order, or the
-/// first panic's message.
+/// first panic's message. A new evaluation a module returns without a key keeps the
+/// entry's, the request's key, before the next module or an observer sees it.
 fn after_phase(
     modules: &[Arc<dyn FeaturevisorModule>],
     mut evaluation: Evaluation,
     options: &EvaluateOptions,
+    key: &str,
 ) -> Result<Evaluation, String> {
     for module in modules {
         evaluation = catch_unwind(AssertUnwindSafe(|| {
             module.after_evaluation(evaluation, options)
         }))
         .map_err(|error| panic_message(error.as_ref()))?;
+        if evaluation.key.is_empty() {
+            evaluation.key = key.to_string();
+        }
     }
     Ok(evaluation)
 }
