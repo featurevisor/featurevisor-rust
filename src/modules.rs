@@ -62,14 +62,28 @@ impl PackageEvaluationRequest {
 pub struct PackageEvaluationScope<'a> {
     context: &'a Context,
     matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
+    failed: &'a dyn Fn() -> bool,
 }
 
 impl<'a> PackageEvaluationScope<'a> {
     pub(crate) fn new(
         context: &'a Context,
         matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
+        failed: &'a dyn Fn() -> bool,
     ) -> Self {
-        Self { context, matcher }
+        Self {
+            context,
+            matcher,
+            failed,
+        }
+    }
+
+    /// Whether the evaluation has failed, so the callback can stop rather than
+    /// answer in vain: in [`ModuleApi::evaluate`], once a condition could not be
+    /// answered, the answer is `error` whatever the callback returns. Always `false`
+    /// in [`ModuleApi::read`], where a condition that fails fails only itself.
+    pub fn failed(&self) -> bool {
+        (self.failed)()
     }
 
     /// The context after every module's `before_evaluation`, as a getter's conditions see it.
@@ -105,6 +119,8 @@ pub struct PackageAnswer {
 
 impl PackageAnswer {
     /// An answer with the package's own reason, such as `PackageAnswer::new("valid")`.
+    /// Answer [`PackageAnswer::failed`] for a failure, since an answer of reason
+    /// `error` fails as one with an error of the SDK's own.
     pub fn new(reason: impl Into<Cow<'static, str>>) -> Self {
         Self {
             reason: reason.into(),
@@ -158,7 +174,8 @@ pub struct ObserveEvaluationOptions<'a> {
 }
 
 impl<'a> ObserveEvaluationOptions<'a> {
-    pub(crate) fn new(source: EvaluationSource, context: &'a Context) -> Self {
+    /// The options an observer gets, for calling an observer of your own in a test.
+    pub fn new(source: EvaluationSource, context: &'a Context) -> Self {
         Self { source, context }
     }
 }
@@ -330,11 +347,15 @@ impl ModuleApi {
     /// module's `after_evaluation` and is observed. Build the package's public
     /// result from what comes back, since a module may change it.
     ///
-    /// The first failure, a module's panic in any phase, the callback's own panic
-    /// or [`PackageAnswer::failed`], or a condition that cannot be answered, gives
-    /// reason `error` with the error and one `evaluation_error`. Once a condition
-    /// has failed, every later one answers `false` and the answer is `error`
-    /// whatever the callback returns, so it can never answer in part.
+    /// The first failure, a module's panic in `before_evaluation` or
+    /// `after_evaluation`, the callback's own panic or [`PackageAnswer::failed`], or
+    /// a condition that cannot be answered, gives reason `error` with the error and
+    /// one `evaluation_error`, and `after_evaluation` never sees it. Once a
+    /// condition has failed, every later one answers `false`,
+    /// [`PackageEvaluationScope::failed`] says so, and the answer is `error`
+    /// whatever the callback returns, so it can never answer in part. An answer of
+    /// reason `error` fails too, with an error saying to answer
+    /// [`PackageAnswer::failed`] instead, so every `error` evaluation has its error.
     pub fn evaluate(
         &self,
         request: &PackageEvaluationRequest,

@@ -89,14 +89,57 @@ pub enum EvaluationReason {
     Package(Cow<'static, str>),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Every reason but a package's own, with its text, which `as_str` and
+/// `package_reason` read both ways.
+const REASONS: [(EvaluationReason, &str); 17] = [
+    (EvaluationReason::FeatureNotFound, "feature_not_found"),
+    (EvaluationReason::Disabled, "disabled"),
+    (EvaluationReason::NoVariations, "no_variations"),
+    (EvaluationReason::VariationDisabled, "variation_disabled"),
+    (EvaluationReason::VariableNotFound, "variable_not_found"),
+    (EvaluationReason::VariableDefault, "variable_default"),
+    (EvaluationReason::VariableDisabled, "variable_disabled"),
+    (EvaluationReason::ConditionsUnmet, "conditions_unmet"),
+    (EvaluationReason::VariableComposed, "variable_composed"),
+    (
+        EvaluationReason::VariableOverrideVariation,
+        "variable_override_variation",
+    ),
+    (
+        EvaluationReason::VariableOverrideRule,
+        "variable_override_rule",
+    ),
+    (EvaluationReason::NoMatch, "no_match"),
+    (EvaluationReason::Forced, "forced"),
+    (EvaluationReason::Sticky, "sticky"),
+    (EvaluationReason::Rule, "rule"),
+    (EvaluationReason::Allocated, "allocated"),
+    (EvaluationReason::Error, "error"),
+];
+
+impl EvaluationReason {
+    /// The reason as JSON writes it, such as `feature_not_found`, or a package's
+    /// own, such as `valid`.
+    pub fn as_str(&self) -> &str {
+        if let Self::Package(reason) = self {
+            return reason;
+        }
+        REASONS
+            .iter()
+            .find(|(known, _)| known == self)
+            .map_or("", |(_, text)| text)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 /// Detailed result information for a flag, variation, variable or package
 /// evaluation. Every evaluation has a type, a key and a reason, and an error when
 /// the reason is [`EvaluationReason::Error`].
 #[allow(missing_docs)]
 pub struct Evaluation {
-    #[serde(rename = "type")]
+    // A package's evaluation writes its own type, from `package_type`, instead.
+    #[serde(rename = "type", skip_serializing_if = "is_entry")]
     pub evaluation_type: EvaluationType,
     /// The datafile entry the evaluation read: the feature's key for flags,
     /// variations and a feature's variables, the feature a module's
@@ -105,9 +148,7 @@ pub struct Evaluation {
     /// `feature_key`, which tells it from a feature's variable of the same name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
-    // Read back as empty when absent, as it is written for a global variable's or a
-    // package's evaluation.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub feature_key: String,
     pub reason: EvaluationReason,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,8 +195,10 @@ pub struct Evaluation {
     /// Only a package's evaluation has it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<JsonValue>,
-    #[serde(skip)]
-    pub(crate) package_type: Option<String>,
+    // A package's own type, such as `schema`, for every evaluation of type Entry and
+    // only for those, written as `type`. A boxed text keeps the evaluation small.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub(crate) package_type: Option<Box<str>>,
     #[serde(skip)]
     pub(crate) requirement_cycle: bool,
     #[serde(skip)]
@@ -728,7 +771,26 @@ impl EvaluationData {
     }
 }
 
-fn diag_for(evaluation: &Evaluation, level: LogLevel, code: &str, message: &str) -> Diagnostic {
+/// An evaluation as a diagnostic shows it: as a detailed getter returns it, with
+/// `key`, which a value getter's evaluation gets only where someone sees it, so it
+/// goes into the text here rather than into every evaluation.
+fn evaluation_json(evaluation: &Evaluation, options: &EvaluateOptions) -> JsonValue {
+    let mut value = serde_json::to_value(evaluation).unwrap_or(JsonValue::Null);
+    if evaluation.key.is_empty() {
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert("key".into(), JsonValue::String(entry_key(options)));
+        }
+    }
+    value
+}
+
+fn diag_for(
+    evaluation: &Evaluation,
+    options: &EvaluateOptions,
+    level: LogLevel,
+    code: &str,
+    message: &str,
+) -> Diagnostic {
     let mut diagnostic = Diagnostic::new(level, code, message);
     diagnostic.details.insert(
         "featureKey".to_string(),
@@ -749,7 +811,7 @@ fn diag_for(evaluation: &Evaluation, level: LogLevel, code: &str, message: &str)
     }
     diagnostic.details.insert(
         "evaluation".to_string(),
-        serde_json::to_value(evaluation).unwrap_or(JsonValue::Null),
+        evaluation_json(evaluation, options),
     );
     diagnostic
 }
@@ -762,20 +824,14 @@ fn apply_diagnostic(
     message: &str,
 ) {
     if (options.should_report)(level) {
-        // A diagnostic shows the evaluation as a detailed getter returns it, with
-        // `key`, which a value getter's evaluation gets only where someone sees it.
         if evaluation.deferred_traffic_index.is_some()
             || evaluation.deferred_variation_index.is_some()
-            || evaluation.key.is_empty()
         {
             let mut detailed = evaluation.clone();
-            if detailed.key.is_empty() {
-                detailed.key = entry_key(options);
-            }
             materialize_details(&mut detailed, options);
-            (options.report)(diag_for(&detailed, level, code, message));
+            (options.report)(diag_for(&detailed, options, level, code, message));
         } else {
-            (options.report)(diag_for(evaluation, level, code, message));
+            (options.report)(diag_for(evaluation, options, level, code, message));
         }
     }
 }
@@ -899,13 +955,76 @@ impl EvaluateOptions {
     }
 }
 
+fn is_entry(evaluation_type: &EvaluationType) -> bool {
+    *evaluation_type == EvaluationType::Entry
+}
+
+/// Read by hand, so a package's own type, such as `schema`, reads back as
+/// [`EvaluationType::Entry`] with that type kept, and a round trip is equal. Every
+/// other field reads as a derived reader would, an absent text as empty and an
+/// absent option as `None`.
+impl<'de> Deserialize<'de> for Evaluation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        type Fields = serde_json::Map<String, JsonValue>;
+        fn field<T: serde::de::DeserializeOwned + Default, E: Error>(
+            fields: &mut Fields,
+            key: &'static str,
+        ) -> Result<T, E> {
+            fields
+                .remove(key)
+                .map_or_else(|| Ok(T::default()), |value| serde_json::from_value(value))
+                .map_err(E::custom)
+        }
+        let mut fields = Fields::deserialize(deserializer)?;
+        let (evaluation_type, package_type) = match fields.remove("type") {
+            Some(JsonValue::String(text)) => match text.as_str() {
+                "flag" => (EvaluationType::Flag, None),
+                "variation" => (EvaluationType::Variation, None),
+                "variable" => (EvaluationType::Variable, None),
+                _ => (EvaluationType::Entry, Some(text.into_boxed_str())),
+            },
+            Some(other) => return Err(D::Error::custom(format!("invalid type {other}"))),
+            None => return Err(D::Error::missing_field("type")),
+        };
+        let reason = match fields.remove("reason") {
+            Some(value) => serde_json::from_value(value).map_err(D::Error::custom)?,
+            None => return Err(D::Error::missing_field("reason")),
+        };
+        let mut evaluation = basic(evaluation_type, field(&mut fields, "featureKey")?, reason);
+        evaluation.package_type = package_type;
+        evaluation.key = field(&mut fields, "key")?;
+        evaluation.bucket_key = field(&mut fields, "bucketKey")?;
+        evaluation.bucket_value = field(&mut fields, "bucketValue")?;
+        evaluation.rule_key = field(&mut fields, "ruleKey")?;
+        evaluation.error = field(&mut fields, "error")?;
+        evaluation.enabled = field(&mut fields, "enabled")?;
+        evaluation.traffic = field(&mut fields, "traffic")?;
+        evaluation.force_index = field(&mut fields, "forceIndex")?;
+        evaluation.force = field(&mut fields, "force")?;
+        evaluation.conditions = field(&mut fields, "conditions")?;
+        evaluation.sticky_feature = field(&mut fields, "stickyFeature")?;
+        evaluation.variation = field(&mut fields, "variation")?;
+        evaluation.variation_value = field(&mut fields, "variationValue")?;
+        evaluation.variable_key = field(&mut fields, "variableKey")?;
+        evaluation.variable_value = field(&mut fields, "variableValue")?;
+        evaluation.variable_schema = field(&mut fields, "variableSchema")?;
+        evaluation.variable = field(&mut fields, "variable")?;
+        evaluation.variable_override_index = field(&mut fields, "variableOverrideIndex")?;
+        evaluation.variable_override_key = field(&mut fields, "variableOverrideKey")?;
+        evaluation.variable_override_path = field(&mut fields, "variableOverridePath")?;
+        evaluation.variable_override_paths = field(&mut fields, "variableOverridePaths")?;
+        evaluation.details = field(&mut fields, "details")?;
+        Ok(evaluation)
+    }
+}
+
 impl Evaluation {
-    /// The evaluation's type as text, as JavaScript names it: `flag`, `variation`
-    /// or `variable`, or for a package's evaluation, of type
+    /// The evaluation's type as text, as JavaScript names it and JSON writes it:
+    /// `flag`, `variation` or `variable`, or for a package's evaluation, of type
     /// [`EvaluationType::Entry`], the package's own type, such as `schema`, the
     /// kind its request named. A module that reports evaluations of every type
-    /// names them by it. JSON writes a package's evaluation with type `entry`, so
-    /// one read back from JSON names its type `entry` too.
+    /// names them by it.
     pub fn type_name(&self) -> &str {
         if let Some(package_type) = &self.package_type {
             return package_type;
@@ -942,17 +1061,20 @@ pub(crate) fn package_evaluation(
     evaluation.key = key;
     evaluation.details = details;
     evaluation.error = error;
-    evaluation.package_type = Some(package_type);
+    evaluation.package_type = Some(package_type.into_boxed_str());
     evaluation
 }
 
 /// A package's reason from its text, `error` meaning what it means in every type.
+/// A package's reason from its text: a text another reason has, such as
+/// `feature_not_found`, is that reason, as reading it from JSON gives it.
 pub(crate) fn package_reason(reason: Cow<'static, str>) -> EvaluationReason {
-    if reason == "error" {
-        EvaluationReason::Error
-    } else {
-        EvaluationReason::Package(reason)
-    }
+    REASONS
+        .iter()
+        .find(|(_, text)| *text == reason)
+        .map_or(EvaluationReason::Package(reason), |(known, _)| {
+            known.clone()
+        })
 }
 
 /// Hands an evaluation the caller gets to every module in `observers`, with where it
@@ -1078,7 +1200,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
         }
     }
     let original = (!options.modules.is_empty()).then(|| options.clone());
-    // The membership the after phase read, which observes too, so a getter reads it once.
+    // The membership the after phase read, which says whether the observe phase reads it again.
     let mut observers = None;
     let result = (|| -> EvaluationResult<Evaluation> {
         let modules = Arc::clone(&options.modules);
@@ -1157,7 +1279,7 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                     .insert("variableKey".to_string(), JsonValue::String(variable_key));
                 diagnostic.details.insert(
                     "evaluation".to_string(),
-                    serde_json::to_value(&evaluation).unwrap_or(JsonValue::Null),
+                    evaluation_json(&evaluation, &options),
                 );
                 options.report.as_ref()(diagnostic);
             }
@@ -1178,23 +1300,16 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
                 } else {
                     None
                 };
-                let enriched =
-                    (missing_variable.is_some() || evaluation.key.is_empty()).then(|| {
-                        let mut detailed = evaluation.clone();
-                        if let Some(variable) = missing_variable {
-                            detailed.variable = Some(variable.clone());
-                        }
-                        if detailed.key.is_empty() {
-                            detailed.key = entry_key(&options);
-                        }
-                        detailed
-                    });
+                let enriched = missing_variable.map(|variable| {
+                    let mut detailed = evaluation.clone();
+                    detailed.variable = Some(variable.clone());
+                    detailed
+                });
                 let diagnostic_evaluation = enriched.as_ref().unwrap_or(&evaluation);
-                diagnostic.details = serde_json::to_value(diagnostic_evaluation)
-                    .ok()
-                    .and_then(|value| value.as_object().cloned())
-                    .map(|value| value.into_iter().collect())
-                    .unwrap_or_default();
+                diagnostic.details = match evaluation_json(diagnostic_evaluation, &options) {
+                    JsonValue::Object(fields) => fields.into_iter().collect(),
+                    _ => HashMap::new(),
+                };
                 options.report.as_ref()(diagnostic);
             }
         }
@@ -1210,13 +1325,18 @@ fn evaluate_with_modules_on_stack(mut options: EvaluateOptions) -> Evaluation {
     // Observed once the evaluation's session has ended, on what the caller gets, so an
     // observer that evaluates starts a session of its own.
     drop(frames);
-    let observers = observers.unwrap_or_else(|| {
-        options
+    // The observe phase uses the membership installed when it starts, as every phase
+    // does, so a module the after phase removed and closed no longer observes. It is
+    // read again only when the after phase had modules: with none, nothing ran that
+    // could have installed one, and a getter without modules reads nothing more.
+    let observers = match observers {
+        Some(after) if after.is_empty() => after,
+        _ => options
             .module_source
             .as_ref()
             .map(|source| source.modules())
-            .unwrap_or_else(|| Arc::clone(&options.modules))
-    });
+            .unwrap_or_else(|| Arc::clone(&options.modules)),
+    };
     if !observers.is_empty() {
         observe(&observers, &outcome, &options);
     }
@@ -2034,10 +2154,7 @@ fn variable_evaluation(
     evaluation
 }
 fn format_reason(reason: &EvaluationReason) -> String {
-    serde_json::to_string(reason)
-        .unwrap_or_else(|_| "evaluation".to_string())
-        .trim_matches('"')
-        .to_string()
+    reason.as_str().to_string()
 }
 
 fn variable_selector_matches(

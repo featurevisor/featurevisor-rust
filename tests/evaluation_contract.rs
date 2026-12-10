@@ -34,7 +34,10 @@ fn datafile(revision: &str) -> String {
             },
             "loop": { "hash": "f5", "bucketBy": "userId", "traffic": [{ "key": "self", "conditions": [{ "feature": "loop" }], "percentage": 100000 }] }
         },
-        "variables": { "theme": { "type": "string", "defaultValue": "light" } },
+        "variables": {
+            "theme": { "type": "string", "defaultValue": "light" },
+            "old": { "type": "string", "defaultValue": "x", "deprecated": true }
+        },
         "tests": { "first": { "value": revision } }
     })
     .to_string()
@@ -522,12 +525,69 @@ fn a_failure_in_any_phase_answers_error_and_is_observed() {
 }
 
 #[test]
-fn a_package_that_answers_error_itself_has_the_reason_every_type_has() {
-    let (_f, api, diagnostics) = setup(Vec::new());
-    let evaluation = api.evaluate(&request(), |_| PackageAnswer::new("error"));
+fn evaluate_treats_an_answered_error_as_a_failure_so_it_has_an_error_and_no_after_phase() {
+    let seen: Seen = Arc::default();
+    let after = Arc::new(Mutex::new(Vec::new()));
+    let reasons = Arc::clone(&after);
+    let mut module = recorder(&seen);
+    module.after = Some(Box::new(move |evaluation| {
+        reasons.lock().unwrap().push(evaluation.reason.clone());
+        evaluation
+    }));
+    let (_f, api, diagnostics) = setup(vec![module]);
+
+    let evaluation = api.evaluate(&request(), |_| {
+        PackageAnswer::new("error").with_details(json!({}))
+    });
+
     assert_eq!(evaluation.reason, EvaluationReason::Error);
-    assert_eq!(evaluation.error, None);
-    assert_eq!(count(&diagnostics, "evaluation_error"), 0);
+    assert!(
+        evaluation
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("PackageAnswer::failed"),
+        "{evaluation:?}"
+    );
+    assert_eq!(evaluation.details, None);
+    assert_eq!(count(&diagnostics, "evaluation_error"), 1);
+    assert!(after.lock().unwrap().is_empty());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].1.as_str(), &seen[0].2), ("first", &json!("error")));
+}
+
+#[test]
+fn an_answer_of_a_known_reason_is_that_reason() {
+    let (_f, api, _) = setup(Vec::new());
+    let evaluation = api.evaluate(&request(), |_| PackageAnswer::new("feature_not_found"));
+    assert_eq!(evaluation.reason, EvaluationReason::FeatureNotFound);
+    assert_eq!(evaluation.reason.as_str(), "feature_not_found");
+    let evaluation = api.evaluate(&request(), |_| PackageAnswer::new("answered"));
+    assert_eq!(
+        evaluation.reason,
+        EvaluationReason::Package("answered".into())
+    );
+    assert_eq!(evaluation.reason.as_str(), "answered");
+}
+
+#[test]
+fn the_scope_says_when_evaluate_has_failed_and_read_never_does() {
+    let (_f, api, _) = setup(Vec::new());
+    let readers = HashMap::new();
+    let mut states = Vec::new();
+    api.evaluate(&request(), |scope| {
+        states.push(scope.failed());
+        scope.match_conditions(&json!([{ "feature": "loop" }]), &readers);
+        states.push(scope.failed());
+        PackageAnswer::new("answered")
+    });
+    let read = api.read(&request(), |scope| {
+        scope.match_conditions(&json!([{ "feature": "loop" }]), &readers);
+        scope.failed()
+    });
+    assert_eq!(states, [false, true]);
+    assert!(!read);
 }
 
 #[test]
@@ -627,4 +687,203 @@ fn each_thread_passes_its_own_source_down_the_call() {
         };
         assert_eq!(*source, expected, "{key}");
     }
+}
+
+#[test]
+fn an_observers_own_read_during_a_bulk_read_is_its_own_application_read() {
+    let seen: Seen = Arc::default();
+    let instance: Arc<Mutex<Option<Featurevisor>>> = Arc::default();
+    let (recorded, reader) = (Arc::clone(&seen), Arc::clone(&instance));
+    let (f, _, _) = setup(vec![Hooks {
+        name: "reader",
+        observe: Some(Box::new(move |evaluation, options| {
+            recorded.lock().unwrap().push((
+                evaluation.type_name().to_string(),
+                evaluation.key.clone(),
+                json!(evaluation.reason.as_str()),
+                options.source,
+            ));
+            if options.source == EvaluationSource::Bulk {
+                let f = reader.lock().unwrap().clone();
+                if let Some(f) = f {
+                    f.is_enabled("plain", None);
+                }
+            }
+        })),
+        ..Default::default()
+    }]);
+    *instance.lock().unwrap() = Some(f.clone());
+
+    f.get_feature_evaluations(None, &["paid".to_string()], None);
+
+    let sources: Vec<(String, EvaluationSource)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, key, _, source)| (key.clone(), *source))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            ("paid".to_string(), EvaluationSource::Bulk),
+            ("plain".to_string(), EvaluationSource::Application)
+        ]
+    );
+    *instance.lock().unwrap() = None;
+}
+
+/// Removes the module named `observer` in its `after_evaluation`, or adds one.
+struct Membership {
+    instance: Arc<Mutex<Option<Featurevisor>>>,
+    add: Option<Arc<dyn FeaturevisorModule>>,
+}
+
+impl FeaturevisorModule for Membership {
+    fn name(&self) -> Option<&str> {
+        Some("membership")
+    }
+
+    fn after_evaluation(&self, evaluation: Evaluation, _: &EvaluateOptions) -> Evaluation {
+        if let Some(f) = self.instance.lock().unwrap().take() {
+            match &self.add {
+                Some(module) => {
+                    let _added = f.add_module(Arc::clone(module));
+                }
+                None => f.remove_module("observer"),
+            }
+        }
+        evaluation
+    }
+}
+
+/// Records what it observes, and when it is closed.
+struct Closable(Arc<Mutex<Vec<String>>>);
+
+impl FeaturevisorModule for Closable {
+    fn name(&self) -> Option<&str> {
+        Some("observer")
+    }
+
+    fn observe_evaluation(&self, evaluation: &Evaluation, _: &ObserveEvaluationOptions<'_>) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("observe {}", evaluation.type_name()));
+    }
+
+    fn close(&self) {
+        self.0.lock().unwrap().push("close".into());
+    }
+}
+
+#[test]
+fn the_observe_phase_uses_the_membership_installed_when_it_starts() {
+    for package in [false, true] {
+        // A module the after phase removes is closed and observes nothing more.
+        let (f, api, _) = setup(Vec::new());
+        let instance = Arc::new(Mutex::new(None));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let _membership = f.add_module(Arc::new(Membership {
+            instance: Arc::clone(&instance),
+            add: None,
+        }));
+        let _observer = f.add_module(Arc::new(Closable(Arc::clone(&calls))));
+        *instance.lock().unwrap() = Some(f.clone());
+        if package {
+            api.evaluate(&request(), |_| PackageAnswer::new("answered"));
+        } else {
+            assert!(f.is_enabled("paid", None));
+        }
+        assert_eq!(*calls.lock().unwrap(), ["close"], "package {package}");
+
+        // A module the after phase adds observes the evaluation it joined.
+        let (f, api, _) = setup(Vec::new());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let instance = Arc::new(Mutex::new(Some(f.clone())));
+        let _membership = f.add_module(Arc::new(Membership {
+            instance,
+            add: Some(Arc::new(Closable(Arc::clone(&calls)))),
+        }));
+        if package {
+            api.evaluate(&request(), |_| PackageAnswer::new("answered"));
+        } else {
+            assert!(f.is_enabled("paid", None));
+        }
+        let expected = if package {
+            "observe test"
+        } else {
+            "observe flag"
+        };
+        assert_eq!(*calls.lock().unwrap(), [expected], "package {package}");
+    }
+}
+
+#[test]
+fn a_package_evaluation_reads_back_from_json_as_it_was_written() {
+    let (f, api, _) = setup(Vec::new());
+    let evaluation = api.evaluate(&PackageEvaluationRequest::new("schema", "signUp"), |_| {
+        PackageAnswer::new("valid").with_details(json!({ "valid": true }))
+    });
+
+    let written = serde_json::to_value(&evaluation).unwrap();
+    assert_eq!(
+        written,
+        json!({ "type": "schema", "key": "signUp", "reason": "valid", "details": { "valid": true } })
+    );
+    let read: Evaluation = serde_json::from_value(written).unwrap();
+    assert_eq!(read, evaluation);
+    assert_eq!(read.type_name(), "schema");
+    assert_eq!(read.evaluation_type, EvaluationType::Entry);
+
+    // Feature evaluations too, a global variable's with no feature key.
+    for evaluation in [
+        f.evaluate_flag("paid", None),
+        f.evaluate_variable("plain", "limit", None, None),
+        f.evaluate_global_variable("theme", None, None),
+    ] {
+        let read: Evaluation =
+            serde_json::from_value(serde_json::to_value(&evaluation).unwrap()).unwrap();
+        assert_eq!(read, evaluation);
+    }
+}
+
+#[test]
+fn a_value_getters_diagnostics_name_the_key_of_what_it_read() {
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let found = Arc::clone(&keys);
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(datafile("1"))),
+        log_level: Some(LogLevel::Warn),
+        on_diagnostic: Some(Arc::new(move |diagnostic: &Diagnostic| {
+            found.lock().unwrap().push((
+                diagnostic.code.clone(),
+                diagnostic.details["evaluation"].get("key").cloned(),
+            ));
+        })),
+        ..Default::default()
+    });
+
+    f.get_global_variable("old", None, None);
+    f.is_enabled("missing", None);
+
+    assert_eq!(
+        *keys.lock().unwrap(),
+        [
+            ("deprecated_variable".to_string(), Some(json!("old"))),
+            ("feature_not_found".to_string(), Some(json!("missing")))
+        ]
+    );
+}
+
+#[test]
+fn an_observer_can_be_called_in_a_test_of_its_own() {
+    let seen: Seen = Arc::default();
+    let module = recorder(&seen);
+    let (f, _, _) = setup(Vec::new());
+    let context = context!("region" => "eu");
+    let options = ObserveEvaluationOptions::new(EvaluationSource::Dependency, &context);
+    module.observe_evaluation(&f.evaluate_flag("paid", None), &options);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].3, EvaluationSource::Dependency);
 }

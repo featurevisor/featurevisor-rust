@@ -515,16 +515,29 @@ impl FeaturevisorChild {
         context: Option<&Context>,
         options: Option<&OverrideOptions>,
     ) -> Evaluation {
+        self.global_variable_evaluation(variable_key, context, options, false)
+    }
+
+    /// A global variable's evaluation, for the application or, `bulk`, for the bulk getter.
+    fn global_variable_evaluation(
+        &self,
+        variable_key: &str,
+        context: Option<&Context>,
+        options: Option<&OverrideOptions>,
+        bulk: bool,
+    ) -> Evaluation {
         let (stored, sticky_features, sticky_variables) = self.options();
         let mut merged = stored;
         if let Some(context) = context {
             merged.extend(context.clone());
         }
+        let mut child = self.evaluation_state(sticky_features, sticky_variables, context);
+        child.bulk = bulk;
         self.parent.evaluate_global_variable_with_sticky(
             variable_key,
             Some(&merged),
             options,
-            self.evaluation_state(sticky_features, sticky_variables, context),
+            child,
         )
     }
 
@@ -546,19 +559,7 @@ impl FeaturevisorChild {
         options: Option<&OverrideOptions>,
         bulk: bool,
     ) -> Option<VariableValue> {
-        let (stored, sticky_features, sticky_variables) = self.options();
-        let mut merged = stored;
-        if let Some(context) = context {
-            merged.extend(context.clone());
-        }
-        let mut child = self.evaluation_state(sticky_features, sticky_variables, context);
-        child.bulk = bulk;
-        let evaluation = self.parent.evaluate_global_variable_with_sticky(
-            variable_key,
-            Some(&merged),
-            options,
-            child,
-        );
+        let evaluation = self.global_variable_evaluation(variable_key, context, options, bulk);
         self.parent.normalized_getter_value(&evaluation)
     }
 

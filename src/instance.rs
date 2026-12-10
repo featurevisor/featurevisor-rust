@@ -289,13 +289,13 @@ impl Featurevisor {
                     // A closed instance's modules are gone, so the callback answers alone.
                     None => {
                         let context = request.context.clone().unwrap_or_default();
-                        let scope = PackageEvaluationScope::new(&context, &|_, _| false);
+                        let scope = PackageEvaluationScope::new(&context, &|_, _| false, &|| false);
                         if !strict {
                             body(&scope);
                             return None;
                         }
                         Some(match catch_unwind(AssertUnwindSafe(|| body(&scope))) {
-                            Ok(Some(answer)) => match answer.failure {
+                            Ok(Some(answer)) => match answer_failure(request, &answer) {
                                 Some(error) => failed(request, error),
                                 None => answered(request, answer),
                             },
@@ -426,7 +426,8 @@ impl Featurevisor {
             }
             false
         };
-        let scope = PackageEvaluationScope::new(&evaluated.context, &matcher);
+        let has_failed = || failure.borrow().is_some();
+        let scope = PackageEvaluationScope::new(&evaluated.context, &matcher, &has_failed);
         if !strict {
             body(&scope);
             return None;
@@ -450,17 +451,17 @@ impl Featurevisor {
             .map(|source| source.modules())
             .unwrap_or_default();
         // The evaluation is a new value, built once, with the text the options hold.
-        let failure = match (failure.into_inner(), answer) {
-            (Some(error), _) => Some(error),
-            (
-                None,
-                Some(PackageAnswer {
-                    failure: Some(error),
-                    ..
-                }),
-            ) => Some(error),
-            (None, None) => Some("evaluate's callback did not run".into()),
-            (None, Some(answer)) => {
+        let answer = match (failure.into_inner(), answer) {
+            (Some(error), _) => Err(error),
+            (None, None) => Err("evaluate's callback did not run".to_string()),
+            (None, Some(answer)) => match answer_failure(request, &answer) {
+                Some(error) => Err(error),
+                None => Ok(answer),
+            },
+        };
+        let failure = match answer {
+            Err(error) => error,
+            Ok(answer) => {
                 // What modules see of the request, before its entry moves into the evaluation.
                 let options = (!modules.is_empty()).then(|| module_options(&evaluated));
                 // Moved, so the evaluation copies no text.
@@ -483,14 +484,14 @@ impl Featurevisor {
                 };
                 match after_phase(&modules, evaluation, &options) {
                     Ok(evaluation) => {
-                        observe(&modules, &evaluation, &evaluated);
+                        observe(&self.observers(&evaluated), &evaluation, &evaluated);
                         return Some(evaluation);
                     }
-                    Err(error) => Some(error),
+                    Err(error) => error,
                 }
             }
         };
-        let error = failure.unwrap_or_default();
+        let error = failure;
         self.report_package_error(
             "Package evaluation failed",
             error.clone(),
@@ -500,9 +501,18 @@ impl Featurevisor {
         );
         let evaluation = failed(request, error);
         if !modules.is_empty() {
-            observe(&modules, &evaluation, &evaluated);
+            observe(&self.observers(&evaluated), &evaluation, &evaluated);
         }
         Some(evaluation)
+    }
+
+    /// The membership the observe phase uses, read when it starts.
+    fn observers(&self, options: &EvaluateOptions) -> Arc<Vec<Arc<dyn FeaturevisorModule>>> {
+        options
+            .module_source
+            .as_ref()
+            .map(|source| source.modules())
+            .unwrap_or_default()
     }
 
     fn report_package_error(
@@ -1770,6 +1780,20 @@ fn after_phase(
         .map_err(|error| panic_message(error.as_ref()))?;
     }
     Ok(evaluation)
+}
+
+/// The failure an answer is: its own, or an answer of reason `error`, which fails as
+/// one so every `error` evaluation has its error, its diagnostic and no after phase.
+fn answer_failure(request: &PackageEvaluationRequest, answer: &PackageAnswer) -> Option<String> {
+    if let Some(error) = &answer.failure {
+        return Some(error.clone());
+    }
+    (answer.reason == "error").then(|| {
+        format!(
+            "The callback of evaluate for {} \"{}\" answered error. Answer PackageAnswer::failed with the error instead.",
+            request.kind, request.key
+        )
+    })
 }
 
 /// A package's evaluation built from its callback's answer, a new value.
