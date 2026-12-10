@@ -108,6 +108,27 @@ fn schemas_evaluations_conformance() {
     assert!(!cases.is_empty());
     for case in cases {
         let name = case["name"].as_str().unwrap();
+        // A module the runner cannot build fails the case clearly, before any is added.
+        for module in case["modules"].as_array().into_iter().flatten() {
+            for (phase, part) in module.as_object().unwrap() {
+                assert_eq!(
+                    phase, "afterEvaluation",
+                    "{name}: the runner cannot build {phase}"
+                );
+                for key in part.as_object().unwrap().keys() {
+                    assert!(
+                        key == "type" || key == "set",
+                        "{name}: the runner cannot build afterEvaluation's {key}"
+                    );
+                }
+                for field in part["set"].as_object().unwrap().keys() {
+                    assert!(
+                        field == "reason" || field == "details",
+                        "{name}: the runner cannot set {field}"
+                    );
+                }
+            }
+        }
         let diagnostics = Arc::new(Mutex::new(Vec::new()));
         let reported = Arc::clone(&diagnostics);
         let f = create_featurevisor(FeaturevisorOptions {
@@ -161,10 +182,11 @@ fn schemas_evaluations_conformance() {
         assert_eq!(observed, wanted, "{name}: observations");
         let mut diagnostics = diagnostics.lock().unwrap().clone();
         diagnostics.sort();
+        // A case without diagnostics expects none.
         let mut wanted: Vec<String> = case["diagnostics"]
             .as_array()
-            .unwrap()
-            .iter()
+            .into_iter()
+            .flatten()
             .map(|code| code.as_str().unwrap().to_string())
             .collect();
         wanted.sort();

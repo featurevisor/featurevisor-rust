@@ -3,10 +3,10 @@
 //! what the caller gets.
 
 use featurevisor::{
-    create_featurevisor, AttributeValue, Context, DatafileContent, DatafileInput, Diagnostic,
-    EvaluateOptions, Evaluation, EvaluationReason, EvaluationType, Featurevisor,
-    FeaturevisorModule, FeaturevisorOptions, LogLevel, ModuleApi, ObserveEvaluationOptions,
-    PackageAnswer, PackageEvaluationRequest, SpawnOptions,
+    create_featurevisor, AttributeValue, ConfigureBucketKeyOptions, Context, DatafileContent,
+    DatafileInput, Diagnostic, EvaluateOptions, Evaluation, EvaluationReason, EvaluationType,
+    Featurevisor, FeaturevisorModule, FeaturevisorOptions, LogLevel, ModuleApi,
+    ObserveEvaluationOptions, PackageAnswer, PackageEvaluationRequest, SpawnOptions,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -80,6 +80,13 @@ impl FeaturevisorModule for CaseModule {
             options.feature_key = redirect.as_str().unwrap().to_string();
         }
         options
+    }
+
+    fn bucket_key(&self, options: ConfigureBucketKeyOptions) -> String {
+        if self.spec["bucketKey"]["throws"] == true {
+            panic!("bucketKey failed");
+        }
+        options.bucket_key
     }
 
     fn after_evaluation(&self, mut evaluation: Evaluation, _: &EvaluateOptions) -> Evaluation {
@@ -274,7 +281,12 @@ fn check_module_spec(name: &str, spec: &Value) {
     };
     known(
         spec,
-        &["beforeEvaluation", "afterEvaluation", "observeEvaluation"],
+        &[
+            "beforeEvaluation",
+            "afterEvaluation",
+            "bucketKey",
+            "observeEvaluation",
+        ],
         "a module's",
     );
     if let Some(before) = spec.get("beforeEvaluation") {
@@ -291,6 +303,9 @@ fn check_module_spec(name: &str, spec: &Value) {
             &["enabled", "reason", "details"],
             "a field to set,",
         );
+    }
+    if let Some(bucket_key) = spec.get("bucketKey") {
+        known(bucket_key, &["throws"], "bucketKey's");
     }
     if let Some(observe) = spec.get("observeEvaluation") {
         known(observe, &["throws"], "observeEvaluation's");
@@ -359,11 +374,19 @@ fn run(fixture: &Value, case: &Value) -> Outcome {
                     json!(api.read(&request, |scope| scope
                         .match_conditions(&entry["conditions"], &readers)))
                 } else {
+                    let caught = entry["catch"] == true;
+                    assert!(
+                        caught || entry.get("then").is_none(),
+                        "{name}: then is matched only with catch"
+                    );
                     let evaluation = api.evaluate(&request, |scope| {
-                        // Rust has nothing to catch: a failed condition answers false, and
-                        // every one after it too, so a callback that goes on cannot answer in part.
                         let matched = scope.match_conditions(&entry["conditions"], &readers);
-                        if let Some(then) = entry.get("then") {
+                        if caught {
+                            // Rust has nothing to catch: a failed condition answers false. `then`
+                            // is matched always, failed or not, so a dependency it reads again is
+                            // read twice, and after a failure it answers false too, so a callback
+                            // that goes on cannot answer in part.
+                            let then = entry.get("then").expect("catch matches then");
                             let later = scope.match_conditions(then, &readers);
                             assert!(!(scope.failed() && later), "{name}: a failure is kept");
                         }
