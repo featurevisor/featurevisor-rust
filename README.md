@@ -765,6 +765,20 @@ if !result.is_valid() {
 }
 ```
 
+Issues, flattened issues, constraints, options and progress serialise to JSON as JavaScript's do: an issue is `{ "message", "path", "code", "params", "schema", "mutation"? }` with `mutation` left out when no mutation set the rule, and constraints use `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, leaving out what is unset.
+
+Your own issues, such as `That email is registered` from a unique index, go through the same functions. `Issue::new(path, code, message)` builds one with an empty schema and params, and `flatten_issues` groups any list of them:
+
+```rust
+use featurevisor_schemas::{flatten_issues, order_issues, Issue};
+
+let mut issues = result.issues;
+issues.push(Issue::new(["email"], "taken", "That email is registered"));
+let body = flatten_issues(&order_issues(&issues, &s.get("signUp")));
+```
+
+Codes and render kinds have constants, `IssueCode::REQUIRED` and `RenderAs::SELECT`, so a typo fails to compile. They are `&'static str`, so `issue.code == IssueCode::REQUIRED` compares as text, and a code of your own works as before.
+
 Validation promises no order. `order_issues` sorts issues as people read the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one:
 
 ```rust
@@ -821,7 +835,7 @@ constraints.attributes();
 - `required`, when the key is required, so an input left empty fails
 - `min_length` and `max_length`, from the same rules on a string
 - `min` and `max`, from a number's limits, so an `integer` with `exclusiveMinimum: 0` has `min: 1`
-- `step`, for an `integer`: its `multipleOf`, or 1. A `number` has none
+- `step`, an `f64` like `min` and `max`, for an `integer`: its `multipleOf`, such as `0.5`, or 1. A `number` has none
 - `multiple`, for an array, such as a multiple select
 
 An input left empty fails only some fields. A nullable field reads it as `null`, an unchecked box as `false` and a list with nothing chosen as `[]`, so those leave `required` out. `pattern` is left out too, since browsers compile patterns their own way, and validation still checks it.
@@ -1035,7 +1049,7 @@ let suggestions = city.search("am", None)?;
 // Amsterdam and Amersfoort
 ```
 
-- `search` returns choices as `SchemaOption`s. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `is_searchable()` says whether a field has one.
+- `search` returns choices as `SchemaOption`s. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `can_search()` says whether a field has one.
 - `lookup` returns what the source says about a value, `Some` with its fields when found, or `None` when there is none. A handle's `lookup(&value, None)` returns the schema's own choice first, then the source's.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
 

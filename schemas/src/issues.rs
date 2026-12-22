@@ -26,6 +26,24 @@ pub struct Issue {
 }
 
 impl Issue {
+    /// An issue of your own, such as `That email is registered` from a unique index, to
+    /// [`order_issues`](crate::order_issues) and [`flatten_issues`] with the ones validating found.
+    /// Its schema is empty and its params are too.
+    pub fn new(
+        path: impl IntoIterator<Item = impl Into<PathPart>>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            path: path.into_iter().map(Into::into).collect(),
+            code: code.into(),
+            params: Map::new(),
+            schema: String::new(),
+            mutation: None,
+        }
+    }
+
     /// The path as a field name with dots, such as `items.0.name`.
     pub fn field(&self) -> String {
         self.path
@@ -57,7 +75,8 @@ pub struct FlattenedIssues {
 }
 
 impl FlattenedIssues {
-    fn of(issues: &[Issue]) -> Self {
+    /// The messages of any list of issues, by field.
+    pub fn of(issues: &[Issue]) -> Self {
         let mut flattened = Self::default();
         for issue in issues {
             if issue.path.is_empty() {
@@ -72,6 +91,86 @@ impl FlattenedIssues {
         }
         flattened
     }
+}
+
+/// The messages of any list of issues by field, such as those validating found with your own,
+/// in the shape of Zod's flattenError.
+pub fn flatten_issues(issues: &[Issue]) -> FlattenedIssues {
+    FlattenedIssues::of(issues)
+}
+
+/// The codes of the issues validating reports, as strings on the wire. Your own issues may use others.
+pub struct IssueCode;
+
+impl IssueCode {
+    /// The value's type is not the one the schema says.
+    pub const TYPE: &'static str = "type";
+    /// The value is not the schema's `const`.
+    pub const CONST: &'static str = "const";
+    /// The value is none of the schema's `enum`.
+    pub const ENUM: &'static str = "enum";
+    /// The number is under `minimum`.
+    pub const MINIMUM: &'static str = "minimum";
+    /// The number is over `maximum`.
+    pub const MAXIMUM: &'static str = "maximum";
+    /// The number is not over `exclusiveMinimum`.
+    pub const EXCLUSIVE_MINIMUM: &'static str = "exclusiveMinimum";
+    /// The number is not under `exclusiveMaximum`.
+    pub const EXCLUSIVE_MAXIMUM: &'static str = "exclusiveMaximum";
+    /// The number is not a multiple of `multipleOf`.
+    pub const MULTIPLE_OF: &'static str = "multipleOf";
+    /// The text is shorter than `minLength`.
+    pub const MIN_LENGTH: &'static str = "minLength";
+    /// The text is longer than `maxLength`.
+    pub const MAX_LENGTH: &'static str = "maxLength";
+    /// The text does not match `pattern`.
+    pub const PATTERN: &'static str = "pattern";
+    /// The text is not in the `format`.
+    pub const FORMAT: &'static str = "format";
+    /// The list has fewer items than `minItems`.
+    pub const MIN_ITEMS: &'static str = "minItems";
+    /// The list has more items than `maxItems`.
+    pub const MAX_ITEMS: &'static str = "maxItems";
+    /// The list repeats an item, under `uniqueItems`.
+    pub const UNIQUE_ITEMS: &'static str = "uniqueItems";
+    /// The object lacks a required key.
+    pub const REQUIRED: &'static str = "required";
+    /// The object has a key the schema does not allow.
+    pub const ADDITIONAL_PROPERTIES: &'static str = "additionalProperties";
+    /// The value matches none of the `oneOf` branches, or more than one.
+    pub const ONE_OF: &'static str = "oneOf";
+    /// A check in code failed.
+    pub const REFINE: &'static str = "refine";
+    /// A check in code, a search or a lookup returned an error.
+    pub const REFINE_ERROR: &'static str = "refineError";
+    /// The datafile has no schema by that key.
+    pub const SCHEMA_NOT_FOUND: &'static str = "schemaNotFound";
+}
+
+/// What a field renders as, the values [`SchemaHandle::render_as`](crate::SchemaHandle::render_as) answers.
+pub struct RenderAs;
+
+impl RenderAs {
+    /// A text input.
+    pub const TEXT: &'static str = "text";
+    /// A date input.
+    pub const DATE: &'static str = "date";
+    /// A date and time input.
+    pub const DATE_TIME: &'static str = "date-time";
+    /// A version input.
+    pub const VERSION: &'static str = "version";
+    /// A number input.
+    pub const NUMBER: &'static str = "number";
+    /// A checkbox or a switch.
+    pub const BOOLEAN: &'static str = "boolean";
+    /// One choice of several.
+    pub const SELECT: &'static str = "select";
+    /// Several choices of several.
+    pub const MULTISELECT: &'static str = "multiselect";
+    /// A group of fields.
+    pub const OBJECT: &'static str = "object";
+    /// A list of rows.
+    pub const LIST: &'static str = "list";
 }
 
 /// What validating a value found: its issues, none when it passes.

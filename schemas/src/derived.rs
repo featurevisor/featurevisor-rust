@@ -17,19 +17,30 @@ const MAX_DEPTH: usize = 64;
 #[non_exhaustive]
 pub struct Constraints {
     /// Whether the object the field sits in requires it, and an empty value fails it.
+    #[serde(skip_serializing_if = "is_false")]
     pub required: bool,
     /// A string's least length, in characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_length: Option<u64>,
     /// A string's greatest length, in characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_length: Option<u64>,
     /// A number's least value.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
     /// A number's greatest value.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
-    /// 1 for an integer.
-    pub step: Option<u64>,
+    /// 1 for an integer, or its `multipleOf`, such as 0.5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
     /// Whether the field holds a list.
+    #[serde(skip_serializing_if = "is_false")]
     pub multiple: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Constraints {
@@ -166,7 +177,7 @@ fn empty_fails(rules: &Value, store: &Store) -> bool {
 /// A number's `min`, `max` and `step`. An integer above an exclusive bound starts at the next
 /// one, and a multiple at the next multiple, since a browser counts steps from `min`. A decimal
 /// has no next value, so its exclusive bound stays.
-fn range_of(rules: &Value) -> (Option<f64>, Option<f64>, Option<u64>) {
+fn range_of(rules: &Value) -> (Option<f64>, Option<f64>, Option<f64>) {
     let [minimum, maximum, exclusive_minimum, exclusive_maximum, multiple_of] =
         engine::numbers_of(rules).map(|number| number.and_then(|number| number.as_f64()));
     let integer = values::string(rules, "type") == Some("integer");
@@ -201,7 +212,7 @@ fn range_of(rules: &Value) -> (Option<f64>, Option<f64>, Option<u64>) {
     (
         limit(minimum, exclusive_minimum, true),
         limit(maximum, exclusive_maximum, false),
-        step.map(|step| step as u64),
+        step,
     )
 }
 

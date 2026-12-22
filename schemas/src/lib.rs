@@ -51,7 +51,10 @@ mod views;
 pub use checks::{CheckFn, CheckInfo, LookupFn, OptionSource, Refinement, SearchFn};
 pub use derived::{Constraints, SchemaOption};
 pub use handle::SchemaHandle;
-pub use issues::{FlattenedIssues, Issue, ParseError, ValidationError, ValidationResult};
+pub use issues::{
+    flatten_issues, FlattenedIssues, Issue, IssueCode, ParseError, RenderAs, ValidationError,
+    ValidationResult,
+};
 pub use messages::{Message, MessageFn, MessageInfo};
 pub use paths::PathPart;
 pub use views::Progress;

@@ -37,7 +37,7 @@ fn constraints_json(value: &Constraints) -> Value {
         ("maxLength", value.max_length.map(|v| v as f64)),
         ("min", value.min),
         ("max", value.max),
-        ("step", value.step.map(|v| v as f64)),
+        ("step", value.step),
     ] {
         if let Some(item) = item {
             fields.insert(name.into(), json!(item));

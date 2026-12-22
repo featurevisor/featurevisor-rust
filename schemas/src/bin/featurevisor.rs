@@ -31,7 +31,7 @@ fn constraints_map(constraints: &Constraints) -> Value {
         ),
         ("min", constraints.min),
         ("max", constraints.max),
-        ("step", constraints.step.map(|value| value as f64)),
+        ("step", constraints.step),
     ] {
         if let Some(value) = value {
             found.insert(name.into(), number(value));

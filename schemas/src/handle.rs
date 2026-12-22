@@ -848,7 +848,7 @@ impl SchemaHandle {
     }
 
     /// Whether an option source suggests choices for this field.
-    pub fn is_searchable(&self) -> bool {
+    pub fn can_search(&self) -> bool {
         self.source(|source| source.search.is_some()).is_some()
     }
 

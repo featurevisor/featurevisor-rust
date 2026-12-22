@@ -334,8 +334,8 @@ fn looks_up_values_and_suggests_choices_from_option_sources() {
         });
     let sign_up = Schemas::new(&f).get_with("signUp", HandleOptions::new().option_source(source));
     let city = sign_up.field("city");
-    assert!(city.is_searchable());
-    assert!(!sign_up.field("username").is_searchable());
+    assert!(city.can_search());
+    assert!(!sign_up.field("username").can_search());
     let suggestions = city.search("ut", None).unwrap();
     assert_eq!(
         suggestions
@@ -783,4 +783,129 @@ fn asking_for_a_key_the_datafile_lacks_keeps_no_handle() {
     schemas.get("absent");
     assert!(!schemas.contains("absent"));
     assert_eq!(format!("{:?}", schemas), format!("{:?}", Schemas::new(&f)));
+}
+
+#[test]
+fn serialises_issues_flattened_issues_constraints_options_and_progress_as_javascript_does() {
+    let (f, _) = instance();
+    let schemas = Schemas::new(&f);
+    let result = schemas.validate("signUp", &json!({ "username": "ad" }), None);
+    assert_eq!(
+        serde_json::to_value(&result.issues).unwrap(),
+        json!([
+            {
+                "message": "Value at \"password\" is required.",
+                "path": ["password"],
+                "code": "required",
+                "params": { "key": "password" },
+                "schema": "signUp"
+            },
+            {
+                "message": "Username must be at least 3 characters long.",
+                "path": ["username"],
+                "code": "minLength",
+                "params": { "minLength": 3, "length": 2, "title": "Username" },
+                "schema": "signUp"
+            }
+        ])
+    );
+    assert_eq!(
+        serde_json::to_value(result.flatten()).unwrap(),
+        json!({
+            "formErrors": [],
+            "fieldErrors": {
+                "username": ["Username must be at least 3 characters long."],
+                "password": ["Value at \"password\" is required."]
+            }
+        })
+    );
+    let sign_up = schemas.get("signUp");
+    assert_eq!(
+        serde_json::to_value(sign_up.field("username").constraints()).unwrap(),
+        json!({ "required": true, "minLength": 3 })
+    );
+    assert_eq!(
+        serde_json::to_value(sign_up.field("tags").constraints()).unwrap(),
+        json!({ "multiple": true })
+    );
+    assert_eq!(
+        serde_json::to_value(sign_up.field("city").constraints()).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        serde_json::to_value(sign_up.field("country").options()).unwrap(),
+        json!([{ "value": "nl" }, { "value": "de" }])
+    );
+    assert_eq!(
+        serde_json::to_value(
+            sign_up
+                .with_input(&json!({ "username": "a" }), None)
+                .progress()
+        )
+        .unwrap(),
+        json!({ "required": ["username", "password"], "missing": ["password"] })
+    );
+}
+
+#[test]
+fn flattens_and_orders_a_list_of_issues_that_holds_ones_of_your_own() {
+    use featurevisor_schemas::{flatten_issues, order_issues, Issue, IssueCode};
+    let (f, _) = instance();
+    let schemas = Schemas::new(&f);
+    let sign_up = schemas.get("signUp");
+    let mut issues = sign_up.validate(&json!({}), None).issues;
+    assert_eq!(issues[0].code, IssueCode::REQUIRED);
+    let given = issues.len();
+    issues.push(Issue::new(["city"], "taken", "That city is registered"));
+    issues.push(Issue::new(["username"], "taken", "That name is registered"));
+    issues.push(Issue::new(Vec::<&str>::new(), "busy", "Try again"));
+    let ordered = order_issues(&issues, &sign_up);
+    let flat = flatten_issues(&ordered);
+    assert_eq!(flat.form_errors, vec!["Try again".to_string()]);
+    assert_eq!(
+        flat.field_errors.keys().cloned().collect::<Vec<_>>(),
+        vec!["city", "password", "username"]
+    );
+    assert_eq!(flat.field_errors["username"].len(), 2);
+    assert_eq!(given, 2);
+    assert_eq!(ordered[0].code, "busy");
+    assert_eq!(ordered[0].schema, "");
+    assert!(ordered[0].params.is_empty());
+}
+
+#[test]
+fn names_codes_and_render_kinds_as_constants() {
+    use featurevisor_schemas::{IssueCode, RenderAs};
+    let (f, _) = instance();
+    let schemas = Schemas::new(&f);
+    let sign_up = schemas.get("signUp");
+    assert_eq!(sign_up.render_as().as_deref(), Some(RenderAs::OBJECT));
+    assert_eq!(
+        sign_up.field("country").render_as().as_deref(),
+        Some(RenderAs::SELECT)
+    );
+    assert_eq!(
+        sign_up.field("tags").render_as().as_deref(),
+        Some(RenderAs::LIST)
+    );
+    let missing = schemas.validate("nope", &json!({}), None);
+    assert_eq!(missing.issues[0].code, IssueCode::SCHEMA_NOT_FOUND);
+}
+
+#[test]
+fn keeps_a_decimal_step_whole() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"price":{"type":"object","properties":{"amount":{"type":"integer","multipleOf":0.5,"minimum":1}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let constraints = Schemas::new(&f).get("price").field("amount").constraints();
+    assert_eq!(constraints.step, Some(0.5));
+    assert_eq!(constraints.min, Some(1.0));
+    assert!(constraints
+        .attributes()
+        .contains(&("step", "0.5".to_string())));
 }
