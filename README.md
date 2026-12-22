@@ -1029,6 +1029,8 @@ let result = sign_up.validate(&value, None);
 - In the handle of a field, a check's `input` is the field's value. In a view made from the schema's root with `with_input`, it is the whole input with the field's value in its place.
 - Checks run in order, synchronously.
 
+A check runs once for every row or value its path reaches, one after another, so a list of 1,000 rows calls it 1,000 times. A check that calls a service can keep its answers by value.
+
 ### Options from your application
 
 Some lists only your application can answer for, such as cities for a `city` field. Give a handle an `OptionSource` in `HandleOptions::option_sources`, with a key, a path, and a `search`, a `lookup` or both:
