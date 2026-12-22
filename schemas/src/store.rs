@@ -212,14 +212,16 @@ impl Store {
         self.api.get_entry_keys(SECTION)
     }
 
-    /// What changes when the schema does, through the schemas it references too, since its hash covers them.
-    pub(crate) fn version(&self, key: &str) -> Option<String> {
-        let entry = self.entry(key)?;
-        Some(match values::string(&entry, "hash") {
-            Some(hash) => format!("hash:{hash}"),
-            // By what the entry holds, since the address of one that is dropped can be given to the next.
-            None => format!("content:{:x}", values::fingerprint(&entry)),
-        })
+    /// Counts a change before anyone is told of it, so what is worked out from the counts is current.
+    pub(crate) fn touch(&self, event: &EventName) {
+        match event {
+            EventName::DatafileSet => {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {
+                self.context_changes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     /// How many datafiles the instance has taken, which what a handle keeps is good for.
@@ -748,6 +750,8 @@ pub(crate) struct Location {
     pub around: Option<Value>,
     /// Whether the field, or one it sits in, is excluded.
     pub excluded: bool,
+    /// Whether an object the field sits in is read only, which makes the field read only too.
+    pub read_only: bool,
     /// Whether the path names no one value, outside a view or past `[]` or `*`, so any variant can be there.
     pub open: bool,
 }
@@ -809,6 +813,7 @@ pub(crate) fn locate<'r>(
     let mut dependent_on: Option<String> = None;
     let mut around: Option<&Value> = None;
     let mut excluded = false;
+    let mut read_only = false;
     let mut open = walk.map_or(true, |walk| walk.open);
     let (mpath, scopes) = start.unwrap_or((&[], &[]));
     let mut mpath = mpath.to_vec();
@@ -823,6 +828,13 @@ pub(crate) fn locate<'r>(
         // The node's messages, then those of each schema it references, at the same depth.
         let mut seen: Vec<String> = Vec::new();
         let mut resolved = adjusted(&node, value);
+        // An object that is read only makes every field inside it read only, as `excluded` reaches them.
+        read_only = read_only
+            || engine::annotations_of(&node, store, &mut Vec::new())
+                .is_some_and(|annotations| annotations.get("readOnly") == Some(&Value::Bool(true)))
+            || values::child(&resolved, "annotations")
+                .and_then(|annotations| annotations.get("readOnly"))
+                == Some(&Value::Bool(true));
         // A nullable branch can lead back to the node it is in, which no path goes through.
         for hops in 0.. {
             if !resolved.is_object() || hops > 2 * engine::MAX_REFERENCE_DEPTH {
@@ -901,9 +913,10 @@ pub(crate) fn locate<'r>(
                     excluded =
                         excluded || (engine::is_excluded(&node) && (walk.is_none() || in_view));
                     mpath.push(name.clone());
-                } else {
-                    let additional = values::child(&resolved, "additionalProperties")
-                        .filter(|additional| additional.is_object())?;
+                } else if values::child(&resolved, "additionalProperties")
+                    .is_some_and(Value::is_object)
+                {
+                    let additional = values::child(&resolved, "additionalProperties")?;
                     node = match &resolved {
                         Followed::Own(own) => {
                             Followed::Own(values::child(own, "additionalProperties")?)
@@ -911,6 +924,15 @@ pub(crate) fn locate<'r>(
                         Followed::Shared(_) => child(additional),
                     };
                     mpath.push("*".into());
+                } else if values::child(&resolved, "additionalProperties")
+                    == Some(&Value::Bool(true))
+                    && !values::has(&resolved, variants::UNCHOSEN)
+                {
+                    // An open object that allows any value, which no rule judges.
+                    node = Followed::Shared(Arc::new(json!({ "\u{0}any": true })));
+                    mpath.push("*".into());
+                } else {
+                    return None;
                 }
                 if in_view {
                     around = value;
@@ -966,6 +988,7 @@ pub(crate) fn locate<'r>(
         dependent_on,
         around: around.cloned(),
         excluded,
+        read_only,
         open,
     })
 }

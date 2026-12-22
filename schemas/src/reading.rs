@@ -44,6 +44,9 @@ pub(crate) struct Reading<'a> {
     taken: RefCell<HashMap<(u64, u64), (Value, Value)>>,
     differs: Cell<bool>,
     settling: Cell<bool>,
+    /// Whether excluded fields, and those of variants the value is not, stay, so what is left out
+    /// is only what holds no value, as a saved record is judged.
+    keep_excluded: bool,
 }
 
 impl<'a> Reading<'a> {
@@ -55,6 +58,15 @@ impl<'a> Reading<'a> {
             taken: RefCell::default(),
             differs: Cell::new(false),
             settling: Cell::new(false),
+            keep_excluded: false,
+        }
+    }
+
+    /// A reading that keeps what is excluded, which judges a saved record.
+    pub(crate) fn keeping_excluded(store: &'a Store, adjust: Adjust<'a>) -> Self {
+        Self {
+            keep_excluded: true,
+            ..Self::new(store, adjust)
         }
     }
 
@@ -116,7 +128,7 @@ impl<'a> Reading<'a> {
             else {
                 continue;
             };
-            let absent = is_excluded(field)
+            let absent = (!self.keep_excluded && is_excluded(field))
                 || (is_blank(given)
                     && resolve_node(field, self.store, None)
                         .and_then(|resolved| values::string(&resolved, "blank").map(str::to_string))
@@ -185,7 +197,11 @@ impl<'a> Reading<'a> {
         }
         if let Some(variant) = variant_for(node, Some(value), self.store) {
             // Fields of a variant the value is not are left over from another choice, as an excluded one is.
-            let stray = stray_fields(node, value, self.store);
+            let stray = if self.keep_excluded {
+                Vec::new()
+            } else {
+                stray_fields(node, value, self.store)
+            };
             if stray.is_empty() {
                 return self.read_at(&variant, value, depth, hops + 1);
             }

@@ -88,6 +88,12 @@ pub(crate) fn parse(path: &str) -> Vec<Step> {
                     steps.push(step(&key, &key));
                 }
                 key.clear();
+                // A key in quotes in brackets is that key, whatever it holds.
+                if let Some((quoted, after)) = read_quoted(&rest[1..]) {
+                    steps.push(Step::Key(quoted));
+                    rest = after;
+                    continue;
+                }
                 let (inside, after) = match rest[1..].find(']') {
                     Some(finish) => (&rest[1..=finish], &rest[finish + 2..]),
                     None => (&rest[1..], ""),
@@ -115,13 +121,103 @@ pub(crate) fn parse(path: &str) -> Vec<Step> {
     steps
 }
 
+/// The text of a key quoted in brackets, from the quote at the start of `text`, and what follows
+/// the bracket after it, or none where no bracket follows the closing quote. A backslash escapes
+/// the next character, and double quotes read as JSON reads them.
+fn read_quoted(text: &str) -> Option<(String, &str)> {
+    let quote = text
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '"' | '\''))?;
+    let mut chars = text.char_indices().skip(1);
+    while let Some((index, character)) = chars.next() {
+        if character == '\\' {
+            chars.next();
+            continue;
+        }
+        if character != quote {
+            continue;
+        }
+        let after = text[index + 1..].strip_prefix(']')?;
+        let inside = &text[1..index];
+        let mut key = String::new();
+        let mut escaped = inside.chars();
+        while let Some(character) = escaped.next() {
+            if character == '\\' {
+                if let Some(next) = escaped.next() {
+                    key.push(next);
+                }
+            } else {
+                key.push(character);
+            }
+        }
+        if quote == '"' {
+            if let Ok(decoded) = serde_json::from_str::<String>(&format!("\"{inside}\"")) {
+                key = decoded;
+            }
+        }
+        return Some((key, after));
+    }
+    None
+}
+
+/// Whether a path reads a key as that one key, so `2fa` does and `2`, `*` and `a.b` do not.
+pub(crate) fn reads_as_key(key: &str) -> bool {
+    !key.is_empty() && key != "*" && index_of(key).is_none() && !key.contains(['.', '[', ']'])
+}
+
+/// A path with a key after it: by a dot, or quoted in brackets where a path would read the key otherwise.
+pub(crate) fn join_key(at: &str, key: &str) -> String {
+    if !reads_as_key(key) {
+        return format!("{at}[{}]", serde_json::Value::from(key));
+    }
+    if at.is_empty() {
+        key.to_string()
+    } else {
+        format!("{at}.{key}")
+    }
+}
+
+/// A path as a handle writes it, the one writer of paths: keys by dots, each quoted in brackets
+/// where a path would read it otherwise, such as `labels["member.joined"]`, indexes by dots, `[]`
+/// for every item and `*` for every value.
 pub(crate) fn format(steps: &[Step]) -> String {
-    steps
-        .iter()
-        .map(Step::part)
-        .collect::<Vec<_>>()
-        .join(".")
-        .replace(".[]", "[]")
+    let mut text = String::new();
+    for step in steps {
+        match step {
+            Step::Key(key) => text = join_key(&text, key),
+            Step::Index(index) => {
+                if text.is_empty() {
+                    text = index.to_string();
+                } else {
+                    text = format!("{text}.{index}");
+                }
+            }
+            Step::Items => text.push_str("[]"),
+            Step::Values => {
+                if text.is_empty() {
+                    text = "*".to_string();
+                } else {
+                    text.push_str(".*");
+                }
+            }
+        }
+    }
+    text
+}
+
+/// An issue's path as a field name, the names forms give their inputs: indexes by dots, and keys
+/// as `format` writes them.
+pub(crate) fn format_parts(path: &[PathPart]) -> String {
+    let mut text = String::new();
+    for part in path {
+        match part {
+            PathPart::Index(index) if text.is_empty() => text = index.to_string(),
+            PathPart::Index(index) => text = format!("{text}.{index}"),
+            PathPart::Key(key) => text = join_key(&text, key),
+        }
+    }
+    text
 }
 
 /// A field's message path: keys, [] for items and * for an open object's values.

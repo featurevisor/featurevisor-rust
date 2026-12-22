@@ -1,10 +1,14 @@
 //! Reads what a browser posts, the names and texts of a form, by the types of the fields they name.
 
+use crate::derived::nullable_of;
 use crate::derived::{is_object_node, non_null_branch, takes_null};
-use crate::engine::resolve_node;
+use crate::engine::{reference_of, resolve_node, MAX_REFERENCE_DEPTH};
+use crate::keywords::Reader;
 use crate::paths::{self, Step};
-use crate::store::{locate, Store};
+use crate::store::{locate, Location, Store, Walk};
 use crate::values;
+use crate::variants::variant_for;
+use crate::views::Adjust;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -197,17 +201,127 @@ fn set_at(slot: &mut Slot, steps: &[Step], value: Value, keep: bool) {
     }
 }
 
+/// Where each row a reading kept sits once its list is numbered from 0, by the index it was posted
+/// under, so the next reading finds each row's value.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowPlaces {
+    keys: BTreeMap<String, RowPlaces>,
+    rows: Option<(Vec<usize>, BTreeMap<usize, RowPlaces>)>,
+}
+
+/// The places of a reading's rows, before its lists are numbered from 0.
+fn places_of(slot: &Slot) -> Option<RowPlaces> {
+    match slot {
+        Slot::Rows(rows) => {
+            let mut order = Vec::new();
+            let mut at = BTreeMap::new();
+            for (index, row) in &rows.by_index {
+                order.push(*index);
+                if let Some(inner) = places_of(row) {
+                    at.insert(*index, inner);
+                }
+            }
+            Some(RowPlaces {
+                keys: BTreeMap::new(),
+                rows: Some((order, at)),
+            })
+        }
+        Slot::Object(map) => {
+            let keys: BTreeMap<String, RowPlaces> = map
+                .iter()
+                .filter_map(|(key, slot)| places_of(slot).map(|inner| (key.clone(), inner)))
+                .collect();
+            (!keys.is_empty()).then_some(RowPlaces { keys, rows: None })
+        }
+        Slot::Value(_) => None,
+    }
+}
+
+/// A name's steps with each index as the place its row has in the last reading, whose rows are
+/// numbered from 0, so the row's value is found. A row the last reading did not keep has no value.
+fn placed_steps(steps: &[Step], places: Option<&RowPlaces>) -> Vec<Step> {
+    let mut at = places;
+    steps
+        .iter()
+        .map(|step| match step {
+            Step::Key(key) => {
+                at = at.and_then(|at| at.keys.get(key));
+                step.clone()
+            }
+            Step::Index(index) => {
+                let rows = at.and_then(|at| at.rows.as_ref());
+                let position =
+                    rows.and_then(|(order, _)| order.iter().position(|each| each == index));
+                at = rows.and_then(|(_, places)| places.get(index));
+                match position {
+                    None => Step::Items,
+                    Some(position) if position == *index => step.clone(),
+                    Some(position) => Step::Index(position),
+                }
+            }
+            _ => {
+                at = None;
+                step.clone()
+            }
+        })
+        .collect()
+}
+
+/// How a reading finds each name's field: by the last reading's value, the mutations it matches and
+/// what keywords read.
+pub(crate) struct FormWalk<'a> {
+    /// The last reading, as the rules read it, or none for the first.
+    pub value: Option<Value>,
+    pub adjust: Adjust<'a>,
+    /// Where the last reading's rows sit.
+    pub rows: Option<RowPlaces>,
+    pub read: Option<Reader<'a>>,
+}
+
+/// What a reading gives: the value, and where its rows sit, for reading again.
+pub(crate) struct FormReading {
+    pub value: Value,
+    pub rows: Option<RowPlaces>,
+}
+
+/// The rules a node has for a value: with the mutations that match it applied, through references,
+/// the variant the value chooses and a nullable one's other branch, as validating walks them.
+fn rules_for(node: &Value, value: &Value, store: &Store, adjust: Adjust<'_>) -> Option<Value> {
+    let mut current = adjust(node, Some(value)).rules.into_value();
+    for _ in 0..=MAX_REFERENCE_DEPTH {
+        if !current.is_object() {
+            return None;
+        }
+        let next = if values::string(&current, "schema").is_some() {
+            reference_of(&current, store).map(|target| (*target).clone())
+        } else {
+            variant_for(&current, Some(value), store).or_else(|| nullable_of(&current, store))
+        };
+        match next {
+            None => return Some(current),
+            Some(next) => current = adjust(&next, Some(value)).rules.into_value(),
+        }
+    }
+    None
+}
+
 /// Keeps the row of objects an empty input sits in, so a row whose inputs were all empty is still posted.
-fn keep_row(root: &mut Slot, steps: &[Step], node: &Value, store: &Store) {
+fn keep_row(
+    root: &mut Slot,
+    steps: &[Step],
+    find: &dyn Fn(&[Step]) -> Option<Location>,
+    store: &Store,
+) {
     for end in (0..steps.len()).rev() {
         if !matches!(steps[end], Step::Index(_)) {
             continue;
         }
         let row = &steps[..=end];
-        if let Some(located) = locate(store, node, row, None, None) {
-            if resolve_node(&located.node, store, None)
-                .is_some_and(|resolved| is_object_node(&resolved))
-            {
+        if let Some(located) = find(row) {
+            // A row that can be null is the object of its other branch.
+            if resolve_node(&located.node, store, None).is_some_and(|resolved| {
+                non_null_branch(&resolved, store).is_some_and(|branch| is_object_node(&branch))
+            }) {
                 set_at(root, row, Value::Object(Map::new()), true);
                 return;
             }
@@ -215,24 +329,19 @@ fn keep_row(root: &mut Slot, steps: &[Step], node: &Value, store: &Store) {
     }
 }
 
-/// Settles a value read from a form by its schema. A row of objects no input named reads as `{}`,
-/// so every row keeps its index, while other lists close their gaps. An unchecked box reads as
-/// `false`, and a required list with nothing chosen as `[]`, since neither sends anything. That
-/// holds at every depth, so an object nothing was sent for holds them too, unless it is one of
-/// the objects around it, as in a schema that references itself. An optional one is filled only
-/// when that is all it requires, so one that needs a text field stays absent. `above` names those
-/// objects: a schema by its hash, which a view's copies keep, and any other object by itself.
+/// Settles a value read from a form by its schema. An unchecked box reads as `false`, and a
+/// required list with nothing chosen as `[]`, since neither sends anything. That holds at every
+/// depth of an object that is required, unless it is one of the objects around it, as in a schema
+/// that references itself. An optional object nothing was posted for stays absent.
 fn settle(
     node: Option<&Value>,
     value: Value,
     store: &Store,
+    adjust: Adjust<'_>,
     above: &[String],
     absent: bool,
 ) -> Value {
-    let resolved = node.and_then(|node| resolve_node(node, store, Some(&value)));
-    let rules = resolved
-        .as_ref()
-        .and_then(|resolved| non_null_branch(resolved, store));
+    let rules = node.and_then(|node| rules_for(node, &value, store, adjust));
     if let Value::Array(list) = value {
         let items = rules
             .as_ref()
@@ -240,7 +349,7 @@ fn settle(
             .and_then(|rules| values::child(rules, "items"));
         let settled: Vec<Value> = list
             .into_iter()
-            .map(|item| settle(items, item, store, above, false))
+            .map(|item| settle(items, item, store, adjust, above, false))
             .collect();
         return Value::Array(settled);
     }
@@ -275,42 +384,34 @@ fn settle(
             .and_then(|properties| properties.get(&key))
             .or_else(|| values::child(&rules, "additionalProperties"));
         let held = object.remove(&key).unwrap_or(Value::Null);
-        object.insert(key, settle(child, held, store, &inside, false));
+        object.insert(key, settle(child, held, store, adjust, &inside, false));
     }
     for (key, property) in properties.into_iter().flatten() {
         if object.contains_key(key) {
             continue;
         }
+        // Only a box reads unticked as false. A yes or no question nobody answered is missing.
+        if crate::derived::render_as(Some(property), store, 0, &[]).as_deref() == Some("boolean") {
+            object.insert(key.clone(), Value::Bool(false));
+            continue;
+        }
         match field_type(property, store).as_deref() {
-            Some("boolean") => {
-                object.insert(key.clone(), Value::Bool(false));
-            }
             Some("array") if required.contains(key) => {
                 object.insert(key.clone(), Value::Array(Vec::new()));
             }
-            Some("object") => {
+            Some("object") if required.contains(key) => {
                 let filled = settle(
                     Some(property),
                     Value::Object(Map::new()),
                     store,
+                    adjust,
                     &inside,
                     true,
                 );
-                let Value::Object(filled) = filled else {
-                    continue;
-                };
-                // An optional object is filled only when what it fills in is all it needs, so one with a
-                // required text field nobody sent stays absent rather than failing.
-                let needs = resolve_node(property, store, None)
-                    .and_then(|node| non_null_branch(&node, store))
-                    .and_then(|node| values::list(&node, "required").cloned());
-                let complete = needs.as_ref().map_or(true, |needs| {
-                    needs
-                        .iter()
-                        .all(|name| name.as_str().is_some_and(|name| filled.contains_key(name)))
-                });
-                if !filled.is_empty() && (required.contains(key) || complete) {
-                    object.insert(key.clone(), Value::Object(filled));
+                if let Value::Object(filled) = filled {
+                    if !filled.is_empty() {
+                        object.insert(key.clone(), Value::Object(filled));
+                    }
                 }
             }
             _ => {}
@@ -322,11 +423,41 @@ fn settle(
 /// Reads names and texts, in the order a browser posts them, by a schema's types: names such as
 /// `address.city` or `items[0].name` nest, a name given several times fills a list field, an empty
 /// text is absent, or `null` for a nullable field, numbers and booleans are read from their text,
-/// and names the schema does not describe are left out. A list's rows come in index order, numbered from 0, and every row
+/// and names the schema does not describe are left out. Each name is found as validating walks to
+/// it: every row and open value under the mutations its own value brings, and a variant's field by
+/// the variant the value chooses. A list's rows come in index order, numbered from 0, and every row
 /// posted stays: a row whose inputs were all empty is an empty object, and an empty text named by
 /// its index in a list of values is an empty string. No name may reach an object's prototype.
-pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: &Store) -> Value {
+pub(crate) fn read_form_data(
+    node: &Value,
+    entries: &[(String, String)],
+    store: &Store,
+    form: &FormWalk<'_>,
+) -> FormReading {
     let mut result = Slot::Object(BTreeMap::new());
+    let walk = Walk {
+        value: form.value.clone(),
+        start: 0,
+        adjust: form.adjust,
+        open: false,
+    };
+    let find = |steps: &[Step]| -> Option<Location> {
+        let mut found = locate(
+            store,
+            node,
+            &placed_steps(steps, form.rows.as_ref()),
+            None,
+            Some(&walk),
+        )?;
+        // A node as a form reads its text: with what its keywords read answered, such as a list of choices.
+        if let Some(read) = form.read {
+            if !crate::keywords::read_keywords(&found.node).is_empty() {
+                found.node =
+                    crate::keywords::describe_keywords(&found.node, read, found.around.as_ref());
+            }
+        }
+        Some(found)
+    };
     for (name, raw) in entries {
         let mut steps = paths::parse(name);
         // No form is as deep as this, and a name is a request's to make as long as it likes. No
@@ -339,7 +470,7 @@ pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: 
         {
             continue;
         }
-        let Some(mut field) = locate(store, node, &steps, None, None) else {
+        let Some(mut field) = find(&steps) else {
             continue;
         };
         if raw.is_empty() {
@@ -355,7 +486,7 @@ pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: 
                 // A list's item is a value, so an empty one keeps its place.
                 set_at(&mut result, &steps, Value::from(""), false);
             } else {
-                keep_row(&mut result, &steps, node, store);
+                keep_row(&mut result, &steps, &find, store);
             }
             continue;
         }
@@ -364,7 +495,7 @@ pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: 
             .is_some_and(|resolved| values::string(&resolved, "type") == Some("array"));
         if is_list && !matches!(steps.last(), Some(Step::Items)) {
             steps.push(Step::Items);
-            match locate(store, node, &steps, None, None) {
+            match find(&steps) {
                 Some(located) => field = located,
                 None => continue,
             }
@@ -372,7 +503,11 @@ pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: 
         let kind = field_type(&field.node, store);
         set_at(&mut result, &steps, read_text(raw, kind.as_deref()), false);
     }
-    settle(Some(node), result.finish(), store, &[], false)
+    let rows = places_of(&result);
+    FormReading {
+        value: settle(Some(node), result.finish(), store, form.adjust, &[], false),
+        rows,
+    }
 }
 
 /// The names and texts of a raw `application/x-www-form-urlencoded` body, in the order posted, as

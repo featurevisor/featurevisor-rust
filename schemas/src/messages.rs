@@ -167,11 +167,7 @@ fn subject(path: &[PathPart]) -> String {
     if path.is_empty() {
         return "Value".to_string();
     }
-    let field = path
-        .iter()
-        .map(PathPart::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
+    let field = crate::paths::format_parts(path);
     format!("Value at {}", values::quote(&field))
 }
 

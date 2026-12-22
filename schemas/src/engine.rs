@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) use crate::mutations::{has_mutations, matching_mutations, mutated_rules};
 
+/// Marks the node of an open object's value that allows any value, which no rule judges.
+pub(crate) const ANY_VALUE: &str = "\u{0}any";
+
 /// Where a reference keeps what mutations of the nodes around it change for this use of the schema.
 pub(crate) const OVERRIDES: &str = "\u{0}overrides";
 
@@ -121,6 +124,8 @@ enum Part<'a> {
 struct Detached {
     path: Vec<PathPart>,
     lookup: Lookup,
+    /// For a value of an open object, its key, which every issue about the value carries.
+    value_key: Option<String>,
 }
 
 /// Where a validator is in the value, and how issues there are worded. A place borrows the one
@@ -175,7 +180,11 @@ impl<'a> Position<'a> {
             parent: None,
             depth: path.len(),
             mlen: lookup.mpath.len(),
-            detached: Some(Box::new(Detached { path, lookup })),
+            detached: Some(Box::new(Detached {
+                path,
+                lookup,
+                value_key: None,
+            })),
             part: None,
             step: None,
             scopes: Vec::new(),
@@ -286,6 +295,31 @@ impl<'a> Position<'a> {
             scopes.extend(frame.scopes.iter().cloned());
         }
         scopes
+    }
+
+    /// The place of a value of an open object, for a field's handle, whose issues carry its key.
+    pub(crate) fn with_value_key(mut self, key: Option<String>) -> Self {
+        if let Some(detached) = self.detached.as_mut() {
+            detached.value_key = key;
+        }
+        self
+    }
+
+    /// The key of the value of an open object this place is, which its issues carry in params.
+    fn value_key(&self) -> Option<String> {
+        let mut at = self;
+        loop {
+            match at.part {
+                Some(Part::Key(key)) => return (at.step == Some("*")).then(|| key.to_string()),
+                Some(Part::Index(_)) => return None,
+                None => {}
+            }
+            match (at.parent, &at.detached) {
+                (Some(parent), _) => at = parent,
+                (None, Some(detached)) => return detached.value_key.clone(),
+                (None, None) => return None,
+            }
+        }
     }
 
     /// The place of an item of a list, which takes the list's title where it has none of its own.
@@ -455,6 +489,10 @@ pub(crate) fn report(
     let (path, found) = at.report_parts();
     if let Some(title) = &found.title {
         params.insert("title".into(), Value::String(title.clone()));
+    }
+    // An open object's value's key, so a message can name which, never over a key of the issue's own.
+    if let Some(key) = at.value_key() {
+        params.entry("key").or_insert_with(|| Value::String(key));
     }
     let message = messages::choose(code, &params, &path, &found, run.sources, own);
     run.issues.push(SchemaIssue {
@@ -2131,7 +2169,7 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
 
 /// The keys a delivered node may hold in this release: the keywords this package reads, and what
 /// sits beside them. Datafiles carry no authoring keys, so any other key is a keyword from a newer release.
-const KNOWN_KEYS: [&str; 31] = [
+const KNOWN_KEYS: [&str; 33] = [
     "type",
     "schema",
     "oneOf",
@@ -2163,6 +2201,8 @@ const KNOWN_KEYS: [&str; 31] = [
     "issues",
     "hash",
     OVERRIDES,
+    crate::variants::UNCHOSEN,
+    ANY_VALUE,
 ];
 
 /// The keywords that hold a list, so anything else in one is from a newer release, such as a read.
@@ -2237,7 +2277,7 @@ fn unsupported_conditions(node: &Value, store: &Store) -> Option<String> {
 
 /// Compiles a schema node into a validator, with its messages and title in scope.
 pub(crate) fn compile_node(node: &Value, store: &Store) -> Validator {
-    if !node.is_object() {
+    if !node.is_object() || values::has(node, ANY_VALUE) {
         return nothing();
     }
     // A keyword from a newer release fails the node closed, rather than letting through what its rule would refuse.

@@ -111,6 +111,8 @@ struct Described {
     node: Arc<Value>,
     required: bool,
     excluded: bool,
+    /// Whether an object it sits in is read only.
+    read_only: bool,
     /// The field's value in a view, as the rules read it.
     value: Option<Value>,
 }
@@ -274,6 +276,27 @@ impl SchemaHandle {
                         || failed.contains(&target_path)
                     {
                         continue;
+                    }
+                    // A check runs only for a field the value's rules have now, so none runs in a
+                    // variant the context does not offer, as none runs behind a rule issue.
+                    if !target_path.is_empty() {
+                        let walk = Walk {
+                            value: located.value.clone(),
+                            start: 0,
+                            adjust: &adjust,
+                            open: false,
+                        };
+                        let applies = store::locate(
+                            store,
+                            &located.node,
+                            &paths::steps_of(&target_path),
+                            Some((&located.lookup.mpath, &located.lookup.scopes)),
+                            Some(&walk),
+                        )
+                        .is_some_and(|field| !field.excluded);
+                        if !applies {
+                            continue;
+                        }
                     }
                     let answer = catch_unwind(AssertUnwindSafe(|| match &check.kind {
                         CheckKind::Refine(refine) => refine(target, &info),
@@ -513,6 +536,11 @@ impl SchemaHandle {
         }))
     }
 
+    /// The handle of one row of a list, such as `row(2)` for `items.2`.
+    pub fn row(&self, index: usize) -> SchemaHandle {
+        self.field(&index.to_string())
+    }
+
     /// The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`.
     pub fn field(&self, path: &str) -> SchemaHandle {
         self.handle(path.to_string(), || paths::parse(path))
@@ -657,17 +685,24 @@ impl SchemaHandle {
             views::dependents_of(self.written().as_ref(), self.store())
         });
         let (read, indexes) = views::canonical_read(&paths::parse(path));
-        let mut found: Vec<String> = index.get(&read).cloned().unwrap_or_default();
-        // What a check in code or an option source reads makes its field one to validate again.
+        let mut found: Vec<String> = index
+            .get(&read)
+            .into_iter()
+            .flatten()
+            .map(|dependent| views::place_indexes(dependent, &read, &indexes))
+            .collect();
+        // What a check in code or an option source reads makes its field one to validate again. A
+        // check reads every row its reads name, so its field stays every row's, and one that reads
+        // its own field across rows, such as a unique email, makes the other rows' fields dependents.
         for (checked, target) in self.check_reads() {
-            if checked == read && target != read && !found.contains(&target) {
+            if checked == read
+                && (target != read || target.contains("[]"))
+                && !found.contains(&target)
+            {
                 found.push(target);
             }
         }
         found
-            .iter()
-            .map(|dependent| views::place_indexes(dependent, &read, &indexes))
-            .collect()
     }
 
     /// Every field required now, relative to this handle, under the mutations that match its input
@@ -684,7 +719,7 @@ impl SchemaHandle {
             store.read(
                 &self.inner.key,
                 view.map(|view| &view.context),
-                |_, matcher, _| {
+                |_, matcher, reader| {
                     let adjust_view = view.map(|view| self.adjust_once(view, matcher));
                     let adjust_plain = views::adjuster(store, matcher);
                     let adjust: Adjust<'_> = match &adjust_view {
@@ -707,7 +742,7 @@ impl SchemaHandle {
                     } else {
                         Value::Object(Map::new())
                     };
-                    views::progress_of(&field.node, &value, adjust, store)
+                    views::progress_of(&field.node, &value, adjust, store, reader)
                 },
             )
         })
@@ -839,6 +874,12 @@ impl SchemaHandle {
             let own = match value {
                 Some(value) if value.is_null() => None,
                 value => {
+                    // An optional object saved with no value, as a form keeps an untouched group,
+                    // starts as one nothing was saved for, as validating reads it as absent.
+                    let value = value.filter(|saved| {
+                        let optional = !self.child(key).constraints().required;
+                        !(optional && self.child(key).reads_as_nothing(saved))
+                    });
                     // An object nothing was saved for starts only where the object around it requires it.
                     let child = self.child(key);
                     let optional = !child.constraints().required;
@@ -879,6 +920,33 @@ impl SchemaHandle {
         }
     }
 
+    /// Whether a saved value is an object that holds no value, as an untouched group does: empty, or
+    /// with every value blank as reading reads it. An excluded field's value is a value, since it
+    /// starts with it for when it applies.
+    fn reads_as_nothing(&self, saved: &Value) -> bool {
+        let Some(object) = saved.as_object() else {
+            return false;
+        };
+        if object.is_empty() {
+            return true;
+        }
+        let store = self.store();
+        if !store.reads_input(&self.inner.key) {
+            return false;
+        }
+        let node: Option<Arc<Value>> = self.derive("startNode", None, true, |described| {
+            described.map(|d| Arc::clone(&d.node))
+        });
+        let Some(node) = node else {
+            return false;
+        };
+        let reading = Reading::keeping_excluded(store, &views::unchanged);
+        reading
+            .read(&node, saved)
+            .as_object()
+            .is_some_and(Map::is_empty)
+    }
+
     /// Reads a raw `application/x-www-form-urlencoded` body, such as a server's request body
     /// as text, as [`from_form_data`](Self::from_form_data) reads its pairs, in the order posted.
     pub fn from_form_body(&self, body: &str, context: Option<&Context>) -> Value {
@@ -898,59 +966,91 @@ impl SchemaHandle {
             .into_iter()
             .map(|(name, text)| (name.as_ref().to_string(), text.as_ref().to_string()))
             .collect();
-        let mut value = match context {
-            Some(context) => self.in_context(context).read_form(&entries),
-            None => self.read_form(&entries),
-        };
-        // Mutations can bring fields a form posts, such as a variant for business accounts, so it is
-        // read again under a view of what it read, until two readings agree.
+        // It starts from no input at its own place, whatever a view holds there, so a body reads the
+        // same however it is reached. Around a field of a view, the view's input stays.
+        let mut reading = self
+            .with_input(&Value::Null, context)
+            .read_form(&entries, None);
+        // Mutations can bring fields a form posts, such as a variant for business accounts, and the
+        // variant a value chooses says how a field several share reads, so it is read again under a
+        // view of what it read, until a reading comes back. Readings that go round stop at the first
+        // one seen again.
         if !self.store().holds_mutations(&self.inner.key) {
-            return value;
+            return reading.value;
         }
+        let mut seen = vec![reading.value.to_string()];
         for _ in 1..MAX_STARTING_ROUNDS {
-            let next = self.with_input(&value, context).read_form(&entries);
-            if next == value {
+            reading = self
+                .with_input(&reading.value, context)
+                .read_form(&entries, reading.rows.take());
+            let text = reading.value.to_string();
+            if seen.contains(&text) {
                 break;
             }
-            value = next;
+            seen.push(text);
         }
-        value
+        reading.value
     }
 
-    /// What a form posted, read by this handle's node, with every variant's fields.
-    fn read_form(&self, entries: &[(String, String)]) -> Value {
-        // The data says which variant it is, whatever a view's values do.
-        let node = self.derive("form", None, true, |_| {
-            let store = self.store();
-            self.describe(
-                self.inner.view.as_deref(),
-                store.reads_values(&self.inner.key),
-                true,
-            )
-            .map(|described| described.node)
-        });
-        match node {
-            Some(node) => form_data::read_form_data(&node, entries, self.store()),
-            None => Value::Object(Map::new()),
-        }
-    }
-
-    /// The same handle under a context: a view of its own values, or of nothing outside one.
-    fn in_context(&self, context: &Context) -> SchemaHandle {
-        match &self.inner.view {
-            Some(view) => {
-                let mut merged = view.context.clone();
-                merged.extend(context.clone());
-                self.view_at(view.values.clone(), merged, view.start)
-            }
-            None => self.view_at(Value::Null, context.clone(), self.inner.steps.len()),
-        }
+    /// What a form posted, read in this handle's view, whose input is the last reading: each name is
+    /// found as validating walks to it, under the mutations that match the last reading and the
+    /// context, in the variant it chooses. `rows` says where the last reading's rows sit.
+    fn read_form(
+        &self,
+        entries: &[(String, String)],
+        rows: Option<form_data::RowPlaces>,
+    ) -> form_data::FormReading {
+        let store = self.store();
+        let empty = || form_data::FormReading {
+            value: Value::Object(Map::new()),
+            rows: None,
+        };
+        let (Some(view), Some(root)) = (self.inner.view.as_deref(), store.node(&self.inner.key))
+        else {
+            return empty();
+        };
+        store.read(
+            &self.inner.key,
+            Some(&view.context),
+            |_, matcher, reader| {
+                let adjust = self.adjust_once(view, matcher);
+                let walk = Walk {
+                    value: Some(self.values_of(view, &root, &adjust)),
+                    start: view.start,
+                    adjust: &adjust,
+                    open: false,
+                };
+                let Some(field) = store::locate(store, &root, &self.inner.steps, None, Some(&walk))
+                else {
+                    return empty();
+                };
+                form_data::read_form_data(
+                    &field.node,
+                    entries,
+                    store,
+                    &form_data::FormWalk {
+                        value: field.value,
+                        adjust: &adjust,
+                        rows,
+                        read: store.reads_values(&self.inner.key).then_some(reader),
+                    },
+                )
+            },
+        )
     }
 
     /// Its annotations, over those of a schema its field references.
     pub fn annotations(&self) -> Map<String, Value> {
         self.derive("annotations", Map::new(), true, |described| {
-            derived::annotations(described.map(|described| &*described.node), self.store())
+            let mut own =
+                derived::annotations(described.map(|described| &*described.node), self.store());
+            // `readOnly` on an object reaches every field inside it, as `excluded` does.
+            if described.is_some_and(|described| described.read_only)
+                && own.get("readOnly") != Some(&Value::Bool(true))
+            {
+                own.insert("readOnly".into(), Value::Bool(true));
+            }
+            own
         })
     }
 
@@ -1090,14 +1190,12 @@ impl SchemaHandle {
         &self,
         listener: impl Fn() + Send + Sync + 'static,
     ) -> featurevisor::Unsubscribe {
-        let store = Arc::downgrade(self.store());
-        let key = self.inner.key.clone();
-        let version = Mutex::new(self.store().version(&key));
+        // Held by the listener until it is stopped or the instance closes, so a handle made only to
+        // subscribe still hears.
+        let handle = self.clone();
+        let version = Mutex::new(self.version());
         self.inner.core.listen(Box::new(move || {
-            let Some(store) = store.upgrade() else {
-                return;
-            };
-            let current = store.version(&key);
+            let current = handle.version();
             let mut seen = lock(&version);
             if *seen != current {
                 *seen = current;
@@ -1638,7 +1736,14 @@ impl SchemaHandle {
             (located.validate)(
                 read,
                 run,
-                &Position::detached(Vec::new(), located.lookup.clone(), located.around.as_ref()),
+                &Position::detached(Vec::new(), located.lookup.clone(), located.around.as_ref())
+                    .with_value_key(
+                        // A value of an open object carries its key in its issues, as validating the whole value does.
+                        match (self.inner.steps.last(), located.lookup.mpath.last()) {
+                            (Some(Step::Key(key)), Some(last)) if last == "*" => Some(key.clone()),
+                            _ => None,
+                        },
+                    ),
             );
         }
         if !located.excluded {
@@ -1889,6 +1994,7 @@ impl SchemaHandle {
                         node: Arc::new(field.node),
                         required: field.required,
                         excluded: field.excluded,
+                        read_only: field.read_only,
                         value: None,
                     });
                 }
@@ -1910,6 +2016,7 @@ impl SchemaHandle {
                     )),
                     required: field.required,
                     excluded: field.excluded,
+                    read_only: field.read_only,
                     value: None,
                 })
             };
@@ -1950,6 +2057,7 @@ impl SchemaHandle {
                     )),
                     required: field.required,
                     excluded: field.excluded,
+                    read_only: field.read_only,
                     value: field.value,
                 })
             },

@@ -30,6 +30,9 @@ fn constant_at(branch: &Value, key: &str, store: &Store) -> Option<Value> {
 }
 
 /// The variants a node has, or none for one that has none.
+/// Where the node of variants no value has chosen yet says so, which takes any key only until one is chosen.
+pub(crate) const UNCHOSEN: &str = "\u{0}unchosen";
+
 pub(crate) fn variants_of(node: &Value, store: &Store) -> Option<Variants> {
     let list = values::list(node, "oneOf")?;
     let mut nodes: Vec<Value> = Vec::new();
@@ -265,6 +268,9 @@ pub(crate) fn settle(node: &Value, variants: &Variants, index: isize, store: &St
     };
     if let Some(additional) = additional {
         settled.insert("additionalProperties".into(), additional);
+    }
+    if index < 0 {
+        settled.insert(UNCHOSEN.into(), Value::Bool(true));
     }
     if values::child(node, "dependentRequired").is_some_and(truthy)
         || values::child(branch, "dependentRequired").is_some_and(truthy)

@@ -156,6 +156,21 @@ pub(crate) fn read_source(
     table?.as_object()?.get(&name).cloned()
 }
 
+/// Whether a source is a lookup keyed by a field of the object around, which has no value yet.
+fn waits_for_key(source: &Map<String, Value>, around: Option<&Value>) -> bool {
+    let (Some(Value::Object(_)), Some(Value::Object(key))) =
+        (source.get("lookup"), source.get("key"))
+    else {
+        return false;
+    };
+    let Some(Value::String(input)) = key.get("input") else {
+        return false;
+    };
+    around
+        .and_then(|around| crate::engine::read_input(around, input))
+        .map_or(true, |value| value.is_null())
+}
+
 /// The fields of the object around a field that a source reads, through a lookup's key.
 pub(crate) fn inputs_of_source(source: &Value, found: &mut dyn FnMut(&str)) {
     let Some(source) = source.as_object() else {
@@ -234,6 +249,17 @@ pub(crate) fn resolve_keywords(
         };
         let mut value = read_source(source, read, around).filter(|value| !value.is_null());
         if value.is_none() {
+            // A form not filled in yet has no value for a field a lookup is keyed by, which is no
+            // fault of the schema's, so the limit waits for it, as an entry waits, and says nothing.
+            // A value `ifMissing` gives is what the author said to use without one.
+            if !matches!(source.get("ifMissing"), Some(Value::Object(_)))
+                && waits_for_key(source, around)
+            {
+                if let Some(rules) = rules.as_object_mut() {
+                    rules.remove(*keyword);
+                }
+                continue;
+            }
             match source.get("ifMissing") {
                 Some(Value::String(text)) if text == "skip" => {
                     resolved

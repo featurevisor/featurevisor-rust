@@ -196,10 +196,33 @@ pub(crate) struct Core {
 
 impl Core {
     pub(crate) fn listen(self: &Arc<Self>, callback: Box<dyn Fn() + Send + Sync>) -> Unsubscribe {
-        let stop = self
-            .store
-            .f
-            .on(EventName::DatafileSet, Arc::new(move |_| callback()));
+        // A new datafile, and a change of the context or the sticky values a handle's version follows.
+        let callback: Arc<dyn Fn() + Send + Sync> = Arc::from(callback);
+        let stops: Vec<Unsubscribe> = [
+            EventName::DatafileSet,
+            EventName::ContextSet,
+            EventName::StickyFeaturesSet,
+            EventName::StickyVariablesSet,
+        ]
+        .into_iter()
+        .map(|event| {
+            let callback = Arc::clone(&callback);
+            let store = Arc::clone(&self.store);
+            self.store.f.on(
+                event,
+                Arc::new(move |_| {
+                    // Handlers run in no set order, so the counts a version reads are moved first.
+                    store.touch(&event);
+                    callback()
+                }),
+            )
+        })
+        .collect();
+        let stop: Unsubscribe = Box::new(move || {
+            for stop in stops {
+                stop();
+            }
+        });
         let id = self.next_listener.fetch_add(1, Ordering::Relaxed);
         self.listeners
             .lock()

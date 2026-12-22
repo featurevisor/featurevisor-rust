@@ -145,12 +145,15 @@ pub(crate) fn holds_entries(node: &Value, store: &Store) -> bool {
     )
 }
 
-/// Whether a schema has mutations at any depth, which can change how its form data reads.
+/// Whether a schema has mutations or variants at any depth, so how its form data reads depends on what was read.
 pub(crate) fn holds_mutations(node: &Value, store: &Store) -> bool {
     some_node(
         node,
         store,
-        &|each| values::list(each, "mutations").is_some_and(|mutations| !mutations.is_empty()),
+        &|each| {
+            values::list(each, "mutations").is_some_and(|mutations| !mutations.is_empty())
+                || variants_of(each, store).is_some()
+        },
         &mut Vec::new(),
     )
 }
@@ -627,11 +630,16 @@ pub(crate) fn inputs_of(conditions: &Value, found: &mut dyn FnMut(&str)) {
 
 /// A field path joined as `reads_of` writes them: dots between keys, and `[]` after a list.
 fn join_read(at: &str, path: &str) -> String {
-    if at.is_empty() {
-        path.to_string()
+    if at.is_empty() || path.is_empty() || path.starts_with('[') {
+        format!("{at}{path}")
     } else {
         format!("{at}.{path}")
     }
+}
+
+/// A path with a key after it, quoted where a path would read the key otherwise.
+fn join_key(at: &str, key: &str) -> String {
+    crate::paths::join_key(at, key)
 }
 
 /// A path relative to a node, which may be the node's own or start at its items, joined to the node's.
@@ -857,14 +865,14 @@ pub(crate) fn reads_of(node: Option<&Value>, store: &Store) -> Vec<String> {
         }
         // What tells variants apart is read, to know which fields there are.
         if let Some(variants) = variants_of(current, store) {
-            add(join_read(at, &variants.key), reads);
+            add(join_key(at, &variants.key), reads);
         }
         // A key that brings others is read, to know whether they are required.
         for trigger in values::map(current, "dependentRequired")
             .into_iter()
             .flat_map(Map::keys)
         {
-            add(join_read(at, trigger), reads);
+            add(join_key(at, trigger), reads);
         }
         if let Some(key) = values::string(current, "schema") {
             if !seen.iter().any(|known| known == key) {
@@ -877,7 +885,7 @@ pub(crate) fn reads_of(node: Option<&Value>, store: &Store) -> Vec<String> {
         }
         for (child, name, many) in kids(current) {
             let child_at = match (name, many) {
-                (Some(name), _) => join_read(at, name),
+                (Some(name), _) => join_key(at, name),
                 (None, Some("[]")) => format!("{at}[]"),
                 (None, Some(many)) => join_read(at, many),
                 (None, None) => at.to_string(),
@@ -1053,7 +1061,7 @@ fn inside(current: &Value, at: &str, seen: &[String], store: &Store, found: &mut
 
 fn child_path(at: &str, name: Option<&str>, many: Option<&'static str>) -> String {
     match (name, many) {
-        (Some(name), _) => join_read(at, name),
+        (Some(name), _) => join_key(at, name),
         (None, Some("[]")) => format!("{at}[]"),
         (None, Some(many)) => join_read(at, many),
         (None, None) => at.to_string(),
@@ -1079,7 +1087,7 @@ fn optionals(current: &Value, at: &str, seen: &[String], store: &Store, state: &
         if name.is_some() && holds_object_node(child, store) {
             let mut fields = Vec::new();
             own_fields(child, seen, store, &mut fields);
-            let fields: Vec<String> = fields.iter().map(|field| join_read(&path, field)).collect();
+            let fields: Vec<String> = fields.iter().map(|field| join_key(&path, field)).collect();
             let mut reads = Vec::new();
             inside(child, &path, seen, store, &mut reads);
             for read in &reads {
@@ -1182,15 +1190,15 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
         }
         // Choosing another variant takes away the fields of the one before.
         if let Some(variants) = variants_of(current, store) {
-            let by = join_read(at, &variants.key);
+            let by = join_key(at, &variants.key);
             for branch in &variants.branches {
                 for name in values::map(&branch.node, "properties")
                     .into_iter()
                     .flat_map(Map::keys)
                 {
-                    state.add(&by, &join_read(at, name));
+                    state.add(&by, &join_key(at, name));
                     if *name != variants.key {
-                        state.hides.push((by.clone(), join_read(at, name)));
+                        state.hides.push((by.clone(), join_key(at, name)));
                     }
                 }
             }
@@ -1202,7 +1210,7 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
             let mut names = Vec::new();
             names_in(brings, &mut names);
             for name in names {
-                state.add(&join_read(at, trigger), &join_read(at, &name));
+                state.add(&join_key(at, trigger), &join_key(at, &name));
             }
         }
         if let Some(key) = values::string(current, "schema") {
@@ -1216,7 +1224,7 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
         }
         for (child, name, many) in kids(current) {
             let child_at = match (name, many) {
-                (Some(name), _) => join_read(at, name),
+                (Some(name), _) => join_key(at, name),
                 (None, Some("[]")) => format!("{at}[]"),
                 (None, Some(many)) => join_read(at, many),
                 (None, None) => at.to_string(),
@@ -1289,7 +1297,7 @@ pub(crate) fn canonical_read(steps: &[Step]) -> (String, Vec<usize>) {
     let mut indexes = Vec::new();
     for step in steps {
         match step {
-            Step::Key(key) => path = join_read(&path, key),
+            Step::Key(key) => path = join_key(&path, key),
             Step::Values => path = join_read(&path, "*"),
             Step::Items => path.push_str("[]"),
             Step::Index(index) => {
@@ -1348,6 +1356,8 @@ pub(crate) fn progress_of(
     value: &Value,
     adjust: Adjust<'_>,
     store: &Store,
+    // What keywords read, so a list of choices a lookup gives is the field's choices now.
+    read: Reader<'_>,
 ) -> SchemaProgress {
     #[allow(clippy::too_many_arguments)]
     fn visit(
@@ -1358,6 +1368,7 @@ pub(crate) fn progress_of(
         hops: usize,
         adjust: Adjust<'_>,
         store: &Store,
+        read: Reader<'_>,
         result: &mut SchemaProgress,
     ) {
         let mut resolved = adjust(current, Some(value)).rules.into_value();
@@ -1384,6 +1395,7 @@ pub(crate) fn progress_of(
                 hops + 1,
                 adjust,
                 store,
+                read,
                 result,
             );
         }
@@ -1403,6 +1415,7 @@ pub(crate) fn progress_of(
                     0,
                     adjust,
                     store,
+                    read,
                     result,
                 );
             }
@@ -1421,13 +1434,23 @@ pub(crate) fn progress_of(
             {
                 continue;
             }
-            let path = join_read(at, name);
+            let path = join_key(at, name);
             result.required.push(path.clone());
             let given = object.get(name);
             let missing = match given {
                 None => true,
                 Some(Value::Array(list)) if list.is_empty() => true,
-                Some(given) => !is_choice(field, given, store),
+                Some(given) => {
+                    // The choices it has now, such as those a lookup by another field gives.
+                    let choices = field.map(|field| {
+                        if read_keywords(field).is_empty() {
+                            field.clone()
+                        } else {
+                            describe_keywords(field, read, Some(value))
+                        }
+                    });
+                    !is_choice(choices.as_ref(), given, store)
+                }
             };
             if missing {
                 result.missing.push(path);
@@ -1443,12 +1466,13 @@ pub(crate) fn progress_of(
                 if let Some(child) = object.get(name) {
                     visit(
                         field,
-                        &join_read(at, name),
+                        &join_key(at, name),
                         child,
                         &followed,
                         0,
                         adjust,
                         store,
+                        read,
                         result,
                     );
                 } else if keys.iter().any(|(key, _)| key == name)
@@ -1457,12 +1481,13 @@ pub(crate) fn progress_of(
                 {
                     visit(
                         field,
-                        &join_read(at, name),
+                        &join_key(at, name),
                         &Value::Object(Map::new()),
                         &followed,
                         0,
                         adjust,
                         store,
+                        read,
                         result,
                     );
                 }
@@ -1470,7 +1495,7 @@ pub(crate) fn progress_of(
         }
     }
     let mut result = SchemaProgress::default();
-    visit(node, "", value, &[], 0, adjust, store, &mut result);
+    visit(node, "", value, &[], 0, adjust, store, read, &mut result);
     result
 }
 

@@ -363,8 +363,12 @@ pub(crate) fn rule_of(
         };
         let empty = Value::Object(Map::new());
         let node = if current.is_object() { current } else { &empty };
+        // Which variant it is, is always asked for while there are variants, so only a change to
+        // which branches there are is about it, never one inside a branch.
         if variants::variants_of(node, store).is_some_and(|found| found.key == key) {
             at.push(Part::Name("oneOf".into()));
+            at.push(Part::AnyBranch);
+            return (at, false);
         } else if !asks(node) && branch_with(node, asks).is_some() {
             at.push(Part::Name("oneOf".into()));
             at.push(Part::AnyBranch);
@@ -396,6 +400,10 @@ pub(crate) fn asks_for(
     params: &Map<String, Value>,
 ) -> bool {
     if code != "required" {
+        return true;
+    }
+    // A change to which branches there are is about the field that tells them apart, whatever it does.
+    if rule.last() == Some(&Part::AnyBranch) {
         return true;
     }
     let path_length = values::list(operation, "path").map_or(0, Vec::len);

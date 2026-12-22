@@ -46,11 +46,7 @@ impl SchemaIssue {
 
     /// The path as a field name with dots, such as `items.0.name`.
     pub fn field(&self) -> String {
-        self.path
-            .iter()
-            .map(PathPart::to_string)
-            .collect::<Vec<_>>()
-            .join(".")
+        crate::paths::format_parts(&self.path)
     }
 }
 

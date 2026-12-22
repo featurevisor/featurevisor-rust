@@ -165,25 +165,29 @@ pub(crate) fn takes_null(node: &Value, store: &Store, depth: usize) -> bool {
     })
 }
 
+/// Whether choices are a box to tick: booleans, null aside, with one answer, such as `const: true`
+/// for accepting terms. Two answers, `true` and `false`, are a yes or no question, which no
+/// unticked box can answer.
 fn is_boolean_choice(values: Option<&[Value]>) -> bool {
     values.is_some_and(|values| {
         values.iter().any(Value::is_boolean)
             && values
                 .iter()
                 .all(|value| value.is_boolean() || value.is_null())
+            && !(values.contains(&Value::Bool(true)) && values.contains(&Value::Bool(false)))
     })
 }
 
 fn empty_fails(rules: &Value, store: &Store) -> bool {
-    match values::string(rules, "type") {
-        Some("boolean") => false,
-        Some("array") => values::number(rules, "minItems")
+    if values::string(rules, "type") == Some("array") {
+        return values::number(rules, "minItems")
             .and_then(|minimum| minimum.as_f64())
-            .is_some_and(|minimum| minimum > 0.0),
-        _ => {
-            let choices = values_of(rules, store);
-            !is_boolean_choice(choices.as_deref())
-                || !choices.unwrap_or_default().contains(&Value::Bool(false))
+            .is_some_and(|minimum| minimum > 0.0);
+    }
+    match values_of(rules, store) {
+        None => values::string(rules, "type") != Some("boolean"),
+        Some(choices) => {
+            !is_boolean_choice(Some(&choices)) || !choices.contains(&Value::Bool(false))
         }
     }
 }
@@ -308,7 +312,7 @@ fn collect_objects(
         };
         let required = values::list(current, "required");
         for (key, child) in properties {
-            let path = format!("{prefix}{key}");
+            let path = crate::paths::join_key(prefix, key);
             visit(
                 &path,
                 child,
@@ -328,7 +332,7 @@ fn collect_objects(
                     }
                     path_of.push(schema);
                 }
-                collect(&resolved, &format!("{path}."), &path_of, store, visit);
+                collect(&resolved, &path, &path_of, store, visit);
             }
         }
     }
