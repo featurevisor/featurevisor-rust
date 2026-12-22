@@ -994,6 +994,51 @@ fn a_built_datafile_names_paths_and_follows_a_kept_revision_as_javascript_does()
             case["field"]
         );
     }
+    let merged = &expected["keptRevisionMerged"];
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(merged["first"].to_string())),
+        log_level: Some(featurevisor::LogLevel::Fatal),
+        ..Default::default()
+    });
+    let handle = Schemas::new(&f).get(merged["schema"].as_str().unwrap());
+    for side in ["before", "after"] {
+        if side == "after" {
+            f.set_datafile(DatafileInput::Json(merged["merge"].to_string()), false);
+        }
+        let constraints = Value::Object(
+            handle
+                .field_constraints()
+                .iter()
+                .map(|(path, value)| (path.clone(), constraints_json(value)))
+                .collect(),
+        );
+        assert_eq!(
+            canonical(&constraints),
+            canonical(&merged[side]["constraints"]),
+            "{side}"
+        );
+        for (value, wanted) in merged["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(merged[side]["results"].as_array().unwrap())
+        {
+            let result = handle.validate(value, None);
+            let issues: Vec<Value> = result
+                .issues
+                .iter()
+                .map(|issue| serde_json::to_value(issue).unwrap())
+                .collect();
+            assert_eq!(
+                canonical(&Value::from(issues)),
+                canonical(&wanted["issues"]),
+                "{side}"
+            );
+            if !wanted["value"].is_null() {
+                assert_eq!(result.value(value), Some(&wanted["value"]), "{side}");
+            }
+        }
+    }
     for case in std::slice::from_ref(&expected["keptRevision"]) {
         let steps = case["steps"].as_array().unwrap();
         let f = create_featurevisor(FeaturevisorOptions {

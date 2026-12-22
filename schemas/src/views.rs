@@ -4,18 +4,18 @@
 use crate::derived::takes_null;
 use crate::engine::{
     child_of, condition_tree, follow_node, is_excluded, reads_outside, reference_of, required_keys,
-    sole_branch, Followed, Matcher, MAX_REFERENCE_DEPTH,
+    shared_reader, sole_branch, Followed, Matcher, MAX_REFERENCE_DEPTH,
 };
 use crate::keywords::{
     describe_keywords, inputs_of_source, is_default_read, read_keywords, Reader, READ_KEYWORDS,
 };
-use crate::mutations::{has_mutations, matching_mutations, mutated_rules};
-use crate::paths::Step;
+use crate::mutations::{has_mutations, matching_mutations, matching_read, mutated_rules};
+use crate::paths::{self, Step};
 use crate::store::Store;
 use crate::values;
 use crate::variants::{assign, variant_for, variants_of};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// A node with the mutations that matched applied, and which they were.
@@ -34,6 +34,16 @@ pub(crate) fn adjuster<'a>(
     store: &'a Store,
     matcher: Matcher<'a>,
 ) -> impl for<'n> Fn(&'n Value, Option<&Value>) -> Adjusted<'n> + 'a {
+    adjuster_over(store, matcher, None)
+}
+
+/// An adjuster for a walk of values that are shared, whose conditions read the whole of them
+/// without a copy, which every field of a form would otherwise take.
+pub(crate) fn adjuster_over<'a>(
+    store: &'a Store,
+    matcher: Matcher<'a>,
+    whole: Option<Arc<Value>>,
+) -> impl for<'n> Fn(&'n Value, Option<&Value>) -> Adjusted<'n> + 'a {
     move |node, value| {
         if !has_mutations(node) {
             return Adjusted {
@@ -41,7 +51,14 @@ pub(crate) fn adjuster<'a>(
                 id: String::new(),
             };
         }
-        let id = matching_mutations(node, value.unwrap_or(&Value::Null), matcher);
+        let value = value.unwrap_or(&Value::Null);
+        let id = match whole
+            .as_ref()
+            .filter(|whole| std::ptr::eq(value, &***whole))
+        {
+            Some(whole) => matching_read(node, &shared_reader(Arc::clone(whole)), matcher),
+            None => matching_mutations(node, value, matcher),
+        };
         match store.mutated_rules(node, &id) {
             Ok(rules) => Adjusted {
                 rules: Followed::Shared(rules),
@@ -563,8 +580,12 @@ pub(crate) fn reads_input(node: &Value, store: &Store) -> bool {
 }
 
 /// A copy of values with a value at a path, so the fields around it read as they will. `[]` and
-/// `*` name no one place. None for a row too far past the end of its list, where nothing is placed.
+/// `*` name no one place. None for a row too far past the end of its list, or a path longer than a
+/// form can have, where nothing is placed.
 pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Option<Value> {
+    if steps.len() > paths::MAX_PATH_STEPS {
+        return None;
+    }
     let Some((step, rest)) = steps.split_first() else {
         return Some(value);
     };
@@ -597,6 +618,27 @@ pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Opt
         }
         _ => Some(values.cloned().unwrap_or(Value::Null)),
     }
+}
+
+/// The values with a value at a path, shared as they are where they hold it already. None where
+/// `place` places nothing.
+pub(crate) fn placed(values: &Arc<Value>, steps: &[Step], value: &Value) -> Option<Arc<Value>> {
+    if steps.len() > paths::MAX_PATH_STEPS {
+        return None;
+    }
+    if value_at(values, steps) == Some(value) {
+        return Some(Arc::clone(values));
+    }
+    place(Some(values), steps, value.clone()).map(Arc::new)
+}
+
+/// The value at a path of keys and indexes, or none where it names no one place or nothing is there.
+pub(crate) fn value_at<'v>(values: &'v Value, steps: &[Step]) -> Option<&'v Value> {
+    steps.iter().try_fold(values, |at, step| match step {
+        Step::Key(key) => at.as_object()?.get(key),
+        Step::Index(index) => at.as_array()?.get(*index),
+        _ => None,
+    })
 }
 
 /// Calls back with the input paths conditions read, in input and valueFrom, through every group.
@@ -922,8 +964,24 @@ fn names_in(value: &Value, into: &mut Vec<String>) {
 
 /// What `dependents_of` gathers: what each field read changes, the entries that report, and the
 /// fields whose exclusion another decides.
+/// Names once each, in the order first added.
+#[derive(Clone, Default)]
+struct OrderedSet {
+    list: Vec<String>,
+    held: HashSet<String>,
+}
+
+impl OrderedSet {
+    fn add(&mut self, name: &str) {
+        if !self.held.contains(name) {
+            self.held.insert(name.to_string());
+            self.list.push(name.to_string());
+        }
+    }
+}
+
 struct Dependents {
-    index: BTreeMap<String, Vec<String>>,
+    index: BTreeMap<String, OrderedSet>,
     entries: Vec<(Vec<String>, String)>,
     hides: Vec<(String, String)>,
     /// The places whose `required` a mutation writes, and those it writes whole, which can change
@@ -936,14 +994,11 @@ impl Dependents {
         if target.is_empty() || target == read {
             return;
         }
-        let list = self.index.entry(read.to_string()).or_default();
-        if !list.iter().any(|known| known == target) {
-            list.push(target.to_string());
-        }
+        self.index.entry(read.to_string()).or_default().add(target);
     }
 
     fn size(&self) -> usize {
-        self.index.values().map(Vec::len).sum()
+        self.index.values().map(|set| set.list.len()).sum()
     }
 }
 
@@ -1012,7 +1067,7 @@ fn holds_object_node(field: &Value, store: &Store) -> bool {
 }
 
 /// The names of the fields an object node holds, through references and branches.
-fn own_fields(current: &Value, seen: &[String], store: &Store, found: &mut Vec<String>) {
+fn own_fields(current: &Value, seen: &[String], store: &Store, found: &mut OrderedSet) {
     if !current.is_object() {
         return;
     }
@@ -1030,9 +1085,7 @@ fn own_fields(current: &Value, seen: &[String], store: &Store, found: &mut Vec<S
         .into_iter()
         .flat_map(Map::keys)
     {
-        if !found.contains(name) {
-            found.push(name.clone());
-        }
+        found.add(name);
     }
     for branch in values::list(current, "oneOf").into_iter().flatten() {
         own_fields(branch, seen, store, found);
@@ -1040,7 +1093,7 @@ fn own_fields(current: &Value, seen: &[String], store: &Store, found: &mut Vec<S
 }
 
 /// The paths of everything inside a node, at every depth.
-fn inside(current: &Value, at: &str, seen: &[String], store: &Store, found: &mut Vec<String>) {
+fn inside(current: &Value, at: &str, seen: &[String], store: &Store, found: &mut OrderedSet) {
     if !current.is_object() {
         return;
     }
@@ -1056,8 +1109,8 @@ fn inside(current: &Value, at: &str, seen: &[String], store: &Store, found: &mut
     }
     for (child, name, many) in kids(current) {
         let path = child_path(at, name, many);
-        if (name.is_some() || many.is_some()) && !found.contains(&path) {
-            found.push(path.clone());
+        if name.is_some() || many.is_some() {
+            found.add(&path);
         }
         inside(child, &path, seen, store, found);
     }
@@ -1097,12 +1150,16 @@ fn optionals(current: &Value, at: &str, seen: &[String], store: &Store, state: &
                 && !takes_null(child, store, 0)
         });
         if name.is_some() && !always && holds_object_node(child, store) {
-            let mut fields = Vec::new();
+            let mut fields = OrderedSet::default();
             own_fields(child, seen, store, &mut fields);
-            let fields: Vec<String> = fields.iter().map(|field| join_key(&path, field)).collect();
-            let mut reads = Vec::new();
+            let fields: Vec<String> = fields
+                .list
+                .iter()
+                .map(|field| join_key(&path, field))
+                .collect();
+            let mut reads = OrderedSet::default();
             inside(child, &path, seen, store, &mut reads);
-            for read in &reads {
+            for read in &reads.list {
                 for field in &fields {
                     state.add(read, field);
                 }
@@ -1268,7 +1325,7 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
     let shaped: Vec<(String, Vec<String>)> = state
         .index
         .iter()
-        .map(|(read, fields)| (read.clone(), fields.clone()))
+        .map(|(read, fields)| (read.clone(), fields.list.clone()))
         .collect();
     for (reads, target) in std::mem::take(&mut state.entries) {
         for read in &reads {
@@ -1290,7 +1347,7 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
             let snapshot: Vec<(String, Vec<String>)> = state
                 .index
                 .iter()
-                .map(|(read, fields)| (read.clone(), fields.clone()))
+                .map(|(read, fields)| (read.clone(), fields.list.clone()))
                 .collect();
             for (read, fields) in snapshot {
                 if read == *field
@@ -1304,7 +1361,11 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
             }
         }
     }
-    state.index
+    state
+        .index
+        .into_iter()
+        .map(|(read, fields)| (read, fields.list))
+        .collect()
 }
 
 /// A path as `reads_of` writes it, with `[]` for every index, and the indexes it held in order.

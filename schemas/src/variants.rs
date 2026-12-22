@@ -29,6 +29,25 @@ fn constant_at(branch: &Value, key: &str, store: &Store) -> Option<Value> {
     (!constant.is_null() && !constant.is_array() && !constant.is_object()).then_some(constant)
 }
 
+/// Whether the same field tells the same branches apart by the same constants.
+pub(crate) fn same_variants(first: &Option<Variants>, second: &Option<Variants>) -> bool {
+    match (first, second) {
+        (Some(first), Some(second)) => {
+            first.key == second.key
+                && first.branches.len() == second.branches.len()
+                && first
+                    .branches
+                    .iter()
+                    .zip(&second.branches)
+                    .all(|(one, other)| {
+                        one.node == other.node && values::same(&one.value, &other.value)
+                    })
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The variants a node has, or none for one that has none.
 /// Where the node of variants no value has chosen yet says so, which takes any key only until one is chosen.
 pub(crate) const UNCHOSEN: &str = "\u{0}unchosen";

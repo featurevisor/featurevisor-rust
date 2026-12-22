@@ -22,7 +22,7 @@ pub struct SchemaChecked {
     pub issues: Vec<serde_json::Value>,
     /// The constraints a form reads at each field a spec expects some for, as an object with
     /// the names a spec uses: `required`, `minLength`, `maxLength`, `min`, `max`, `step`, `multiple`,
-    /// `minItems` and `maxItems`.
+    /// `minItems` and `maxItems`, or null for a path that names no field.
     pub constraints: Vec<serde_json::Value>,
     /// The fields the view of the value leaves out, each a path of keys and row indexes.
     pub excluded: Vec<serde_json::Value>,

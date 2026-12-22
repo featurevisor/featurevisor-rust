@@ -232,6 +232,38 @@ pub(crate) fn message_path(field: &str) -> Vec<String> {
         .collect()
 }
 
+/// The most steps a field's path or a form's name can have, so what a request names costs no more.
+pub(crate) const MAX_PATH_STEPS: usize = 256;
+
+/// Paths by their parts, so whether any sits at or inside one is asked without looking at each.
+#[derive(Default)]
+pub(crate) struct PathTree {
+    found: bool,
+    inside: std::collections::HashMap<PathPart, PathTree>,
+}
+
+impl PathTree {
+    pub(crate) fn add(&mut self, path: &[PathPart]) {
+        let mut at = self;
+        for part in path {
+            at = at.inside.entry(part.clone()).or_default();
+        }
+        at.found = true;
+    }
+
+    /// Whether a path added sits at or inside this one.
+    pub(crate) fn reaches(&self, path: &[PathPart]) -> bool {
+        let mut at = self;
+        for part in path {
+            let Some(next) = at.inside.get(part) else {
+                return false;
+            };
+            at = next;
+        }
+        at.found || !at.inside.is_empty()
+    }
+}
+
 pub(crate) fn is_at_or_inside(inner: &[PathPart], outer: &[PathPart]) -> bool {
     inner.len() >= outer.len() && inner.iter().zip(outer).all(|(inner, outer)| inner == outer)
 }

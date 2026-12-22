@@ -305,6 +305,7 @@ pub trait FeaturevisorModule: Send + Sync {
 /// API exposed to a module during setup. A module may keep a clone for its own use.
 #[derive(Clone)]
 pub struct ModuleApi {
+    pub(crate) get_generation: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) get_revision: Arc<dyn Fn() -> String + Send + Sync>,
     pub(crate) on_diagnostic: Arc<dyn Fn(DiagnosticHandler, LogLevel) -> Unsubscribe + Send + Sync>,
     pub(crate) report_diagnostic: Arc<dyn Fn(Diagnostic) + Send + Sync>,
@@ -334,6 +335,14 @@ impl ModuleApi {
             other => other,
         };
         crate::supported::find_unsupported(conditions, Some(readers))
+    }
+
+    /// A count that moves on every change to what evaluations read: the datafile, the context,
+    /// sticky values and modules. It moves before any listener hears of the change, so what a
+    /// package keeps under it is never older than what a listener sees. Read it before working
+    /// out what is kept, never after.
+    pub fn get_generation(&self) -> u64 {
+        (self.get_generation)()
     }
 
     /// Returns the current datafile revision.

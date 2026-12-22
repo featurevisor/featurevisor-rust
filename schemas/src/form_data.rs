@@ -28,9 +28,6 @@ fn number_text() -> &'static Regex {
     })
 }
 
-/// The most steps a name can have, past which it names no field.
-const MAX_STEPS: usize = 256;
-
 /// The one kind every listed value has, so `enum: [1, 2]` reads as a number, or none.
 fn listed_type(listed: &[Value]) -> Option<&'static str> {
     let kinds: Vec<&'static str> = listed
@@ -341,10 +338,10 @@ fn rules_for(node: &Value, value: &Value, store: &Store, adjust: Adjust<'_>) -> 
 }
 
 /// Keeps the row of objects an empty input sits in, so a row whose inputs were all empty is still posted.
-fn keep_row(
+fn keep_row<'f>(
     root: &mut Slot,
     steps: &[Step],
-    find: &dyn Fn(&[Step]) -> Option<Location>,
+    find: &dyn Fn(&[Step]) -> Option<Location<'f>>,
     store: &Store,
 ) {
     for end in (0..steps.len()).rev() {
@@ -463,32 +460,30 @@ fn settle(
 /// the variant the value chooses. A list's rows come in index order, numbered from 0, and every row
 /// posted stays: a row whose inputs were all empty is an empty object, and an empty text named by
 /// its index in a list of values is an empty string. No name may reach an object's prototype.
-pub(crate) fn read_form_data(
+pub(crate) fn read_form_data<'f>(
     node: &Value,
     entries: &[(String, String)],
     store: &Store,
-    form: &FormWalk<'_>,
+    form: &'f FormWalk<'f>,
 ) -> FormReading {
     let mut result = Slot::Object(BTreeMap::new());
     let walk = Walk {
-        value: form.value.clone(),
+        value: form.value.as_ref(),
         start: 0,
         adjust: form.adjust,
         open: false,
     };
-    let find = |steps: &[Step]| -> Option<Location> {
-        let mut found = locate(
-            store,
-            node,
-            &placed_steps(steps, form.rows.as_ref()),
-            None,
-            Some(&walk),
-        )?;
+    let find = |steps: &[Step]| -> Option<Location<'f>> {
+        let steps = placed_steps(steps, form.rows.as_ref());
+        let mut found = locate(store, node, &steps, None, Some(&walk))?;
         // A node as a form reads its text: with what its keywords read answered, such as a list of choices.
         if let Some(read) = form.read {
             if !crate::keywords::read_keywords(&found.node).is_empty() {
-                found.node =
-                    crate::keywords::describe_keywords(&found.node, read, found.around.as_ref());
+                let around = found
+                    .around
+                    .zip(form.value.as_ref())
+                    .and_then(|(end, value)| crate::views::value_at(value, &steps[..end]));
+                found.node = crate::keywords::describe_keywords(&found.node, read, around);
             }
         }
         Some(found)
@@ -498,7 +493,7 @@ pub(crate) fn read_form_data(
         // No form is as deep as this, and a name is a request's to make as long as it likes. No
         // name may reach an object's prototype.
         if steps.is_empty()
-            || steps.len() > MAX_STEPS
+            || steps.len() > paths::MAX_PATH_STEPS
             || steps
                 .iter()
                 .any(|step| matches!(step, Step::Key(key) if UNSAFE_KEYS.contains(&key.as_str())))

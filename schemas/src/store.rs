@@ -17,7 +17,7 @@ use featurevisor::{
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// How many things the store remembers reporting, before it starts again.
@@ -52,7 +52,16 @@ impl FeaturevisorModule for SchemasModule {
 /// Rules with mutations applied, by the node's address and the ids, with the node they were made from.
 type Mutated = HashMap<(usize, String), (Value, Result<Arc<Value>, String>)>;
 
-/// A datafile's facts about schemas, by what they are and the schema's key, and which datafile it was.
+/// The schemas facts were worked out from, numbered anew when any of them differs.
+#[derive(Default)]
+struct Edition {
+    /// The SDK's count they were last compared at.
+    seen: u64,
+    entries: Vec<(String, Option<Arc<Value>>)>,
+    number: u64,
+}
+
+/// Facts about schemas, by what they are and the schema's key, and the edition they are of.
 type Facts = (u64, HashMap<&'static str, HashMap<String, bool>>);
 
 /// What a validation asks of a schema before it starts.
@@ -82,7 +91,8 @@ pub(crate) struct Store {
     pub(crate) api: ModuleApi,
     remove: Mutex<Option<Unsubscribe>>,
     compiled: Mutex<HashMap<String, Compiled>>,
-    /// What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
+    /// What a schema's rules say of it, worked out once per edition, by what it is and the schema's key.
+    edition: RwLock<Edition>,
     facts: RwLock<Facts>,
     shapes: RwLock<(u64, HashMap<String, Shape>)>,
     /// A node's rules with the mutations an id names applied, kept by the node's address and the id
@@ -95,10 +105,6 @@ pub(crate) struct Store {
     reported: Mutex<(u64, HashSet<String>)>,
     /// The version each schema last made, by its key: what it was made from and what it made.
     versions: Mutex<HashMap<String, (String, String)>>,
-    /// How often the instance's context or sticky values changed, counted from the first view on.
-    context_changes: Arc<AtomicU64>,
-    watching: Mutex<Vec<Unsubscribe>>,
-    closed: AtomicBool,
 }
 
 impl Store {
@@ -134,6 +140,7 @@ impl Store {
             api,
             remove: Mutex::new(Some(remove)),
             compiled: Mutex::new(HashMap::new()),
+            edition: RwLock::default(),
             facts: RwLock::new((0, HashMap::new())),
             shapes: RwLock::new((0, HashMap::new())),
             mutated: Mutex::new(HashMap::new()),
@@ -141,23 +148,10 @@ impl Store {
             datafile_watch: Mutex::new(Some(datafile_watch)),
             reported: Mutex::new((0, HashSet::new())),
             versions: Mutex::new(HashMap::new()),
-            context_changes: Arc::new(AtomicU64::new(0)),
-            watching: Mutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let watching: Vec<Unsubscribe> = self
-            .watching
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .drain(..)
-            .collect();
-        for stop in watching {
-            stop();
-        }
         if let Some(stop) = self
             .datafile_watch
             .lock()
@@ -176,30 +170,58 @@ impl Store {
         }
     }
 
-    /// A number that changes when the instance's context or sticky values do, which a view's
-    /// conditions read. It listens from the first call on, so an instance without a view never
-    /// makes the SDK work out what changed.
-    pub(crate) fn context_version(&self) -> u64 {
-        let mut watching = self
-            .watching
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if watching.is_empty() && !self.closed.load(Ordering::SeqCst) {
-            for event in [
-                EventName::ContextSet,
-                EventName::StickyFeaturesSet,
-                EventName::StickyVariablesSet,
-            ] {
-                let changes = Arc::clone(&self.context_changes);
-                watching.push(self.f.on(
-                    event,
-                    Arc::new(move |_| {
-                        changes.fetch_add(1, Ordering::SeqCst);
-                    }),
-                ));
+    /// The SDK's count of what evaluations read: the datafile, the context, sticky values and
+    /// modules. It moves before any listener hears of a change, so what is kept under it is never
+    /// older than what a listener sees. Read it before what is kept, never after.
+    pub(crate) fn changes(&self) -> u64 {
+        self.api.get_generation()
+    }
+
+    /// A number that changes when any schema does, whatever revision the datafile keeps, so what
+    /// rests on the schemas is kept while only the context or sticky values change. Read it before
+    /// what is kept, never after.
+    pub(crate) fn edition(&self) -> u64 {
+        let changes = self.changes();
+        {
+            let edition = self
+                .edition
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if edition.seen == changes {
+                return edition.number;
             }
         }
-        self.context_changes.load(Ordering::SeqCst)
+        // Read outside the lock, after the count, so they are never older than it says.
+        let entries: Vec<(String, Option<Arc<Value>>)> = self
+            .keys()
+            .into_iter()
+            .map(|key| {
+                let entry = self.entry(&key);
+                (key, entry)
+            })
+            .collect();
+        let mut edition = self
+            .edition
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        // Another thread may have compared at a later count, whose schemas these must not replace.
+        if edition.seen < changes {
+            let same = edition.entries.len() == entries.len()
+                && edition.entries.iter().zip(&entries).all(|(old, new)| {
+                    old.0 == new.0
+                        && match (&old.1, &new.1) {
+                            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                });
+            if !same {
+                edition.number += 1;
+                edition.entries = entries;
+            }
+            edition.seen = changes;
+        }
+        edition.number
     }
 
     pub(crate) fn entry(&self, key: &str) -> Option<Arc<Value>> {
@@ -212,20 +234,15 @@ impl Store {
         self.api.get_entry_keys(SECTION)
     }
 
-    /// Counts a change before anyone is told of it, so what is worked out from the counts is current.
+    /// Counts a datafile, for what is reported once for each.
     pub(crate) fn touch(&self, event: &EventName) {
-        match event {
-            EventName::DatafileSet => {
-                self.generation.fetch_add(1, Ordering::SeqCst);
-            }
-            _ => {
-                self.context_changes.fetch_add(1, Ordering::SeqCst);
-            }
+        if matches!(event, EventName::DatafileSet) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    /// How many datafiles the instance has taken, which what a handle keeps is good for.
-    pub(crate) fn generation(&self) -> u64 {
+    /// How many datafiles the instance has taken.
+    fn datafiles(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
@@ -255,16 +272,16 @@ impl Store {
         self.shape(key).always_changes
     }
 
-    /// What every validation asks of a schema, worked out once for the datafile and kept until it
-    /// changes, so asking costs one shared lock and one lookup.
+    /// What every validation asks of a schema, worked out once and kept until a schema changes,
+    /// so asking costs one shared lock and one lookup.
     pub(crate) fn shape(&self, key: &str) -> Shape {
-        let generation = self.generation.load(Ordering::SeqCst);
+        let current = self.edition();
         {
             let shapes = self
                 .shapes
                 .read()
                 .unwrap_or_else(|error| error.into_inner());
-            if shapes.0 == generation {
+            if shapes.0 == current {
                 if let Some(found) = shapes.1.get(key) {
                     return *found;
                 }
@@ -285,8 +302,8 @@ impl Store {
             .shapes
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        if shapes.0 != generation {
-            *shapes = (generation, HashMap::new());
+        if shapes.0 != current {
+            *shapes = (current, HashMap::new());
         }
         shapes.1.insert(key.to_string(), found);
         found
@@ -327,7 +344,7 @@ impl Store {
         hash: &str,
         context: Option<&Context>,
     ) -> String {
-        let mut stamp = format!("{hash} {} {}", self.context_version(), self.generation());
+        let mut stamp = format!("{hash} {}", self.changes());
         if let Some(context) = context {
             let mut sorted: Vec<(&String, &featurevisor::AttributeValue)> =
                 context.iter().collect();
@@ -496,7 +513,7 @@ impl Store {
         evaluation
     }
 
-    /// A fact about a schema's rules, worked out once for the datafile and kept until it changes.
+    /// A fact about a schema's rules, worked out once and kept until a schema changes.
     /// Read from many threads at once, so a lookup takes no more than a shared lock.
     pub(crate) fn fact(
         &self,
@@ -504,10 +521,10 @@ impl Store {
         key: &str,
         work: impl FnOnce(&Value) -> bool,
     ) -> bool {
-        let generation = self.generation.load(Ordering::SeqCst);
+        let current = self.edition();
         {
             let facts = self.facts.read().unwrap_or_else(|error| error.into_inner());
-            if facts.0 == generation {
+            if facts.0 == current {
                 if let Some(found) = facts.1.get(name).and_then(|by_key| by_key.get(key)) {
                     return *found;
                 }
@@ -521,8 +538,8 @@ impl Store {
             .facts
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        if facts.0 != generation {
-            *facts = (generation, HashMap::new());
+        if facts.0 != current {
+            *facts = (current, HashMap::new());
         }
         facts
             .1
@@ -534,7 +551,7 @@ impl Store {
 
     /// Whether this is the first time of an id for the current datafile revision.
     fn once(&self, id: String) -> bool {
-        let revision = self.generation();
+        let revision = self.datafiles();
         let mut reported = self
             .reported
             .lock()
@@ -736,18 +753,19 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Where a path leads in a schema.
-pub(crate) struct Location {
+pub(crate) struct Location<'w> {
     pub node: Value,
     pub mpath: Vec<String>,
     pub scopes: Vec<Scope>,
     /// The field's value in a view's values.
-    pub value: Option<Value>,
+    pub value: Option<&'w Value>,
     /// Whether the object the field sits in requires it, after that object's mutations in a view.
     pub required: bool,
     /// The key beside the field, in a view's values, that brings it along through `dependentRequired`.
     pub dependent_on: Option<String>,
-    /// The object the field sits in, in a view's values.
-    pub around: Option<Value>,
+    /// Where the object the field sits in ends among the steps, in a view's values, so it is
+    /// found there rather than copied.
+    pub around: Option<usize>,
     /// Whether the field, or one it sits in, is excluded.
     pub excluded: bool,
     /// Whether an object the field sits in is read only, which makes the field read only too.
@@ -758,7 +776,7 @@ pub(crate) struct Location {
 
 /// How a view walks: its values, from which step they apply, and what applies a node's matching mutations.
 pub(crate) struct Walk<'a> {
-    pub value: Option<Value>,
+    pub value: Option<&'a Value>,
     pub start: usize,
     pub adjust: Adjust<'a>,
     /// Whether it has no values, and only applies the mutations that always do.
@@ -800,18 +818,18 @@ fn adjust_node<'r>(
 /// open object allows. It stops at oneOf, and gives None for a path the schema does not describe.
 /// In a view, each node on the way, and each schema it references, has its matching mutations
 /// applied for the value there. What it walks is borrowed, and only the field it finds is copied.
-pub(crate) fn locate<'r>(
+pub(crate) fn locate<'r, 'w>(
     store: &Store,
     root: &'r Value,
     steps: &[Step],
     start: Option<(&[String], &[Scope])>,
-    walk: Option<&Walk>,
-) -> Option<Location> {
+    walk: Option<&Walk<'w>>,
+) -> Option<Location<'w>> {
     let mut node: Followed<'r> = Followed::Own(root);
-    let mut value: Option<&Value> = walk.and_then(|walk| walk.value.as_ref());
+    let mut value: Option<&'w Value> = walk.and_then(|walk| walk.value);
     let mut required = false;
     let mut dependent_on: Option<String> = None;
-    let mut around: Option<&Value> = None;
+    let mut around: Option<usize> = None;
     let mut excluded = false;
     let mut read_only = false;
     let mut open = walk.map_or(true, |walk| walk.open);
@@ -935,7 +953,7 @@ pub(crate) fn locate<'r>(
                     return None;
                 }
                 if in_view {
-                    around = value;
+                    around = value.map(|_| index);
                     value = value.and_then(|value| values::child(value, name));
                 }
             }
@@ -952,7 +970,7 @@ pub(crate) fn locate<'r>(
                 // * names no one value.
                 open = true;
                 if in_view {
-                    around = value;
+                    around = value.map(|_| index);
                     value = None;
                 }
             }
@@ -983,10 +1001,10 @@ pub(crate) fn locate<'r>(
         node: (*node).clone(),
         mpath,
         scopes,
-        value: value.cloned(),
+        value,
         required,
         dependent_on,
-        around: around.cloned(),
+        around,
         excluded,
         read_only,
         open,

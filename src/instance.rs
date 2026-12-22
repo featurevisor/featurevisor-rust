@@ -111,7 +111,8 @@ struct Inner {
     callbacks: Option<Callbacks>,
     closed: bool,
     next_module_id: u64,
-    state_generation: u64,
+    /// Shared with module APIs, which read it without the lock.
+    state_generation: Arc<AtomicU64>,
 }
 
 impl Inner {
@@ -223,7 +224,7 @@ pub fn create_featurevisor(options: FeaturevisorOptions) -> Featurevisor {
             callbacks: None,
             closed: false,
             next_module_id: 1,
-            state_generation: 0,
+            state_generation: Arc::default(),
         })),
         next_subscription_id: Arc::new(AtomicU64::new(1)),
     };
@@ -281,7 +282,7 @@ impl Featurevisor {
             }
         };
         LiveState {
-            generation: inner.state_generation,
+            generation: inner.state_generation.load(Ordering::SeqCst),
             stored_context: inner.context.clone(),
             sticky_features: Arc::clone(&inner.sticky_features),
             sticky_variables: Arc::clone(&inner.sticky_variables),
@@ -352,7 +353,15 @@ impl Featurevisor {
         let instance_for_evaluate = self.downgrade();
         let module_name = name.clone();
         let conditions_module_name = name.clone();
+        let generation = Arc::clone(
+            &self
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .state_generation,
+        );
         ModuleApi {
+            get_generation: Arc::new(move || generation.load(Ordering::SeqCst)),
             evaluate: Arc::new(move |request, body, strict| {
                 match instance_for_evaluate.upgrade() {
                     Some(instance) => instance.evaluate_package(request, body, strict),
@@ -898,7 +907,7 @@ impl Featurevisor {
             };
             inner.sections = sections;
             inner.datafile = Arc::new(next);
-            inner.state_generation += 1;
+            inner.state_generation.fetch_add(1, Ordering::SeqCst);
             // An observer that panicked is reported again for the next revision.
             inner.failed_observers.clear();
             // Old evaluations retain their own cache and immutable snapshot.
@@ -1078,7 +1087,7 @@ impl Featurevisor {
             } else {
                 inner.context.extend(context);
             }
-            inner.state_generation += 1;
+            inner.state_generation.fetch_add(1, Ordering::SeqCst);
             (inner.context.clone(), keys, inner.emitter.clone())
         };
         let keys_value = JsonValue::Array(keys.iter().cloned().map(JsonValue::String).collect());
@@ -1135,7 +1144,7 @@ impl Featurevisor {
             } else {
                 Arc::make_mut(&mut inner.sticky_features).extend(sticky);
             }
-            inner.state_generation += 1;
+            inner.state_generation.fetch_add(1, Ordering::SeqCst);
             for key in inner.sticky_features.keys() {
                 if !features.contains(key) {
                     features.push(key.clone());
@@ -1177,7 +1186,7 @@ impl Featurevisor {
             } else {
                 Arc::make_mut(&mut inner.sticky_variables).extend(sticky);
             }
-            inner.state_generation += 1;
+            inner.state_generation.fetch_add(1, Ordering::SeqCst);
             for key in inner.sticky_variables.keys() {
                 if !variables.contains(key) {
                     variables.push(key.clone());
@@ -1269,7 +1278,7 @@ impl Featurevisor {
             if module.takes_part_in_evaluations() {
                 Arc::make_mut(&mut inner.module_snapshot).push(Arc::clone(&module));
             }
-            inner.state_generation += 1;
+            inner.state_generation.fetch_add(1, Ordering::SeqCst);
         }
         let instance = self.downgrade();
         let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1300,7 +1309,7 @@ impl Featurevisor {
             let record = inner.modules.remove(index);
             Arc::make_mut(&mut inner.module_snapshot)
                 .retain(|module| !Arc::ptr_eq(module, &record.module));
-            inner.state_generation += 1;
+            inner.state_generation.fetch_add(1, Ordering::SeqCst);
             Some((record.module, record.name))
         });
         self.clear_module_subscriptions(id);
@@ -1345,7 +1354,7 @@ impl Featurevisor {
                             .map(|record| Arc::clone(&record.module))
                             .collect(),
                     );
-                    inner.state_generation += 1;
+                    inner.state_generation.fetch_add(1, Ordering::SeqCst);
                 }
                 removed
             })
@@ -1797,7 +1806,7 @@ impl Featurevisor {
             inner.closed = true;
             inner.module_snapshot = Arc::new(Vec::new());
             inner.dependency_index = None;
-            inner.state_generation += 1;
+            inner.state_generation.fetch_add(1, Ordering::SeqCst);
             inner.condition_cache = Arc::new(ConditionCache::default());
             inner.regex_cache = Arc::new(RwLock::new(HashMap::new()));
             inner.data = None;
@@ -2508,6 +2517,9 @@ fn serialized_variable_dependencies(variable: &GlobalVariable) -> EntityDependen
 
 #[cfg(test)]
 mod tests {
+    const EMPTY: &str =
+        r#"{"schemaVersion":"2","revision":"2","segments":{},"features":{},"variables":{}}"#;
+
     use super::*;
 
     #[test]
@@ -3000,6 +3012,48 @@ mod tests {
         fn setup(&self, api: &ModuleApi) {
             *self.0.lock().unwrap() = Some(api.on_diagnostic(Arc::new(|_| {}), None));
         }
+    }
+
+    #[test]
+    fn the_module_api_counts_every_change_before_a_listener_hears_of_it() {
+        let f = create_featurevisor(FeaturevisorOptions::default());
+        let api = Arc::new(f.module_api(100, None));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        for event in [
+            EventName::DatafileSet,
+            EventName::ContextSet,
+            EventName::StickyFeaturesSet,
+            EventName::StickyVariablesSet,
+        ] {
+            let (api, heard) = (Arc::clone(&api), Arc::clone(&heard));
+            let _ = f.on(
+                event,
+                Arc::new(move |_| heard.lock().unwrap().push(api.get_generation())),
+            );
+        }
+        let mut before = api.get_generation();
+        let changes: [&dyn Fn(); 4] = [
+            &|| {
+                f.set_datafile(DatafileInput::Json(EMPTY.into()), false);
+            },
+            &|| f.set_context(Context::new(), false),
+            &|| f.set_sticky_features(Default::default(), false),
+            &|| f.set_sticky_variables(Default::default(), false),
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            change();
+            let after = api.get_generation();
+            assert!(after > before);
+            assert_eq!(heard.lock().unwrap()[index], after);
+            before = after;
+        }
+        struct Idle;
+        impl crate::FeaturevisorModule for Idle {}
+        let remove = f.add_module(Arc::new(Idle)).unwrap();
+        assert!(api.get_generation() > before);
+        before = api.get_generation();
+        remove();
+        assert!(api.get_generation() > before);
     }
 
     #[test]

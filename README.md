@@ -1181,7 +1181,7 @@ A schema that cannot be applied fails the value instead of letting it through, w
 
 Each but the last fails the value closed. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit.
 
-What a request can make validation do is bounded. A form name has at most 256 steps, and a row is placed at most 1,024 past the end of its list, where a field further out is judged alone. References nest at most 128 deep, so a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed. A handle keeps at most 1,024 field handles, and a schema reports at most 1,024 missing keys, then starts again.
+What a request can make validation do is bounded. A form name has at most 256 steps, and a row is placed at most 1,024 past the end of its list, where a field further out is judged alone. A field's path has at most 256 steps too. References nest at most 128 deep, so a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed. A `oneOf` branch judges a value once in a validation, and a schema keeps at most 256 combinations of its mutations. A handle keeps at most 1,024 field handles, and a schema reports at most 1,024 missing keys, then starts again. A value `serde_json` parses is at most 128 levels deep, which a thread with 256 KB of stack or more holds. A value built in code has no such bound, and copying one that is thousands of levels deep can overflow the stack and abort the process, so bound its depth where a request shapes it.
 
 ## Close
 

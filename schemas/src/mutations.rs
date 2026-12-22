@@ -5,6 +5,7 @@ use crate::paths::PathPart;
 use crate::store::Store;
 use crate::values;
 use crate::variants;
+use featurevisor::ConditionReader;
 use featurevisor::{apply_variable_operations, VariableMutationOperation, VariableValue};
 use serde_json::{json, Map, Value};
 
@@ -23,7 +24,15 @@ pub(crate) fn has_mutations(node: &Value) -> bool {
 /// Which of a node's mutations match the value at it, as an id such as "0,2,". `input` reads the
 /// value at this node, so a mutation in `address` reads the address's own fields.
 pub(crate) fn matching_mutations(node: &Value, value: &Value, matcher: Matcher<'_>) -> String {
-    let reader = engine::input_reader(value);
+    matching_read(node, &engine::input_reader(value), matcher)
+}
+
+/// As `matching_mutations`, with the value's reader made already.
+pub(crate) fn matching_read(
+    node: &Value,
+    reader: &ConditionReader,
+    matcher: Matcher<'_>,
+) -> String {
     let mut id = String::new();
     for (index, mutation) in values::list(node, "mutations")
         .into_iter()
@@ -31,7 +40,7 @@ pub(crate) fn matching_mutations(node: &Value, value: &Value, matcher: Matcher<'
         .enumerate()
     {
         let conditions = values::child(mutation, "conditions").unwrap_or(&Value::Null);
-        if matcher(conditions, &reader) {
+        if matcher(conditions, reader) {
             id.push_str(&format!("{index},"));
         }
     }

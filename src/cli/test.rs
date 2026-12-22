@@ -1635,6 +1635,13 @@ fn constraint_lines(expected: &[JsonValue], found: &[JsonValue]) -> Vec<String> 
         let Some(entry) = entry.as_object() else {
             continue;
         };
+        if found.get(index).is_some_and(JsonValue::is_null) {
+            lines.push(format!(
+                "       {} names no field",
+                entry.get("path").unwrap_or(&JsonValue::Null)
+            ));
+            continue;
+        }
         let actual = found.get(index).and_then(JsonValue::as_object);
         let mut members: Vec<&str> = CONSTRAINT_MEMBERS.to_vec();
         members.extend(
@@ -2462,6 +2469,16 @@ pub fn run(options: TestOptions) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_constraint_path_that_names_no_field_fails() {
+        let expected = [json!({"path":["nmae"]})];
+        assert_eq!(
+            super::constraint_lines(&expected, &[serde_json::Value::Null]),
+            [r#"       ["nmae"] names no field"#]
+        );
+        assert!(super::constraint_lines(&expected, &[json!({})]).is_empty());
+    }
+
     use super::{
         authored_check_base, authored_test_key, check_report_errors, compile_pattern,
         format_case_label, format_coverage_selection, format_human_path, humanise_child_message,
