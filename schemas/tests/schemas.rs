@@ -1248,3 +1248,77 @@ fn a_key_a_path_would_read_otherwise_is_written_quoted() {
         "member.joined"
     );
 }
+
+fn contacts() -> featurevisor_schemas::SchemaHandle {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"contacts":{"hash":"c1","type":"object","properties":{
+              "summary":{"type":"string"},
+              "lines":{"type":"array","items":{"type":"object","properties":{"qty":{"type":"number"}}}},
+              "invites":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"email":{"type":"string"}}}},
+              "emergencyContacts":{"type":"array","items":{"type":"object","properties":{"primary":{"type":"boolean"}}}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    Schemas::new(&f).get_with(
+        "contacts",
+        HandleOptions::new()
+            .refine(
+                Refinement::new("uniqueEmail", "invites[].email", |_, _| Ok(true))
+                    .reads(["invites[].email"]),
+            )
+            .refine(Refinement::new("total", "summary", |_, _| Ok(true)).reads(["lines"]))
+            .refine(
+                Refinement::new("onePrimary", "emergencyContacts", |value, _| {
+                    Ok(value.as_array().map_or(0, |rows| {
+                        rows.iter().filter(|row| row["primary"] == true).count()
+                    }) == 1)
+                })
+                .reads(["emergencyContacts[].primary"]),
+            )
+            .refine(
+                Refinement::new("rowFits", "emergencyContacts[]", |row, _| {
+                    Ok(row.get("primary").is_some())
+                })
+                .reads(["emergencyContacts[].primary"]),
+            ),
+    )
+}
+
+#[test]
+fn a_fields_handle_runs_a_check_that_reads_only_inside_the_field() {
+    let handle = contacts();
+    let rows = json!([{ "primary": true }, { "primary": true }]);
+    let result = handle.field("emergencyContacts").validate(&rows, None);
+    assert_eq!(codes(&result.issues), ["refine"]);
+    let one = json!([{ "primary": true }]);
+    assert!(handle
+        .field("emergencyContacts")
+        .validate(&one, None)
+        .issues
+        .is_empty());
+    // A row that lacks a value is the one the row check reports.
+    let mixed = json!([{ "primary": true }, {}]);
+    let result = handle.field("emergencyContacts").validate(&mixed, None);
+    assert_eq!(result.issues.len(), 1);
+    assert_eq!(result.issues[0].path, [1.into()]);
+    // A row's handle does not hold the other rows that a read of `[]` names, so it runs none of them.
+    assert!(handle
+        .field("emergencyContacts.1")
+        .validate(&json!({}), None)
+        .issues
+        .is_empty());
+}
+
+#[test]
+fn dependents_include_what_reads_around_and_across_rows() {
+    let handle = contacts();
+    // A check that reads `lines` reads what a change inside it changes.
+    assert_eq!(handle.dependents("lines.0.qty"), ["summary"]);
+    assert_eq!(handle.dependents("lines"), ["summary"]);
+    // The unique email names the other rows, so it stays for a row and goes for the list.
+    assert_eq!(handle.dependents("invites.0"), ["invites[].email"]);
+    assert!(handle.dependents("invites").is_empty());
+}

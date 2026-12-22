@@ -1,6 +1,7 @@
 //! What a handle's members describe with an input: rules with every matching mutation applied,
 //! at every depth, and what a form needs to know about them.
 
+use crate::derived::takes_null;
 use crate::engine::{
     child_of, condition_tree, follow_node, is_excluded, reads_outside, reference_of, required_keys,
     sole_branch, Followed, Matcher, MAX_REFERENCE_DEPTH,
@@ -925,6 +926,9 @@ struct Dependents {
     index: BTreeMap<String, Vec<String>>,
     entries: Vec<(Vec<String>, String)>,
     hides: Vec<(String, String)>,
+    /// The places whose `required` a mutation writes, and those it writes whole, which can change
+    /// what an object always requires.
+    rewritten: Vec<String>,
 }
 
 impl Dependents {
@@ -1084,7 +1088,15 @@ fn optionals(current: &Value, at: &str, seen: &[String], store: &Store, state: &
     }
     for (child, name, many) in kids(current) {
         let path = child_path(at, name, many);
-        if name.is_some() && holds_object_node(child, store) {
+        // An object the parent always requires is there whatever its fields hold, so they decide
+        // nothing about it, unless a mutation can change what the parent requires.
+        let always = name.is_some_and(|name| {
+            values::list(current, "required")
+                .is_some_and(|required| required.iter().any(|item| item.as_str() == Some(name)))
+                && !state.rewritten.iter().any(|place| place == at)
+                && !takes_null(child, store, 0)
+        });
+        if name.is_some() && !always && holds_object_node(child, store) {
             let mut fields = Vec::new();
             own_fields(child, seen, store, &mut fields);
             let fields: Vec<String> = fields.iter().map(|field| join_key(&path, field)).collect();
@@ -1143,6 +1155,9 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
             let fields = changed_fields(write.operation, written, &listed, store);
             // A field written whole is excluded, or not, as what is written says.
             let excludes = written.rest.is_empty() || child_of(&written.part, "excluded").is_some();
+            if written.rest.is_empty() || written.rest[0].as_str() == Some("required") {
+                state.rewritten.push(join_read(at, &written.at));
+            }
             let mut paths = Vec::new();
             inputs_of(
                 values::child(write.mutation, "conditions").unwrap_or(&Value::Null),
@@ -1241,6 +1256,7 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
         index: BTreeMap::new(),
         entries: Vec::new(),
         hides: Vec::new(),
+        rewritten: Vec::new(),
     };
     if let Some(node) = node {
         visit(node, "", &[], None, store, &mut state);

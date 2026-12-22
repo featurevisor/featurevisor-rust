@@ -800,6 +800,20 @@ fn a_built_datafile_reads_and_describes_by_the_value_as_javascript_does() {
     let section = &expected["byValue"];
     let datafile = section["datafile"].to_string();
     let mut failures: Vec<String> = Vec::new();
+    // A change to a group, a list or a row has the dependents recorded.
+    let schemas = schemas_for(&datafile, &json!({}));
+    for case in section["dependents"].as_array().unwrap() {
+        let at = case["path"].as_str().unwrap();
+        let mut found = schemas.get(case["schema"].as_str().unwrap()).dependents(at);
+        found.sort();
+        let wanted = sorted_texts(&case["dependents"]);
+        if found != wanted {
+            failures.push(format!(
+                "dependents of {at} in {} are {found:?}, expected {wanted:?}",
+                case["schema"]
+            ));
+        }
+    }
     for case in section["forms"].as_array().unwrap() {
         let schemas = schemas_for(&datafile, &json!({}));
         let handle = schemas.get(case["schema"].as_str().unwrap());

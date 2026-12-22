@@ -675,11 +675,15 @@ impl SchemaHandle {
     /// validates them again when it changes: where a mutation's or an issue entry's conditions
     /// read it, the fields that mutation changes and the field that entry reports at, matching
     /// now or not. A row's path, such as `items.2.room`, gives that row's fields, `items.2.price`.
+    /// A change inside a value changes what contains it, and one to a group or a list changes
+    /// everything inside it, so what reads around the path and what reads inside it are
+    /// dependents too, bar the fields at or inside the path.
     pub fn dependents(&self, path: &str) -> Vec<String> {
         let index = self.derive("dependents", BTreeMap::new(), false, |_| {
             views::dependents_of(self.written().as_ref(), self.store())
         });
-        let (read, indexes) = views::canonical_read(&paths::parse(path));
+        let own = paths::parse(path);
+        let (read, indexes) = views::canonical_read(&own);
         let mut found: Vec<String> = index
             .get(&read)
             .into_iter()
@@ -689,15 +693,56 @@ impl SchemaHandle {
         // What a check in code or an option source reads makes its field one to validate again. A
         // check reads every row its reads name, so its field stays every row's, and one that reads
         // its own field across rows, such as a unique email, makes the other rows' fields dependents.
-        for (checked, target) in self.check_reads() {
-            if checked == read
-                && (target != read || target.contains("[]"))
-                && !found.contains(&target)
-            {
-                found.push(target);
+        let checks = self.check_reads();
+        let checked = |key: &str, found: &mut Vec<String>| {
+            for (at, target) in &checks {
+                if at == key && (target != key || target.contains("[]")) {
+                    found.push(target.clone());
+                }
+            }
+        };
+        checked(&read, &mut found);
+        // A change inside what a rule reads changes what it reads, so what reads around this field
+        // is a dependent too, the nearest first and never the whole value. Only the prefixes are
+        // looked up, not the whole index.
+        let mut around = Vec::new();
+        for length in (1..own.len()).rev() {
+            let (key, _) = views::canonical_read(&own[..length]);
+            for dependent in index.get(&key).into_iter().flatten() {
+                around.push(views::place_indexes(dependent, &key, &indexes));
+            }
+            checked(&key, &mut around);
+        }
+        // A change here changes everything inside it, so what reads a field inside is a dependent
+        // too. Both leave out the fields at or inside this one, which validating it covers.
+        let canonical = paths::parse(&read);
+        let within = |inner: &str| {
+            inner.len() > read.len()
+                && inner.starts_with(&read)
+                && matches!(inner.as_bytes()[read.len()], b'.' | b'[')
+                && paths::parse(inner).starts_with(&canonical)
+        };
+        let mut inner = Vec::new();
+        for (key, dependents) in index.iter().filter(|(key, _)| within(key)) {
+            for dependent in dependents {
+                inner.push(views::place_indexes(dependent, key, &indexes));
             }
         }
-        found
+        for (key, _) in checks.iter().filter(|(key, _)| within(key)) {
+            checked(key, &mut inner);
+        }
+        for dependent in around.into_iter().chain(inner) {
+            if !paths::parse(&dependent).starts_with(&own) {
+                found.push(dependent);
+            }
+        }
+        let mut list: Vec<String> = Vec::with_capacity(found.len());
+        for dependent in found {
+            if !list.contains(&dependent) {
+                list.push(dependent);
+            }
+        }
+        list
     }
 
     /// Every field required now, relative to this handle, under the mutations that match its input
@@ -1785,8 +1830,13 @@ impl SchemaHandle {
                     return;
                 }
                 // A field's handle carries the checks at or inside it. One that reads other
-                // fields needs the whole input, which only a view from the schema's root holds.
-                if (!reads.is_empty() && !self.is_root_view()) || owner.len() < own.len() {
+                // fields needs the whole input, which only a view from the schema's root holds,
+                // unless it reads only inside the field, where the issues it is matched against are.
+                let whole = self.is_root_view();
+                if owner.len() < own.len() {
+                    return;
+                }
+                if !whole && !reads.iter().all(|read| read.starts_with(own)) {
                     return;
                 }
                 if !own
@@ -1797,6 +1847,14 @@ impl SchemaHandle {
                     return;
                 }
                 let steps = owner[own.len()..].to_vec();
+                let reads = if whole {
+                    reads
+                } else {
+                    reads
+                        .into_iter()
+                        .map(|read| read[own.len()..].to_vec())
+                        .collect()
+                };
                 result.push(Check {
                     key: key.to_string(),
                     written: path.to_string(),
