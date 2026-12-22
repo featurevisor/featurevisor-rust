@@ -83,7 +83,7 @@ impl FeaturevisorModule for Geo {
 #[test]
 fn gives_the_context_a_module_adds_to_mutations_issue_entries_and_views_as_it_gives_it_to_flags() {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let schemas = r#"{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},
+    let schemas = r#"{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},"required":[],
       "mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],
       "issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}"#;
     let f = create_featurevisor(FeaturevisorOptions {
@@ -712,7 +712,7 @@ fn a_missing_field_is_not_a_missing_schema() {
 #[test]
 fn the_translator_runs_last_and_sees_the_mutation() {
     let schemas = r#"{"account":{"hash":"a1","type":"object",
-        "properties":{"name":{"type":"string"}},
+        "properties":{"name":{"type":"string"}},"required":[],
         "mutations":[{"key":"needsName","conditions":{"attribute":"country","operator":"equals","value":"nl"},
           "operations":[{"op":"appendUnique","path":["required"],"value":"name"}]}]}}"#;
     let (f, _) = full_diagnostics(schemas);
@@ -732,7 +732,7 @@ fn the_translator_runs_last_and_sees_the_mutation() {
 #[test]
 fn a_view_follows_the_context_after_it_is_made() {
     let schemas = r#"{"account":{"hash":"a1","type":"object",
-        "properties":{"name":{"type":"string"}},
+        "properties":{"name":{"type":"string"}},"required":[],
         "mutations":[{"key":"needsName","conditions":{"attribute":"country","operator":"equals","value":"nl"},
           "operations":[{"op":"appendUnique","path":["required"],"value":"name"}]}]}}"#;
     let (f, _) = full_diagnostics(schemas);
@@ -1034,11 +1034,120 @@ fn lists_keys_by_code_point_and_reads_a_raw_form_body() {
     assert_eq!(
         schemas
             .get("a")
-            .from_form_body("n=1%2B2&s=a+b%20c&&s=%FF%zz&n=7"),
+            .from_form_body("n=1%2B2&s=a+b%20c&&s=%FF%zz&n=7", None),
         json!({ "n": 7, "s": "\u{fffd}%zz" })
     );
     assert_eq!(
-        schemas.get("a").from_form_body("s=a+b%20c"),
+        schemas.get("a").from_form_body("s=a+b%20c", None),
         json!({ "s": "a b c" })
     );
+}
+
+#[test]
+fn checks_give_params_run_in_order_and_stop_at_the_first_that_fails() {
+    use featurevisor_schemas::CheckAnswer;
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"page":{"hash":"p1","type":"object","properties":{"slug":{"type":"string","annotations":{"title":"Slug"}},"tags":{"type":"array","annotations":{"title":"Tags"},"items":{"type":"string"}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (first, second) = (Arc::clone(&asked), Arc::clone(&asked));
+    let handle = schemas.get_with(
+        "page",
+        HandleOptions::new()
+            .refine(
+                Refinement::answering("free", "slug", move |value, _| {
+                    first.lock().unwrap().push("free".into());
+                    Ok(CheckAnswer::FailWith(
+                        serde_json::from_value(json!({
+                            "slug": value, "refine": "no", "title": "no"
+                        }))
+                        .unwrap(),
+                    ))
+                })
+                .message("{title}: {slug} is taken"),
+            )
+            .refine(Refinement::new("second", "slug", move |_, _| {
+                second.lock().unwrap().push("second".into());
+                Ok(false)
+            })),
+    );
+    let result = handle.validate(&json!({ "slug": "news" }), None);
+    assert_eq!(codes(&result.issues), ["refine"]);
+    assert_eq!(result.issues[0].message, "Slug: news is taken");
+    assert_eq!(result.issues[0].params["refine"], "free");
+    assert_eq!(result.issues[0].params["title"], "Slug");
+    // The second check, on the same place, was not asked.
+    assert_eq!(*asked.lock().unwrap(), vec!["free".to_string()]);
+    // An item without a title of its own takes its list's.
+    let tags = schemas.get("page").validate(&json!({ "tags": [1] }), None);
+    assert_eq!(tags.issues[0].params["title"], "Tags");
+}
+
+#[test]
+fn reads_and_dependents_include_what_checks_read() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"order":{"hash":"o1","type":"object","properties":{"number":{"type":"string"},"items":{"type":"array","items":{"type":"object","properties":{"admin":{"type":"boolean"}}}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    let handle = schemas.get_with(
+        "order",
+        HandleOptions::new()
+            .refine(Refinement::new("hasAdmin", "items", |_, _| Ok(true)).reads(["items[].admin"])),
+    );
+    assert!(handle.reads().contains(&"items[].admin".to_string()));
+    assert_eq!(handle.dependents("items.2.admin"), ["items"]);
+    assert!(schemas.get("order").reads().is_empty());
+}
+
+#[test]
+fn a_version_holds_what_the_rules_read_and_never_the_context() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"order":{"hash":"o1","type":"object","properties":{"deposit":{"type":"integer","maximum":{"attribute":"limit","ifMissing":{"value":100}}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let order = Schemas::new(&f).get("order");
+    let before = order.version();
+    // What the rules do not read changes nothing.
+    f.set_context(context! { "language" => "nl" }, false);
+    assert_eq!(order.version(), before);
+    f.set_context(context! { "limit" => 500 }, false);
+    let changed = order.version();
+    assert_ne!(changed, before);
+    assert!(!changed.contains("500") && !changed.contains("limit"));
+}
+
+#[test]
+fn a_checks_issue_on_a_field_only_a_mutation_adds_has_its_title() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"profile":{"hash":"p1","type":"object","properties":{"name":{"type":"string"}},"required":[],
+              "mutations":[{"key":"nick","conditions":[{"input":"name","operator":"equals","value":"Ada"}],
+                "operations":[{"op":"set","path":["properties","nick"],"value":{"type":"string","annotations":{"title":"Nickname"}}}]}]}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let handle = Schemas::new(&f).get_with(
+        "profile",
+        HandleOptions::new()
+            .refine(Refinement::new("free", "nick", |_, _| Ok(false)).message("{title} is taken")),
+    );
+    let result = handle.validate(&json!({ "name": "Ada", "nick": "ada" }), None);
+    assert_eq!(result.issues[0].message, "Nickname is taken");
 }

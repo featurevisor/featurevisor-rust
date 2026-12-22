@@ -105,6 +105,7 @@ case "$*" in
     if [ "$RUNNER_CASE" = protocol ]; then printf '%s\n' '[]'; exit 0; fi
     if [ "$RUNNER_CASE" = report ]; then case "$*" in *"--case=case-native"*) ;; *) exit 15 ;; esac; fi
     if [ "$RUNNER_CASE" = malformed ]; then emit_tests '[{"key":"scenario-native","scenario":"native","_test":{"source":"tests/scenarios/native.spec.yml","set":null,"entityType":"scenario"},"assertions":[{"environment":"production","_case":{"id":"case-malformed","assertionIndex":0,"matrixIndex":null,"matrixValues":{}}}]}]'; exit 0; fi
+    if [ "$RUNNER_CASE" = refused ]; then emit_tests '[{"key":"scenario-native","scenario":"native","_test":{"source":"tests/scenarios/native.spec.yml","set":null,"entityType":"scenario","refusal":[{"path":["assertions",0,"description"],"message":"Unknown matrix value \"row.plan\""}]},"assertions":[{"environment":"production","description":"The ${{ row.plan }} plan","_case":{"id":"case-refused","assertionIndex":0,"matrixIndex":null,"matrixValues":{}},"checks":[{"variable":"subject","operator":"equals","value":"ready"}]}]}]'; exit 0; fi
     if [ "$RUNNER_CASE" = empty ]; then emit_tests '[{"key":"scenario-native","scenario":"native","_test":{"source":"tests/scenarios/native.spec.yml","set":null,"entityType":"scenario"},"assertions":[]}]'; exit 0; fi
     if [ "$RUNNER_CASE" = mixed ]; then emit_tests '[{"key":"scenario-native","scenario":"native","variable":"subject","_test":{"source":"tests/scenarios/native.spec.yml","set":null,"entityType":"scenario"},"assertions":[{"environment":"production","_case":{"id":"case-mixed","assertionIndex":0,"matrixIndex":null,"matrixValues":{}},"checks":[{"variable":"subject","operator":"equals","value":"ready"}]}]}]'; exit 0; fi
     if [ "$RUNNER_CASE" = variable ]; then emit_tests '[{"key":"subject","variable":"subject","_segments":{"root-context":{"conditions":{"attribute":"custom","operator":"equals","value":"literal custom value"}},"merged-child":{"conditions":{"and":[{"attribute":"custom","operator":"equals","value":"literal custom value"},{"attribute":"mode","operator":"equals","value":"child"}]}}},"_test":{"source":"tests/subject.yml","set":null,"entityType":"variable"},"assertions":[{"environment":"production","target":"checkout","context":{"custom":"literal custom value"},"_case":{"id":"case-variable-segments","assertionIndex":0,"matrixIndex":null,"matrixValues":{}},"checks":[{"segment":"root-context","matches":true}],"children":[{"context":{"mode":"child"},"checks":[{"segment":"merged-child","matches":true}]}]}]}]'; exit 0; fi
@@ -184,6 +185,18 @@ esac
     let segment_failure = run("segment-failure", "scenario");
     assert!(!segment_failure.status.success());
     assert!(String::from_utf8_lossy(&segment_failure.stderr).contains("root-context"));
+    // A spec lint refuses fails every case with one error per refusal, and builds nothing for it.
+    fs::write(&log, "").unwrap();
+    let refused = run("refused", "scenario");
+    assert!(!refused.status.success());
+    let refused_output = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_output.contains(
+            "tests/scenarios/native.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\""
+        ),
+        "{refused_output}"
+    );
+    assert!(!fs::read_to_string(&log).unwrap().contains("get_feature"));
     for malformed in ["malformed", "empty", "mixed"] {
         let output = run(malformed, "scenario");
         assert!(

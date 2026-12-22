@@ -259,6 +259,8 @@ fn constraints_json(value: &FieldConstraints) -> Value {
         ("min", value.min),
         ("max", value.max),
         ("step", value.step),
+        ("minItems", value.min_items.map(|v| v as f64)),
+        ("maxItems", value.max_items.map(|v| v as f64)),
     ] {
         if let Some(item) = item {
             fields.insert(name.into(), json!(item));
@@ -358,6 +360,19 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
             member_business.field("companyName"),
         ),
         ("membershipGuest", member_business.field("guests.0")),
+        (
+            "membershipBusinessBilling",
+            member_business
+                .field("billing")
+                .with_input(&json!({ "country": "nl", "city": 5 }), None),
+        ),
+        (
+            "membershipBilling",
+            schemas
+                .get("membership")
+                .field("billing")
+                .with_input(&json!({ "city": 5 }), None),
+        ),
         ("booking", booking.clone()),
         ("bookingCheckIn", booking.field("checkIn")),
         ("bookingStreet", booking_street.clone()),
@@ -369,6 +384,10 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
         ("order", order.clone()),
         ("dutchOrder", dutch_order.clone()),
         ("dutchOrderKind", dutch_order.field("documentKind")),
+        (
+            "orderInNl",
+            schemas_for(&datafile, &json!({ "country": "nl" })).get("order"),
+        ),
     ];
     assert_eq!(
         handles.len(),
@@ -532,10 +551,10 @@ fn a_built_datafile_starts_and_reads_forms_as_javascript_does() {
             .collect();
         let found = schemas
             .get(case["schema"].as_str().unwrap())
-            .from_form_data(data.clone());
+            .from_form_data(data.clone(), None);
         let from_body = schemas
             .get(case["schema"].as_str().unwrap())
-            .from_form_body(case["body"].as_str().unwrap());
+            .from_form_body(case["body"].as_str().unwrap(), None);
         if canonical(&from_body) != canonical(&case["value"]) {
             failures.push(format!(
                 "{} {:?} reads {}, expected {}",
@@ -689,4 +708,82 @@ fn the_constants_name_every_code_and_kind_the_fixture_lists() {
     let mut kinds: Vec<String> = RenderAs::ALL.iter().map(|kind| kind.to_string()).collect();
     kinds.sort();
     assert_eq!(kinds, list(&expected["codes"]["renderAs"]));
+}
+
+#[test]
+fn a_built_datafile_judges_a_views_fields_and_an_open_objects_keys_as_javascript_does() {
+    let (datafile, expected) = built();
+    let issues_of = |issues: &[featurevisor_schemas::SchemaIssue]| -> Vec<String> {
+        let mut found: Vec<String> = issues.iter().map(|issue| portable(issue, true)).collect();
+        found.sort();
+        found
+    };
+    let wanted_of = |case: &Value| -> Vec<String> {
+        let mut found: Vec<String> = case["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(canonical)
+            .collect();
+        found.sort();
+        found
+    };
+    for case in expected["viewFields"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &json!({}));
+        let field = schemas
+            .get(case["schema"].as_str().unwrap())
+            .with_input(&case["input"], None)
+            .field(case["field"].as_str().unwrap());
+        assert_eq!(
+            issues_of(&field.validate(&case["value"], None).issues),
+            wanted_of(case),
+            "{} {} {}",
+            case["field"],
+            case["input"],
+            case["value"]
+        );
+    }
+    let open = &expected["openKeys"];
+    let schemas = schemas_for(&open["datafile"].to_string(), &json!({}));
+    for case in open["cases"].as_array().unwrap() {
+        let handle = schemas.get(case["schema"].as_str().unwrap());
+        let handle = match case.get("input") {
+            Some(input) => handle.with_input(input, None),
+            None => handle,
+        };
+        let handle = match case.get("field") {
+            Some(field) => handle.field(field.as_str().unwrap()),
+            None => handle,
+        };
+        // Rust has no "no value" for a field's handle, since null is one, so such a case is skipped.
+        if case.get("field").is_some() && case.get("value").is_none() {
+            continue;
+        }
+        let value = case.get("value").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            issues_of(&handle.validate(&value, None).issues),
+            wanted_of(case),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_built_datafile_reads_form_data_under_mutations_as_javascript_does() {
+    let (_, expected) = built();
+    let section = &expected["formsUnderMutations"];
+    let datafile = section["datafile"].to_string();
+    for case in section["cases"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &json!({}));
+        let handle = schemas.get(case["schema"].as_str().unwrap());
+        let context = context_of(&case["context"]);
+        let found = handle.from_form_body(case["body"].as_str().unwrap(), Some(&context));
+        assert_eq!(
+            canonical(&found),
+            canonical(&case["value"]),
+            "{} {}",
+            case["body"],
+            case["context"]
+        );
+    }
 }

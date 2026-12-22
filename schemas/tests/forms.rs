@@ -46,17 +46,20 @@ fn a_form_is_read_from_the_names_and_texts_a_browser_posts() {
         ("tags", "b"),
         ("extra", "1"),
     ];
-    let read = account.from_form_data(posted);
+    let read = account.from_form_data(posted, None);
     assert_eq!(
         read,
         json!({"name": " Ada ", "age": 36, "agreed": false, "tags": ["a", "b"]})
     );
     // The text of a number a double cannot hold stays text, which the rules then refuse.
-    let big = account.from_form_data([("age", "12345678901234567890")]);
+    let big = account.from_form_data([("age", "12345678901234567890")], None);
     assert_eq!(big["age"], json!("12345678901234567890"));
     assert!(!account.is_valid(&big, None));
     // An empty text leaves its field out.
-    assert_eq!(account.from_form_data([("name", "")]).get("name"), None);
+    assert_eq!(
+        account.from_form_data([("name", "")], None).get("name"),
+        None
+    );
 }
 
 #[test]
@@ -244,7 +247,7 @@ fn handles_and_views_are_used_from_many_threads_at_once() {
                     );
                     assert_eq!(found, wanted);
                     assert_eq!(
-                        account.from_form_data([("name", "Ada")])["name"],
+                        account.from_form_data([("name", "Ada")], None)["name"],
                         json!("Ada")
                     );
                 }

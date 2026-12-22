@@ -21,6 +21,7 @@ fn schemas() -> (featurevisor::Featurevisor, Schemas) {
                         "items": {
                             "type": "object",
                             "properties": {"name": {"type": "string"}, "admin": {"type": "boolean"}},
+                            "required": [],
                             "mutations": [{
                                 "key": "adminNeedsName",
                                 "conditions": [{"input": "admin", "operator": "equals", "value": true}],
@@ -138,7 +139,7 @@ fn read_form_data() {
     .iter()
     .map(|(name, text)| (name.to_string(), text.to_string()))
     .collect();
-    let value = sign_up.from_form_data(posted);
+    let value = sign_up.from_form_data(posted, None);
     assert_eq!(
         value,
         json!({
@@ -146,7 +147,8 @@ fn read_form_data() {
             "invites": [{"name": "Grace", "admin": true}]
         })
     );
-    assert!(sign_up.validate(&value, None).is_valid());
+    let result = sign_up.validate(&value, None);
+    assert!(result.is_valid(), "{:?}", result.issues);
 }
 
 #[test]
