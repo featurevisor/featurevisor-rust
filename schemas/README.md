@@ -8,8 +8,8 @@ Schemas are experimental, so their API may change in a minor release, as in Java
 
 ```toml
 [dependencies]
-featurevisor = "3.2"
-featurevisor-schemas = "3.2"
+featurevisor = "3.3"
+featurevisor-schemas = "3.3"
 ```
 
 The crate requires Rust 1.74 or newer, as the base Featurevisor crate does, and the same version of `featurevisor`.

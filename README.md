@@ -72,7 +72,7 @@ The Featurevisor Rust SDK evaluates flags, variations and variables in Rust appl
 
 ```toml
 [dependencies]
-featurevisor = "3.2"
+featurevisor = "3.3"
 ```
 
 The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --precise 0.1.26` if dependency resolution selects a `psm` release that needs a newer compiler. Upgrading an existing application? Follow the [Rust migration guide](https://featurevisor.com/docs/migrations/v4/rust/).
@@ -80,7 +80,7 @@ The SDK supports Rust 1.74 and later. On Rust 1.74, run `cargo update -p psm --p
 The [CLI](#cli-usage) is behind the `cli` feature:
 
 ```toml
-featurevisor = { version = "3.2", features = ["cli"] }
+featurevisor = { version = "3.3", features = ["cli"] }
 ```
 
 ## Create an instance
@@ -696,8 +696,8 @@ The schemas package is a separate crate, released with the same version as the S
 
 ```toml
 [dependencies]
-featurevisor = "3.2"
-featurevisor-schemas = "3.2"
+featurevisor = "3.3"
+featurevisor-schemas = "3.3"
 ```
 
 Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
@@ -1216,8 +1216,8 @@ The provider supports the official OpenFeature Rust SDK 0.3.0 and requires Rust 
 
 ```toml
 [dependencies]
-featurevisor = "3.2"
-featurevisor-openfeature = "3.2"
+featurevisor = "3.3"
+featurevisor-openfeature = "3.3"
 open-feature = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
