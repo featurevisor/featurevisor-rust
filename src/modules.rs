@@ -315,6 +315,27 @@ pub struct ModuleApi {
 }
 
 impl ModuleApi {
+    /// The first construct in conditions this SDK does not know, such as an operator from a newer
+    /// release, in words, or `None` when it knows them all, with the leaves `readers` name known
+    /// too. Conditions given as text are parsed. It reports nothing. `match_conditions` answers
+    /// such conditions as not matching, so a package whose conditions tighten what it accepts
+    /// asks this first, to fail closed instead.
+    pub fn find_unsupported_condition(
+        &self,
+        conditions: &JsonValue,
+        readers: &HashMap<String, ConditionReader>,
+    ) -> Option<String> {
+        let parsed;
+        let conditions = match conditions {
+            JsonValue::String(text) if crate::helpers::is_json_text(text) => {
+                parsed = serde_json::from_str::<JsonValue>(text).ok()?;
+                &parsed
+            }
+            other => other,
+        };
+        crate::supported::find_unsupported(conditions, Some(readers))
+    }
+
     /// Returns the current datafile revision.
     pub fn get_revision(&self) -> String {
         (self.get_revision)()
