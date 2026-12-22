@@ -1212,29 +1212,24 @@ fn type_matches(kind: &str, value: &Value) -> bool {
     }
 }
 
-/// A node's rules by its type: the type itself, then the keywords that type takes.
-fn compile_typed(node: &Value, store: &Store) -> Typed {
-    // A type the package does not know, such as `null` or `"date"`, fails every value.
-    let declared = values::child(node, "type").cloned();
-    let kind = declared
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let known = kind.as_deref().is_some_and(|kind| TYPES.contains(&kind));
-    let applies = |own: &[&str]| match (&declared, kind.as_deref()) {
-        (None, _) => true,
-        (Some(_), Some(kind)) => own.contains(&kind),
-        (Some(_), None) => false,
-    };
-    // With a type, only its own keywords can apply, so only they are compiled.
-    let string = applies(&["string"]).then(|| compile_string(node));
-    let number = applies(&["integer", "number"]).then(|| compile_number(node));
-    let array = applies(&["array"]).then(|| compile_array(node, store));
-    let object = applies(&["object"]).then(|| compile_object(node, store));
-    Arc::new(move |value, run, at, rules| {
-        if let Some(declared) = &declared {
-            let matches = known
-                && kind
+/// A node's rules by its type, which a value is judged by with the node's own keywords or with
+/// the ones a read gave.
+struct TypedRules {
+    declared: Option<Value>,
+    kind: Option<String>,
+    known: bool,
+    string: Option<Typed>,
+    number: Option<Typed>,
+    array: Option<Typed>,
+    object: Option<Typed>,
+}
+
+impl TypedRules {
+    fn judge(&self, value: &Value, run: &mut Run<'_>, at: &Position<'_>, rules: Option<&Value>) {
+        if let Some(declared) = &self.declared {
+            let matches = self.known
+                && self
+                    .kind
                     .as_deref()
                     .is_some_and(|kind| type_matches(kind, value));
             if !matches {
@@ -1252,16 +1247,48 @@ fn compile_typed(node: &Value, store: &Store) -> Typed {
             }
         }
         let validate = match value {
-            Value::String(_) => &string,
-            Value::Number(_) => &number,
-            Value::Array(_) => &array,
-            Value::Object(_) => &object,
+            Value::String(_) => &self.string,
+            Value::Number(_) => &self.number,
+            Value::Array(_) => &self.array,
+            Value::Object(_) => &self.object,
             _ => return,
         };
         if let Some(validate) = validate {
             validate(value, run, at, rules);
         }
-    })
+    }
+}
+
+/// A node's rules by its type: the type itself, then the keywords that type takes. The first
+/// judges with the node's own keywords, and the second with the ones a read gave.
+fn compile_typed(node: &Value, store: &Store) -> (Validator, Typed) {
+    // A type the package does not know, such as `null` or `"date"`, fails every value.
+    let declared = values::child(node, "type").cloned();
+    let kind = declared
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let known = kind.as_deref().is_some_and(|kind| TYPES.contains(&kind));
+    let applies = |own: &[&str]| match (&declared, kind.as_deref()) {
+        (None, _) => true,
+        (Some(_), Some(kind)) => own.contains(&kind),
+        (Some(_), None) => false,
+    };
+    // With a type, only its own keywords can apply, so only they are compiled.
+    let parts = Arc::new(TypedRules {
+        string: applies(&["string"]).then(|| compile_string(node)),
+        number: applies(&["integer", "number"]).then(|| compile_number(node)),
+        array: applies(&["array"]).then(|| compile_array(node, store)),
+        object: applies(&["object"]).then(|| compile_object(node, store)),
+        declared,
+        kind,
+        known,
+    });
+    let own = Arc::clone(&parts);
+    (
+        Arc::new(move |value, run, at| own.judge(value, run, at, None)),
+        Arc::new(move |value, run, at, rules| parts.judge(value, run, at, rules)),
+    )
 }
 
 fn compile_rules(node: &Value, store: &Store) -> Validator {
@@ -1313,11 +1340,7 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
     if values::list(node, "oneOf").is_some() {
         return compile_one_of(node, store);
     }
-    let of_type = compile_typed(node, store);
-    let own: Validator = {
-        let of_type = Arc::clone(&of_type);
-        Arc::new(move |value, run, at| of_type(value, run, at, None))
-    };
+    let (own, of_type) = compile_typed(node, store);
     // A listed timestamp must still be one, so its typed rules run after the value matches.
     let typed: Option<Validator> =
         (values::string(node, "format") == Some("date-time")).then(|| Arc::clone(&own));

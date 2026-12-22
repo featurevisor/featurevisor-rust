@@ -313,9 +313,8 @@ impl SchemaHandle {
                 let root = store.resolve(&self.inner.key);
                 let sources = self.sources(context);
                 let adjust = views::adjuster(matcher);
-                let reading = store
-                    .reads_input(&self.inner.key)
-                    .then(|| Reading::new(store, &adjust));
+                let shape = store.shape(&self.inner.key);
+                let reading = shape.reads_input.then(|| Reading::new(store, &adjust));
                 let mut run = Run::new(
                     &self.inner.key,
                     &sources,
@@ -327,7 +326,13 @@ impl SchemaHandle {
                 run.halted = failed;
                 run.reader = reader;
                 run.reading = reading.as_ref();
-                let (located, judged) = self.apply_rules(value, &mut run, root.as_ref(), &adjust);
+                let (located, judged) = self.apply_rules(
+                    value,
+                    &mut run,
+                    root.as_ref(),
+                    &adjust,
+                    shape.always_changes,
+                );
                 if failed() {
                     ran = Some((Vec::new(), None, sources, Read::Absent));
                     return PackageAnswer::new("invalid");
@@ -1188,11 +1193,12 @@ impl SchemaHandle {
         run: &mut Run<'_>,
         root: Option<&(Arc<Value>, Validator)>,
         adjust: Adjust<'_>,
+        always_changes: bool,
     ) -> (Option<Located>, Read) {
         // A schema's own handle outside a view validates the value itself, with nothing to locate or copy.
         if let (Some((node, validate)), true) = (
             root,
-            self.inner.steps.is_empty() && self.inner.view.is_none() && self.plain_walk().is_none(),
+            self.inner.steps.is_empty() && self.inner.view.is_none() && !always_changes,
         ) {
             let read = run.reading.map(|reading| reading.read(node, value));
             let target: &Value = read.as_deref().unwrap_or(value);

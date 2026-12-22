@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 const SECTION: &str = "schemas";
 const NAME: &str = "@featurevisor/schemas";
@@ -46,6 +46,15 @@ impl FeaturevisorModule for SchemasModule {
 /// A datafile's facts about schemas, by what they are and the schema's key, and which datafile it was.
 type Facts = (u64, HashMap<&'static str, HashMap<String, bool>>);
 
+/// What a validation asks of a schema before it starts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shape {
+    /// Whether it can read a value otherwise than as given.
+    pub reads_input: bool,
+    /// Whether it has mutations that always apply.
+    pub always_changes: bool,
+}
+
 struct Compiled {
     entry: Arc<Value>,
     validate: Validator,
@@ -59,7 +68,8 @@ pub(crate) struct Store {
     remove: Mutex<Option<Unsubscribe>>,
     compiled: Mutex<HashMap<String, Compiled>>,
     /// What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
-    facts: Mutex<Facts>,
+    facts: RwLock<Facts>,
+    shapes: RwLock<(u64, HashMap<String, Shape>)>,
     /// How many datafiles the instance has taken, which the facts about schemas are kept for.
     generation: Arc<AtomicU64>,
     datafile_watch: Mutex<Option<Unsubscribe>>,
@@ -104,7 +114,8 @@ impl Store {
             api,
             remove: Mutex::new(Some(remove)),
             compiled: Mutex::new(HashMap::new()),
-            facts: Mutex::new((0, HashMap::new())),
+            facts: RwLock::new((0, HashMap::new())),
+            shapes: RwLock::new((0, HashMap::new())),
             generation,
             datafile_watch: Mutex::new(Some(datafile_watch)),
             reported: Mutex::new((String::new(), HashSet::new())),
@@ -194,12 +205,45 @@ impl Store {
 
     /// Whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
     pub(crate) fn reads_input(&self, key: &str) -> bool {
-        self.fact("input", key, |entry| views::reads_input(entry, self))
+        self.shape(key).reads_input
     }
 
     /// Whether a schema has mutations that always apply, which a handle outside a view describes it with.
     pub(crate) fn always_changes(&self, key: &str) -> bool {
-        self.fact("always", key, |entry| views::always_changes(entry, self))
+        self.shape(key).always_changes
+    }
+
+    /// What every validation asks of a schema, worked out once for the datafile and kept until it
+    /// changes, so asking costs one shared lock and one lookup.
+    pub(crate) fn shape(&self, key: &str) -> Shape {
+        let generation = self.generation.load(Ordering::SeqCst);
+        {
+            let shapes = self
+                .shapes
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            if shapes.0 == generation {
+                if let Some(found) = shapes.1.get(key) {
+                    return *found;
+                }
+            }
+        }
+        let found = self
+            .entry(key)
+            .map(|entry| Shape {
+                reads_input: views::reads_input(&entry, self),
+                always_changes: views::always_changes(&entry, self),
+            })
+            .unwrap_or_default();
+        let mut shapes = self
+            .shapes
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if shapes.0 != generation {
+            *shapes = (generation, HashMap::new());
+        }
+        shapes.1.insert(key.to_string(), found);
+        found
     }
 
     /// Whether what a schema says or accepts follows the context, through what its rules read.
@@ -319,6 +363,7 @@ impl Store {
     }
 
     /// A fact about a schema's rules, worked out once for the datafile and kept until it changes.
+    /// Read from many threads at once, so a lookup takes no more than a shared lock.
     pub(crate) fn fact(
         &self,
         name: &'static str,
@@ -327,23 +372,26 @@ impl Store {
     ) -> bool {
         let generation = self.generation.load(Ordering::SeqCst);
         {
-            let mut facts = self.facts.lock().unwrap_or_else(|error| error.into_inner());
-            if facts.0 != generation {
-                *facts = (generation, HashMap::new());
-            }
-            if let Some(found) = facts.1.get(name).and_then(|by_key| by_key.get(key)) {
-                return *found;
+            let facts = self.facts.read().unwrap_or_else(|error| error.into_inner());
+            if facts.0 == generation {
+                if let Some(found) = facts.1.get(name).and_then(|by_key| by_key.get(key)) {
+                    return *found;
+                }
             }
         }
         let found = self.entry(key).is_some_and(|entry| work(&entry));
-        let mut facts = self.facts.lock().unwrap_or_else(|error| error.into_inner());
-        if facts.0 == generation {
-            facts
-                .1
-                .entry(name)
-                .or_default()
-                .insert(key.to_string(), found);
+        let mut facts = self
+            .facts
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if facts.0 != generation {
+            *facts = (generation, HashMap::new());
         }
+        facts
+            .1
+            .entry(name)
+            .or_default()
+            .insert(key.to_string(), found);
         found
     }
 
