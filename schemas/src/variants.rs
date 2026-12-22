@@ -208,10 +208,15 @@ fn choice_of(node: &Value, variants: &Variants, edition: &Edition) -> Value {
         }
     }
     let own = shared.filter(|shared| shared.is_object());
-    let first = values::child(
-        values::child(&variants.branches[0].node, "properties").unwrap_or(&Value::Null),
-        &variants.key,
-    );
+    // Followed, since a reference left in would lead to the first branch's constant for every branch.
+    let first = values::child(&variants.branches[0].node, "properties")
+        .and_then(|properties| values::child(properties, &variants.key));
+    let rules = first.and_then(|first| follow_node(first, edition));
+    let rules = rules.as_deref();
+    let messages = assign(&[
+        rules.and_then(|rules| values::child(rules, "messages")),
+        first.and_then(|first| values::child(first, "messages")),
+    ]);
     let annotations = assign(&[
         Some(&Value::Object(Map::from_iter([(
             "options".to_string(),
@@ -220,7 +225,11 @@ fn choice_of(node: &Value, variants: &Variants, edition: &Edition) -> Value {
         own.and_then(|own| values::child(own, "annotations")),
     ]);
     let mut choice = assign(&[
-        first,
+        rules,
+        Some(&Value::Object(Map::from_iter([(
+            "messages".to_string(),
+            Value::Object(messages),
+        )]))),
         own,
         Some(&Value::Object(Map::from_iter([
             (
@@ -392,18 +401,14 @@ pub(crate) fn variant_for(
     Some(Arc::clone(&variants.settled(node, index, edition).node))
 }
 
-/// The first variant that has a field, for a path in a schema that no value has chosen a variant of.
+/// The first variant that has a field the variants do not share, for a path no value has chosen one for.
 pub(crate) fn variant_with(node: &Value, key: &str, edition: &Edition) -> Option<Arc<Value>> {
     let variants = variants_of(node, edition)?;
-    let index = if key == variants.key || has_field(node, key) {
-        -1
-    } else {
-        variants
-            .branches
-            .iter()
-            .position(|branch| has_field(&branch.node, key))
-            .map_or(-1, |index| index as isize)
-    };
+    let index = variants
+        .branches
+        .iter()
+        .position(|branch| has_field(&branch.node, key))
+        .map_or(-1, |index| index as isize);
     Some(Arc::clone(&variants.settled(node, index, edition).node))
 }
 

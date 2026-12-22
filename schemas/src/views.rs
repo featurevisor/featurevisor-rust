@@ -415,7 +415,6 @@ pub(crate) fn holds_object(field: &Value, edition: &Edition) -> bool {
         return false;
     };
     crate::derived::is_object_node(&node)
-        || variants_of(&node, edition).is_some()
         || crate::derived::non_null_branch(&node, edition)
             .is_some_and(|branch| crate::derived::is_object_node(&branch))
 }
@@ -1053,6 +1052,12 @@ fn own_fields(current: &Value, seen: &[String], edition: &Edition, found: &mut O
     {
         found.add(name);
     }
+    // A key an open object requires without listing decides whether it is there, too.
+    for name in values::list(current, "required").into_iter().flatten() {
+        if let Some(name) = name.as_str() {
+            found.add(name);
+        }
+    }
     for branch in values::list(current, "oneOf").into_iter().flatten() {
         own_fields(branch, seen, edition, found);
     }
@@ -1343,51 +1348,36 @@ pub(crate) fn dependents_of(
         .collect()
 }
 
-/// A path as `reads_of` writes it, with `[]` for every index, and the indexes it held in order.
-pub(crate) fn canonical_read(steps: &[Step]) -> (String, Vec<usize>) {
-    let mut path = String::new();
-    let mut indexes = Vec::new();
-    for step in steps {
-        match step {
-            Step::Key(key) => path = join_key(&path, key),
-            Step::Values => path = join_read(&path, "*"),
-            Step::Items => path.push_str("[]"),
-            Step::Index(index) => {
-                path.push_str("[]");
-                indexes.push(*index);
-            }
-        }
-    }
-    (path, indexes)
+/// A path as `reads_of` writes it, with `[]` for every index.
+pub(crate) fn canonical_read(steps: &[Step]) -> String {
+    let general: Vec<Step> = steps
+        .iter()
+        .map(|step| match step {
+            Step::Index(_) => Step::Items,
+            step => step.clone(),
+        })
+        .collect();
+    crate::paths::format(&general)
 }
 
-/// A dependent's path for a form library, with the indexes of the field that changed where the
-/// two share a list, so a row's dependents are that row's: `items[].price` for `items.2.room` is
-/// `items.2.price`. A list they do not share keeps `[]`.
-pub(crate) fn place_indexes(dependent: &str, changed: &str, indexes: &[usize]) -> String {
-    let parts: Vec<&str> = dependent.split("[]").collect();
-    let changed_parts: Vec<&str> = changed.split("[]").collect();
-    let mut out = parts[0].to_string();
-    for list in 1..parts.len() {
-        // The same list in both, reached by the same fields, and an index the change names.
-        let shared = list - 1 < indexes.len()
-            && parts[..list].join("[]")
-                == changed_parts[..list.min(changed_parts.len())].join("[]");
-        if !shared {
-            return format!("{out}[]{}", parts[list..].join("[]"));
+/// A dependent's path for a form library, by the row and the key of the field that changed where
+/// the two share a list or an open object, so a row's dependents are that row's: `items[].price`
+/// for `items.2.room` is `items.2.price`, and `labels.*.note` for `labels.nl.text` is
+/// `labels.nl.note`. What they do not share keeps `[]` and `*`. `read` is what the change was
+/// found by, as `reads_of` writes it.
+pub(crate) fn place_dependent(dependent: &str, read: &str, changed: &[Step]) -> String {
+    let mut placed = crate::paths::parse(dependent);
+    let shared = placed
+        .iter_mut()
+        .zip(crate::paths::parse(read))
+        .zip(changed);
+    for ((step, read), changed) in shared {
+        if *step != read {
+            break;
         }
-        out = format!(
-            "{}{}{}",
-            if out.is_empty() {
-                String::new()
-            } else {
-                format!("{out}.")
-            },
-            indexes[list - 1],
-            parts[list]
-        );
+        *step = changed.clone();
     }
-    out
+    crate::paths::format(&placed)
 }
 
 /// What a form has yet to fill: every field required now, and those of them without a value.
@@ -1416,13 +1406,20 @@ pub(crate) fn progress_of(
         current: &Value,
         at: &str,
         value: &Value,
+        // The schemas followed at this place in the value, which going deeper into it starts
+        // again, so a schema that holds itself counts at every depth, as far as validating
+        // follows one.
         seen: &[String],
         hops: usize,
+        depth: usize,
         adjust: Adjust<'_>,
         edition: &Edition,
         read: Reader<'_>,
         result: &mut SchemaProgress,
     ) {
+        if depth > MAX_REFERENCE_DEPTH {
+            return;
+        }
         let mut resolved = adjust(current, Some(value)).rules;
         let mut followed: Vec<String> = seen.to_vec();
         while let Some(key) = values::string(&resolved, "schema").map(str::to_string) {
@@ -1446,6 +1443,7 @@ pub(crate) fn progress_of(
                 value,
                 &followed,
                 hops + 1,
+                depth,
                 adjust,
                 edition,
                 read,
@@ -1464,8 +1462,9 @@ pub(crate) fn progress_of(
                     items,
                     &join_read(at, &index.to_string()),
                     item,
-                    &followed,
+                    &[],
                     0,
+                    depth + 1,
                     adjust,
                     edition,
                     read,
@@ -1509,46 +1508,68 @@ pub(crate) fn progress_of(
                 result.missing.push(path);
             }
         }
+        let mut deeper = |node: &Value, name: &str, value: &Value, seen: &[String]| {
+            let at = join_key(at, name);
+            // A value can nest further than a small thread's stack holds.
+            values::deeper(|| {
+                visit(
+                    node,
+                    &at,
+                    value,
+                    seen,
+                    0,
+                    depth + 1,
+                    adjust,
+                    edition,
+                    read,
+                    result,
+                )
+            })
+        };
         if let Some(properties) = properties {
-            // In name order, which every SDK can follow whatever its maps keep. A required object
-            // nothing was entered for counts what it asks for.
+            // In name order, which every SDK can follow whatever its maps keep.
             let mut names: Vec<&String> = properties.keys().collect();
             names.sort();
             for name in names {
                 let field = &properties[name];
                 if let Some(child) = object.get(name) {
-                    visit(
-                        field,
-                        &join_key(at, name),
-                        child,
-                        &followed,
-                        0,
-                        adjust,
-                        edition,
-                        read,
-                        result,
-                    );
+                    deeper(field, name, child, &[]);
                 } else if keys.iter().any(|(key, _)| key == name)
                     && !is_excluded(field)
                     && holds_object(field, edition)
                 {
-                    visit(
-                        field,
-                        &join_key(at, name),
-                        &Value::Object(Map::new()),
-                        &followed,
-                        0,
-                        adjust,
-                        edition,
-                        read,
-                        result,
-                    );
+                    // A required object nothing was entered for counts what it asks for.
+                    deeper(field, name, &Value::Object(Map::new()), &followed);
                 }
             }
         }
+        let Some(additional) =
+            values::child(&resolved, "additionalProperties").filter(|node| node.is_object())
+        else {
+            return;
+        };
+        let mut others: Vec<&String> = object
+            .keys()
+            .filter(|name| properties.map_or(true, |properties| !properties.contains_key(*name)))
+            .collect();
+        others.sort();
+        for name in others {
+            deeper(additional, name, &object[name], &[]);
+        }
     }
     let mut result = SchemaProgress::default();
-    visit(node, "", value, &[], 0, adjust, edition, read, &mut result);
+    visit(
+        node,
+        "",
+        value,
+        &[],
+        0,
+        0,
+        adjust,
+        edition,
+        read,
+        &mut result,
+    );
     result
 }
 

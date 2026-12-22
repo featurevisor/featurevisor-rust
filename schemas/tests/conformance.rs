@@ -4,7 +4,10 @@
 use featurevisor::{
     create_featurevisor, AttributeValue, Context, DatafileInput, FeaturevisorOptions,
 };
-use featurevisor_schemas::{FieldConstraints, SchemaIssue, SchemaOption, Schemas};
+use featurevisor_schemas::{
+    CheckAnswer, FieldConstraints, HandleOptions, OptionSource, Refinement, SchemaIssue,
+    SchemaOption, Schemas,
+};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -1097,4 +1100,125 @@ fn a_built_datafile_names_paths_and_follows_a_kept_revision_as_javascript_does()
             );
         }
     }
+}
+
+/// Issues with each run of one check over an open object's values in sorted order: it follows
+/// the value's own key order, which a serde_json map does not keep.
+fn open_values_sorted(issues: &[Value]) -> Vec<Value> {
+    let mut sorted = issues.to_vec();
+    let mut start = 0;
+    while start < sorted.len() {
+        let check = sorted[start]["params"]["refine"].clone();
+        let run = sorted[start..]
+            .iter()
+            .take_while(|issue| {
+                issue["params"].get("key").is_some() && issue["params"]["refine"] == check
+            })
+            .count();
+        sorted[start..start + run].sort_by_key(canonical);
+        start += run.max(1);
+    }
+    sorted
+}
+
+/// What every check and source of a case was asked, by its key and the value it was given.
+type Asked = Arc<Mutex<Vec<Value>>>;
+
+fn told(asked: &Asked, key: &str, value: &Value) {
+    asked.lock().unwrap().push(json!([key, value]));
+}
+
+#[test]
+fn a_built_datafile_runs_checks_in_code_as_javascript_does() {
+    let (_, expected) = built();
+    let section = &expected["checks"];
+    let datafile = section["datafile"].to_string();
+    let mut failures: Vec<String> = Vec::new();
+    for case in section["cases"].as_array().unwrap() {
+        let asked: Asked = Arc::default();
+        let mut options = HandleOptions::new();
+        for check in case["refine"].as_array().unwrap() {
+            let key = check["key"].as_str().unwrap().to_string();
+            let answer = check["answer"].clone();
+            let (seen, name) = (Arc::clone(&asked), key.clone());
+            let path = check["path"].as_str().unwrap();
+            let mut refinement = Refinement::answering(key, path, move |value, _| {
+                told(&seen, &name, value);
+                Ok(match answer.get("params").and_then(Value::as_object) {
+                    Some(params) => CheckAnswer::FailWith(params.clone()),
+                    None => CheckAnswer::from(answer == true),
+                })
+            });
+            if check.get("reads").is_some() {
+                refinement = refinement.reads(texts(&check["reads"]));
+            }
+            if let Some(message) = check["message"].as_str() {
+                refinement = refinement.message(message);
+            }
+            options = options.refine(refinement);
+        }
+        for source in case["optionSources"].as_array().unwrap() {
+            let key = source["key"].as_str().unwrap().to_string();
+            let finds = source["finds"] == true;
+            let (seen, name) = (Arc::clone(&asked), key.clone());
+            let mut option =
+                OptionSource::new(key, source["path"].as_str().unwrap()).lookup(move |value, _| {
+                    told(&seen, &name, value);
+                    Ok(finds.then(Map::new))
+                });
+            if source.get("reads").is_some() {
+                option = option.reads(texts(&source["reads"]));
+            }
+            if let Some(message) = source["message"].as_str() {
+                option = option.message(message);
+            }
+            options = options.option_source(option);
+        }
+        let handle =
+            schemas_for(&datafile, &json!({})).get_with(case["schema"].as_str().unwrap(), options);
+        let view = match case.get("input") {
+            Some(input) => handle.with_input(input, None),
+            None => handle.clone(),
+        };
+        let one = match case["field"].as_str() {
+            Some(field) => view.field(field),
+            None => view,
+        };
+        let result = one.validate(&case["value"], None);
+        let mut check = |what: &str, actual: String, wanted: String| {
+            if actual != wanted {
+                failures.push(format!("{case}\n  {what}: {actual}\n  expected: {wanted}"));
+            }
+        };
+        let issues: Vec<Value> = result
+            .issues
+            .iter()
+            .map(|issue| serde_json::to_value(issue).unwrap())
+            .collect();
+        check(
+            "issues",
+            canonical(&json!(open_values_sorted(&issues))),
+            canonical(&json!(open_values_sorted(
+                case["issues"].as_array().unwrap()
+            ))),
+        );
+        let mut seen: Vec<String> = asked.lock().unwrap().iter().map(canonical).collect();
+        seen.sort();
+        let mut wanted: Vec<String> = case["asked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(canonical)
+            .collect();
+        wanted.sort();
+        check("asked", format!("{seen:?}"), format!("{wanted:?}"));
+        for (path, dependents) in case["dependents"].as_object().unwrap() {
+            check(
+                path,
+                canonical(&json!(handle.dependents(path))),
+                canonical(dependents),
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

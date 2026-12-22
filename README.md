@@ -829,10 +829,10 @@ A handle is one schema as an object your code holds: it validates, and describes
 | `excluded()`                                    | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                     |
 | `payload()`                                     | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                           |
 | `progress()`                                    | The fields required now, and those [without a value](#show-what-is-left)                                                   |
-| `reads()`                                       | The fields its rules' conditions read                                                                                      |
+| `reads()`                                       | The fields its rules and checks in code read                                                                               |
 | `dependents(path)`                              | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                         |
 | `version()`, `hash()`                           | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time), and the schema's hash |
-| `subscribe(listener)`                           | A call when a [new datafile](#listen-for-changes) changes the schema                                                       |
+| `subscribe(listener)`                           | A call when `version()` [changes](#listen-for-changes)                                                                     |
 | `key()`, `path()`, `name()`                     | The schema's key, and the field's path and own name                                                                        |
 
 `field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. A key a path would read otherwise, one that holds a dot or a bracket, is empty or `*`, or is digits that read as an index, is written quoted in brackets, `labels["member.joined"]`, in every path a handle writes: an issue's `field()`, the keys of flattened issues, `reads()`, `dependents()`, `progress()`, constraints and messages. The reader takes such a key back whatever it holds. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
@@ -925,7 +925,7 @@ It checks nothing and changes nothing you give it. Before the datafile has arriv
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, with the mutations that always apply. `with_input(&input, context)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied, so a tax ID shows as required once a business account is chosen:
+A handle's constraints and choices describe the schema's own rules, with the mutations whose conditions read only the context applied, such as a rollout's or a country's. `with_input(&input, context)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied, so a tax ID shows as required once a business account is chosen:
 
 ```rust
 let values = serde_json::json!({
@@ -1180,7 +1180,7 @@ A schema that cannot be applied fails the value instead of letting it through, w
 | `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, or a mutation or an `issues` entry whose conditions hold a construct the SDK does not know, with `keyword: "conditions"` and the `construct` in its details                                                                              |
 | `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                           |
 
-Each but the last fails the value closed. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit.
+Each but the last fails the value closed. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. `schema_pattern_unsupported` holds only the `pattern` and is reported once for each pattern.
 
 What a request can make validation do is bounded. A form name has at most 256 steps, and a row is placed at most 1,024 past the end of its list, where a field further out is judged alone. A field's path has at most 256 steps too. References nest at most 128 deep, so a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed. A `oneOf` branch judges a value once in a validation, and a schema keeps at most 256 combinations of its mutations. A handle keeps at most 1,024 field handles, and a schema reports at most 1,024 missing keys, then starts again. A value `serde_json` parses is at most 128 levels deep, which a thread with 256 KB of stack or more holds. A value built in code has no such bound, and copying one that is thousands of levels deep can overflow the stack and abort the process, so bound its depth where a request shapes it.
 

@@ -947,6 +947,20 @@ fn adjust_node<'r>(
     }
 }
 
+/// A path's steps with `*` for each key an open object does not list, as the paths of what rules
+/// read name one. A path the schema does not describe is as it was.
+pub(crate) fn with_open_keys(edition: &Edition, root: Option<&Value>, steps: &[Step]) -> Vec<Step> {
+    let mut general = steps.to_vec();
+    if let Some(found) = root.and_then(|root| locate(edition, root, steps, None, None)) {
+        for (step, part) in general.iter_mut().zip(&found.mpath) {
+            if part == "*" && matches!(step, Step::Key(_)) {
+                *step = Step::Values;
+            }
+        }
+    }
+    general
+}
+
 /// Follows a path from a node, through references, properties, array items and the values an
 /// open object allows. It stops at oneOf, and gives None for a path the schema does not describe.
 /// In a view, each node on the way, and each schema it references, has its matching mutations

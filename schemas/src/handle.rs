@@ -6,7 +6,7 @@ use crate::engine::{self, Followed, Matcher, Position, Run, Validator};
 use crate::form_data;
 use crate::issues::{ParseError, Read, SchemaError, SchemaIssue, SchemaResult};
 use crate::keywords::Reader;
-use crate::messages::{self, Lookup, MessageInfo, Sources};
+use crate::messages::{self, Lookup, MessageInfo, Scope, Sources};
 use crate::paths::{self, PathPart, PathTree, Step, MAX_PATH_STEPS};
 use crate::reading::Reading;
 use crate::store::{self, Edition, Moment, Ready, Store, Walk};
@@ -626,9 +626,9 @@ impl SchemaHandle {
             );
         let mut found = Vec::new();
         for (path, reads) in owners {
-            let (target, _) = views::canonical_read(&paths::parse(path));
+            let target = views::canonical_read(&paths::parse(path));
             for read in reads {
-                found.push((views::canonical_read(&paths::parse(read)).0, target.clone()));
+                found.push((views::canonical_read(&paths::parse(read)), target.clone()));
             }
         }
         found
@@ -674,12 +674,15 @@ impl SchemaHandle {
         let index = self.derive("dependents", BTreeMap::new(), false, |now, _| {
             views::dependents_of(self.written(&now.edition).as_deref(), &now.edition)
         });
-        let (read, indexes) = views::canonical_read(&own);
+        let now = self.store().moment();
+        let general =
+            store::with_open_keys(&now.edition, self.written(&now.edition).as_deref(), &own);
+        let read = views::canonical_read(&general);
         let mut found: Vec<String> = index
             .get(&read)
             .into_iter()
             .flatten()
-            .map(|dependent| views::place_indexes(dependent, &read, &indexes))
+            .map(|dependent| views::place_dependent(dependent, &read, &own))
             .collect();
         // What a check in code or an option source reads makes its field one to validate again. A
         // check reads every row its reads name, so its field stays every row's, and one that reads
@@ -698,9 +701,9 @@ impl SchemaHandle {
         // looked up, not the whole index.
         let mut around = Vec::new();
         for length in (1..own.len()).rev() {
-            let (key, _) = views::canonical_read(&own[..length]);
+            let key = views::canonical_read(&general[..length]);
             for dependent in index.get(&key).into_iter().flatten() {
-                around.push(views::place_indexes(dependent, &key, &indexes));
+                around.push(views::place_dependent(dependent, &key, &own));
             }
             checked(&key, &mut around);
         }
@@ -716,7 +719,7 @@ impl SchemaHandle {
         let mut inner = Vec::new();
         for (key, dependents) in index.iter().filter(|(key, _)| within(key)) {
             for dependent in dependents {
-                inner.push(views::place_indexes(dependent, key, &indexes));
+                inner.push(views::place_dependent(dependent, key, &own));
             }
         }
         for (key, _) in checks.iter().filter(|(key, _)| within(key)) {
@@ -903,19 +906,19 @@ impl SchemaHandle {
             return given;
         }
         let mut found = Map::new();
-        let mut keep = |key: &str, value: Option<&Value>| {
+        let mut keep = |key: &str, value: Option<&Value>, listed: bool| {
             let own = match value {
                 Some(value) if value.is_null() => None,
                 value => {
                     // An optional object saved with no value, as a form keeps an untouched group,
                     // starts as one nothing was saved for, as validating reads it as absent.
                     let value = value.filter(|saved| {
-                        let optional = !self.child(key).constraints().required;
+                        let optional = listed && !self.child(key).constraints().required;
                         !(optional && self.child(key).reads_as_nothing(saved))
                     });
                     // An object nothing was saved for starts only where the object around it requires it.
                     let child = self.child(key);
-                    let optional = !child.constraints().required;
+                    let optional = listed && !child.constraints().required;
                     child.start(value, &above, written, optional)
                 }
             };
@@ -928,9 +931,11 @@ impl SchemaHandle {
             keep(
                 key,
                 given.as_ref().and_then(|given| given.get(key.as_str())),
+                true,
             );
         }
         // Any other key is one the schema allows, or one it would refuse the whole form for.
+        // Somebody added it, so it stays whatever it holds.
         if let Some(given) = &given {
             let open = self.derive("open", false, true, |now, described| {
                 derived::allows_other_keys(
@@ -941,7 +946,7 @@ impl SchemaHandle {
             if open {
                 for (key, value) in given.as_object().into_iter().flatten() {
                     if !keys.contains(key) {
-                        keep(key, Some(value));
+                        keep(key, Some(value), false);
                     }
                 }
             }
@@ -1469,12 +1474,12 @@ impl SchemaHandle {
     /// For a list's item, the title of the nearest list around it that has one, which an item
     /// without a title of its own takes in its issues.
     fn list_title(
-        &self,
         edition: &Edition,
         root: &Value,
+        steps: &[Step],
+        start: Option<(&[String], &[Scope])>,
         walk: Option<&Walk<'_>>,
     ) -> Option<String> {
-        let steps = &self.inner.steps;
         // Looking through every list around a place costs the square of its path, which a request chooses.
         if steps.len() > MAX_PATH_STEPS {
             return None;
@@ -1482,7 +1487,7 @@ impl SchemaHandle {
         let mut end = steps.len();
         while end > 0 && matches!(steps[end - 1], Step::Index(_) | Step::Items) {
             end -= 1;
-            let list = store::locate(edition, root, &steps[..end], None, walk)?;
+            let list = store::locate(edition, root, &steps[..end], start, walk)?;
             if let Some(title) = engine::title_of(&list.node, edition) {
                 return Some(title);
             }
@@ -1556,7 +1561,13 @@ impl SchemaHandle {
                             lookup: engine::lookup(
                                 field.mpath,
                                 field.scopes,
-                                self.list_title(edition, root_node, walk.as_ref()),
+                                Self::list_title(
+                                    edition,
+                                    root_node,
+                                    &self.inner.steps,
+                                    None,
+                                    walk.as_ref(),
+                                ),
                                 None,
                             ),
                             required: field.required,
@@ -1656,7 +1667,7 @@ impl SchemaHandle {
                 })
             })
             .flatten();
-        let list_title = self.list_title(edition, root_node, Some(&walk));
+        let list_title = Self::list_title(edition, root_node, &self.inner.steps, None, Some(&walk));
         let around = field.around.map(|end| {
             (
                 Arc::clone(&values),
@@ -1853,10 +1864,7 @@ impl SchemaHandle {
                 run,
                 &Position::detached(Vec::new(), located.lookup.clone(), around).with_value_key(
                     // A value of an open object carries its key in its issues, as validating the whole value does.
-                    match (self.inner.steps.last(), located.lookup.mpath.last()) {
-                        (Some(Step::Key(key)), Some(last)) if last == "*" => Some(key.clone()),
-                        _ => None,
-                    },
+                    open_key(self.inner.steps.last(), &located.lookup.mpath),
                 ),
             );
         }
@@ -1998,31 +2006,22 @@ impl SchemaHandle {
             adjust,
             open: false,
         });
-        let field = store::locate(
-            edition,
-            &located.node,
-            &paths::steps_of(&path),
-            Some((&found.mpath, &found.scopes)),
-            walk.as_ref(),
-        );
+        let steps = paths::steps_of(&path);
+        let start = Some((found.mpath.as_slice(), found.scopes.as_slice()));
+        let field = store::locate(edition, &located.node, &steps, start, walk.as_ref());
+        // An item without a title of its own takes its list's, as the rules' issues do.
+        let list_title = Self::list_title(edition, &located.node, &steps, start, walk.as_ref())
+            .or_else(|| {
+                path.iter()
+                    .all(|part| matches!(part, PathPart::Index(_)))
+                    .then(|| found.title.clone())
+                    .flatten()
+            });
+        let mut value_key = None;
         let lookup = match field {
             Some(field) => {
-                // An item without a title of its own takes its list's, as the rules' issues do.
-                let title = engine::title_of(&field.node, edition).or_else(|| match path.last() {
-                    Some(PathPart::Index(_)) => {
-                        let list = store::locate(
-                            edition,
-                            &located.node,
-                            &paths::steps_of(&path[..path.len() - 1]),
-                            Some((&found.mpath, &found.scopes)),
-                            walk.as_ref(),
-                        );
-                        list.and_then(|list| engine::title_of(&list.node, edition))
-                            .or_else(|| (path.len() == 1).then(|| found.title.clone()).flatten())
-                    }
-                    None => found.title.clone(),
-                    _ => None,
-                });
+                let title = engine::title_of(&field.node, edition).or(list_title);
+                value_key = open_key(steps.last().or(self.inner.steps.last()), &field.mpath);
                 engine::lookup(field.mpath, field.scopes, title, None)
             }
             None => {
@@ -2044,7 +2043,7 @@ impl SchemaHandle {
             "optionSource"
         };
         params.insert(name.into(), Value::from(check.key.as_str()));
-        let at = Position::detached(path, lookup, None);
+        let at = Position::detached(path, lookup, None).with_value_key(value_key);
         let own = if code == "refineError" {
             None
         } else {
@@ -2386,6 +2385,14 @@ fn validation_answer(run: &Run<'_>, entry: Option<&Value>) -> PackageAnswer {
     };
     details.insert("issues".into(), Value::Array(issues));
     PackageAnswer::new(reason).with_details(Value::Object(details))
+}
+
+/// The key of the open object's value that a path ends at, which its issues carry.
+fn open_key(last: Option<&Step>, mpath: &[String]) -> Option<String> {
+    match (last, mpath.last()) {
+        (Some(Step::Key(key)), Some(part)) if part == "*" => Some(key.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

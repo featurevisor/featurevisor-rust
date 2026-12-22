@@ -1322,3 +1322,202 @@ fn dependents_include_what_reads_around_and_across_rows() {
     assert_eq!(handle.dependents("invites.0"), ["invites[].email"]);
     assert!(handle.dependents("invites").is_empty());
 }
+
+fn schemas_of(schemas: &str) -> Schemas {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile("1", schemas)),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    Schemas::new(&f)
+}
+
+fn messages(issues: &[featurevisor_schemas::SchemaIssue]) -> Vec<&str> {
+    issues.iter().map(|issue| issue.message.as_str()).collect()
+}
+
+#[test]
+fn a_key_of_an_open_object_has_that_keys_dependents_and_a_listed_key_its_own() {
+    let handle = schemas_of(r#"{"titles":{"hash":"t","type":"object","properties":{"en":{"type":"object","properties":{"note":{"type":"string"},"text":{"type":"string"}},"mutations":[{"key":"m","conditions":[{"input":"text","operator":"equals","value":"a"}],"operations":[{"op":"set","path":["required"],"value":["note"]}]}]}},"additionalProperties":{"type":"object","properties":{"note":{"type":"string"},"text":{"type":"string"}},"mutations":[{"key":"m","conditions":[{"input":"text","operator":"equals","value":"a"}],"operations":[{"op":"set","path":["required"],"value":["note"]}]}]}}}"#).get("titles");
+    assert_eq!(handle.dependents("nl.text"), ["nl.note"]);
+    assert_eq!(handle.dependents("en.text"), ["en.note"]);
+}
+
+#[test]
+fn a_field_of_an_optional_open_object_decides_whether_a_key_it_requires_is_asked_for() {
+    let handle = schemas_of(r#"{"page":{"hash":"p","type":"object","properties":{"titles":{"type":"object","additionalProperties":{"type":"object","properties":{"text":{"type":"string"}}},"required":["nl"]},"other":{"type":"string"}},"mutations":[{"key":"m","conditions":[{"input":"titles","operator":"exists"}],"operations":[{"op":"set","path":["required"],"value":["other"]}]}]}}"#).get("page");
+    let mut found = handle.dependents("titles.nl.text");
+    found.sort();
+    assert!(found.contains(&"titles.nl".to_string()), "{found:?}");
+}
+
+#[test]
+fn progress_counts_inside_the_values_of_an_open_object_in_name_order_after_the_fields_it_lists() {
+    let value = json!({ "en": {}, "nl": {}, "de": {}, "nl.be": {} });
+    let progress = schemas_of(r#"{"titles":{"hash":"o","type":"object","properties":{"en":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},"additionalProperties":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},"required":["en","fr"]}}"#).get("titles").with_input(&value, None).progress();
+    assert_eq!(
+        progress.required,
+        ["fr", "en.text", "de.text", "nl.text", "[\"nl.be\"].text"]
+    );
+}
+
+#[test]
+fn progress_counts_inside_a_schema_that_holds_itself_at_every_depth_the_value_reaches() {
+    let s = schemas_of(
+        r#"{"comment":{"hash":"c","type":"object","properties":{"text":{"type":"string"},"replies":{"type":"array","items":{"schema":"comment"}}},"required":["text"]},"chain":{"hash":"d","type":"object","properties":{"name":{"type":"string"},"next":{"schema":"chain"}},"required":["name","next"]}}"#,
+    );
+    let value =
+        json!({ "text": "Hello", "replies": [{ "replies": [{ "text": "Hi", "replies": [{}] }] }] });
+    assert_eq!(
+        s.get("comment").with_input(&value, None).progress().missing,
+        ["replies.0.text", "replies.0.replies.0.replies.0.text"]
+    );
+    // One that always requires itself has no end, so what nothing was entered for is not followed.
+    let chain = s
+        .get("chain")
+        .with_input(&json!({ "next": { "name": "b" } }), None);
+    assert_eq!(chain.progress().missing, ["name"]);
+}
+
+#[test]
+fn a_check_words_an_item_by_its_lists_title_however_deep_lists_nest_and_whatever_set_it() {
+    let refused =
+        |path: &str| Refinement::new(path, path, |_, _| Ok(false)).message("{title} is refused");
+    let options = HandleOptions::new()
+        .refine(refused("grid[][]"))
+        .refine(refused("tags[]"));
+    let handle = schemas_of(r#"{"form":{"hash":"f1","type":"object","properties":{"grid":{"type":"array","annotations":{"title":"Grid"},"items":{"type":"array","items":{"type":"string"}}},"tags":{"type":"array","items":{"type":"string"}}},"mutations":[{"key":"titled","conditions":"*","operations":[{"op":"set","path":["properties","tags","annotations"],"value":{"title":"Tags"}}]}]}}"#).get_with("form", options);
+    let value = json!({ "grid": [["a"]], "tags": ["a"] });
+    let result = handle.validate(&value, None);
+    assert_eq!(
+        messages(&result.issues),
+        ["Grid is refused", "Tags is refused"]
+    );
+    let view = handle.with_input(&value, None);
+    let one = view.field("grid.0.0").validate(&json!("a"), None);
+    assert_eq!(messages(&one.issues), ["Grid is refused"]);
+    let one = view.field("tags.0").validate(&json!("a"), None);
+    assert_eq!(messages(&one.issues), ["Tags is refused"]);
+}
+
+#[test]
+fn rules_entries_and_checks_name_a_lists_item_and_an_open_objects_value_alike() {
+    let worded =
+        json!({ "rows[]": { "type": "{title}, rule" }, "labels.*": { "type": "{key}, rule" } });
+    let options = HandleOptions::new()
+        .refine(Refinement::new("row", "rows[]", |_, _| Ok(false)).message("{title}, check"))
+        .refine(Refinement::new("label", "labels.*", |_, _| Ok(false)).message("{key}, check"))
+        .messages(&worded);
+    let handle = schemas_of(r#"{"form":{"hash":"f2","type":"object","properties":{"rows":{"type":"array","annotations":{"title":"Rows"},"items":{"type":"object","properties":{"by":{"type":"string"}},"issues":[{"key":"entry","conditions":[{"input":"by","operator":"equals","value":"entry"}],"message":"{title}, entry"}]}},"labels":{"type":"object","additionalProperties":{"type":"object","properties":{"by":{"type":"string"}},"issues":[{"key":"entry","conditions":[{"input":"by","operator":"equals","value":"entry"}],"message":"{key}, entry"}]}}}}}"#).get_with("form", options);
+    // An issue at a place holds back the checks of it, so each place has one.
+    let value = json!({
+        "rows": [1, { "by": "entry" }, {}],
+        "labels": { "nl": 1, "a.b": { "by": "entry" }, "de": {} },
+    });
+    let result = handle.validate(&value, None);
+    let mut found = messages(&result.issues);
+    let mut wanted = [
+        "Rows, rule",
+        "Rows, entry",
+        "nl, rule",
+        "a.b, entry",
+        "Rows, check",
+        "de, check",
+    ];
+    // A serde_json map keeps no order of its own.
+    found.sort();
+    wanted.sort();
+    assert_eq!(found, wanted);
+}
+
+#[test]
+fn a_field_validated_alone_inside_an_optional_object_that_is_empty_or_absent_is_not_required() {
+    let handle = schemas_of(r#"{"a":{"hash":"a1","type":"object","properties":{"address":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}}"#).get("a");
+    for input in [json!({}), json!({ "address": {} })] {
+        let field = handle.with_input(&input, None).field("address.city");
+        let result = field.validate(&Value::Null, None);
+        assert!(!codes(&result.issues).contains(&"required"), "{input}");
+    }
+}
+
+#[test]
+fn progress_does_not_call_a_required_key_of_an_open_object_missing_when_it_holds_an_empty_object() {
+    let s = schemas_of(
+        r#"{"any":{"hash":"o1","type":"object","additionalProperties":true,"required":["fr"]},"objects":{"hash":"o2","type":"object","additionalProperties":{"type":"object","properties":{"t":{"type":"string"}}},"required":["fr"]},"nested":{"hash":"o3","type":"object","properties":{"l":{"type":"object","required":["fr"]}},"required":["l"]}}"#,
+    );
+    for key in ["any", "objects"] {
+        let progress = s.get(key).with_input(&json!({ "fr": {} }), None).progress();
+        assert_eq!(progress.required, ["fr"], "{key}");
+        assert!(progress.missing.is_empty(), "{key}");
+    }
+    let nested = s
+        .get("nested")
+        .with_input(&json!({ "l": { "fr": {} } }), None);
+    assert!(nested.progress().missing.is_empty());
+}
+
+#[test]
+fn variants_can_be_told_apart_by_schemas_that_hold_their_constants() {
+    let handle = schemas_of(r#"{"order":{"type":"object","properties":{"pay":{"oneOf":[{"type":"object","properties":{"method":{"schema":"card","messages":{"enum":"Pay by card or bank."}},"token":{"type":"string"}},"required":["method","token"]},{"type":"object","properties":{"method":{"schema":"bank"},"iban":{"type":"string"}},"required":["method","iban"]}]}},"hash":"o1"},"card":{"hash":"k1","type":"string","const":"card"},"bank":{"hash":"k2","type":"string","const":"bank","messages":{"required":"Choose."}}}"#).get("order");
+    let said = |pay: Value| {
+        let result = handle.validate(&json!({ "pay": pay }), None);
+        messages(&result.issues)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert!(said(json!({ "method": "card", "token": "t" })).is_empty());
+    assert!(said(json!({ "method": "bank", "iban": "i" })).is_empty());
+    assert_eq!(
+        said(json!({ "method": "bank" })),
+        ["Value at \"pay.iban\" is required."]
+    );
+    assert_eq!(said(json!({ "method": "cash" })), ["Pay by card or bank."]);
+    let offered: Vec<Value> = handle
+        .field("pay.method")
+        .options()
+        .into_iter()
+        .map(|option| option.value)
+        .collect();
+    assert_eq!(offered, [json!("card"), json!("bank")]);
+}
+
+#[test]
+fn a_group_nobody_filled_in_asks_for_no_other_and_one_that_is_asked_for_does() {
+    let handle = schemas_of(r#"{"form":{"hash":"g1","type":"object","properties":{"code":{"type":"string","blank":"absent"},"billing":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},"shipping":{"type":"object","properties":{"street":{"type":"string"}},"required":["street"]},"contact":{"type":"object","properties":{"phone":{"type":"string"}},"required":["phone"]}},"dependentRequired":{"code":["shipping"],"billing":["shipping"],"shipping":["contact"]}}}"#).get("form");
+    let untouched = json!({ "billing": {}, "shipping": {}, "contact": {} });
+    let mut blank = untouched.clone();
+    blank["code"] = json!(" ");
+    for value in [&untouched, &blank] {
+        let result = handle.validate(value, None);
+        assert!(result.is_valid(), "{:?}", result.issues);
+        assert_eq!(result.value(value), Some(&json!({})));
+    }
+    let asked = json!({ "billing": { "name": "Ada" }, "shipping": {}, "contact": {} });
+    let mut found: Vec<(String, String)> = handle
+        .validate(&asked, None)
+        .issues
+        .iter()
+        .map(|issue| (issue.code.clone(), issue.field()))
+        .collect();
+    let required = |field: &str| ("required".to_string(), field.to_string());
+    // A serde_json map keeps no order of its own, so neither do the issues.
+    found.sort();
+    assert_eq!(
+        found,
+        [required("contact.phone"), required("shipping.street")]
+    );
+}
+
+#[test]
+fn a_key_added_to_an_open_object_is_still_there_when_the_form_opens_again() {
+    let handle = schemas_of(r#"{"form":{"hash":"g2","type":"object","properties":{"cover":{"type":"object","properties":{"title":{"type":"string","blank":"absent"}}},"pages":{"type":"object","additionalProperties":{"type":"object","properties":{"title":{"type":"string","blank":"absent"}}}}}}}"#).get("form");
+    let pages = json!({ "en": { "title": "Hello" }, "nl": { "title": "" } });
+    let saved = json!({ "cover": { "title": "" }, "pages": pages });
+    assert_eq!(
+        handle.starting_values(Some(&saved), None),
+        json!({ "pages": pages })
+    );
+    let added = json!({ "pages": { "nl": {} } });
+    assert_eq!(handle.starting_values(Some(&added), None), added);
+}

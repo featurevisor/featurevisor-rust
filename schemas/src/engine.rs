@@ -2163,8 +2163,9 @@ fn compile_issues(node: &Value, edition: &Edition, rules: Validator) -> Validato
                     &mut Vec::new(),
                 );
             }
+            // An entry about the node itself is titled, and names its key, as the node's rules are.
             let title = if parts.is_empty() {
-                at.title()
+                at.title().or_else(|| at.list_title.map(str::to_string))
             } else {
                 field
                     .as_ref()
@@ -2183,7 +2184,8 @@ fn compile_issues(node: &Value, edition: &Edition, rules: Validator) -> Validato
                     values::string(entry, "message").map(str::to_string),
                 ),
                 None,
-            );
+            )
+            .with_value_key(at.value_key().filter(|_| parts.is_empty()));
             let key = values::child(entry, "key").cloned().unwrap_or(Value::Null);
             // The entry's own params, read only now that it reports, never over `refine` or `title`.
             let mut found = values::map(entry, "params")

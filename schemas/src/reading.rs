@@ -31,6 +31,37 @@ fn required_of(node: &Value, value: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Of an object's keys whose own object holds nothing, as a form's untouched group does, those
+/// that nothing asks for, which are not there. One that is asked for is there, and so can bring
+/// others in turn.
+fn not_asked_for<'k>(
+    node: &Value,
+    value: &Map<String, Value>,
+    mut left: Vec<&'k String>,
+) -> Vec<&'k String> {
+    let mut held = value.clone();
+    for key in &left {
+        held.remove(*key);
+    }
+    let mut held = Value::Object(held);
+    loop {
+        let before = left.len();
+        let required = required_of(node, &held);
+        left.retain(|key| {
+            if !required.contains(*key) {
+                return true;
+            }
+            if let (Some(held), Some(found)) = (held.as_object_mut(), value.get(*key)) {
+                held.insert((*key).clone(), found.clone());
+            }
+            false
+        });
+        if left.is_empty() || left.len() == before {
+            return left;
+        }
+    }
+}
+
 /// The branch of a `oneOf` that took a value, and the value as it read it, where it differs.
 type Taken = (Value, Option<Rc<Value>>);
 
@@ -124,6 +155,7 @@ impl<'a> Reading<'a> {
         let properties = values::map(node, "properties");
         let additional = values::child(node, "additionalProperties");
         let mut copy: Option<Map<String, Value>> = None;
+        let mut empty: Vec<&String> = Vec::new();
         for (key, given) in object {
             let Some(field) = properties
                 .and_then(|properties| properties.get(key))
@@ -137,15 +169,13 @@ impl<'a> Reading<'a> {
                     && resolve_node(field, self.edition, None)
                         .is_some_and(|found| values::string(&found, "blank") == Some("absent")));
             let found = (!absent).then(|| self.read_at(field, given, depth, 0));
-            // An optional object left with no values, as a form's untouched group is, is not there.
-            let absent = absent
-                || found.as_ref().is_some_and(|found| {
-                    found.as_object().is_some_and(|map| map.is_empty())
-                        && properties.is_some_and(|properties| properties.contains_key(key))
-                        && crate::views::holds_object(field, self.edition)
-                        && !required_of(node, value).contains(key)
-                });
-            let found = if absent { None } else { found };
+            if found.as_ref().is_some_and(|found| {
+                found.as_object().is_some_and(|map| map.is_empty())
+                    && properties.is_some_and(|properties| properties.contains_key(key))
+                    && crate::views::holds_object(field, self.edition)
+            }) {
+                empty.push(key);
+            }
             if matches!(found, Some(Cow::Borrowed(_))) {
                 continue;
             }
@@ -155,6 +185,15 @@ impl<'a> Reading<'a> {
                     copy.insert(key.clone(), found.into_owned());
                 }
                 None => {
+                    copy.remove(key);
+                }
+            }
+        }
+        if !empty.is_empty() {
+            let untouched = not_asked_for(node, copy.as_ref().unwrap_or(object), empty);
+            if !untouched.is_empty() {
+                let copy = copy.get_or_insert_with(|| object.clone());
+                for key in untouched {
                     copy.remove(key);
                 }
             }
