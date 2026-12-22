@@ -1090,21 +1090,21 @@ let value = sign_up.from_form_body("displayName=Ada&country=nl", None);
 let result = sign_up.validate(&value, None);
 ```
 
-| Form data                                      | Value                                    |
-| ---------------------------------------------- | ---------------------------------------- |
-| Names such as `address.city` or `items.0.name` | Nested objects and arrays                |
-| A name given several times, or `tags[]`        | An array, for an array field             |
-| An empty string                                | Missing, or `null` for a nullable field  |
-| An `integer` field                             | The number its sign and digits spell, so `55.000` and `1e3` stay text its type refuses |
-| A `number` field                               | The decimal its text spells, with a point and an exponent, or the text |
-| A number too large to hold, such as an ID      | The text, which the field's type refuses |
-| `on` or `true` in a `boolean` field            | `true`                                   |
-| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing     |
-| A name the schema does not describe            | Left out, such as a submit button's      |
-| A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
-| A row of objects with every input empty        | `{}`, so the row posted stays            |
-| An empty text named by its index in a list     | An empty string, so it keeps its place   |
-| A `__proto__`, `prototype` or `constructor` step | Left out, so no name reaches a prototype |
+| Form data                                        | Value                                                                                  |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| Names such as `address.city` or `items.0.name`   | Nested objects and arrays                                                              |
+| A name given several times, or `tags[]`          | An array, for an array field                                                           |
+| An empty string                                  | Missing, or `null` for a nullable field that is no list                                |
+| An `integer` field                               | The number its sign and digits spell, so `55.000` and `1e3` stay text its type refuses |
+| A `number` field                                 | The decimal its text spells, with a point and an exponent, or the text                 |
+| A number too large to hold, such as an ID        | The text, which the field's type refuses                                               |
+| `on` or `true` in a `boolean` field              | `true`                                                                                 |
+| `false`, or a box left unchecked                 | `false`, as a checkbox sends nothing                                                   |
+| A name the schema does not describe              | Left out, such as a submit button's                                                    |
+| A required list with nothing chosen              | `[]`, as a multiple select sends nothing                                               |
+| A row of objects with every input empty          | `{}`, so the row posted stays                                                          |
+| An empty text named by its index in a list       | An empty string, so it keeps its place                                                 |
+| A `__proto__`, `prototype` or `constructor` step | Left out, so no name reaches a prototype                                               |
 
 Unchecked boxes and empty required lists read this way at every depth, inside a required object no input names too. An optional object no input names stays absent, whatever it requires, as a form that never opened it leaves it. So a form that sends nothing for the `notifications` of [Rendering forms](https://featurevisor.com/docs/use-cases/rendering-forms/#add-a-group-and-a-list) has no `notifications`, and one that ticks a box in it reads the other as `false`. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest, and `labels["member.joined"]` is one key, in form data and in `field`. An index has no cap, since the rows read are the rows posted.
 
