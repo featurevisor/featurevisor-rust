@@ -232,6 +232,16 @@ pub fn get_portable_timestamp(value: &str) -> Option<i64> {
     parse_date(value).map(|date| date.timestamp_millis())
 }
 
+/// A date as `before` and `after` read one: a date alone, such as `2026-12-24`,
+/// is midnight UTC of that day.
+fn parse_condition_date(value: &str) -> Option<DateTime<FixedOffset>> {
+    if value.len() == 10 {
+        parse_date(&format!("{value}T00:00:00Z"))
+    } else {
+        parse_date(value)
+    }
+}
+
 fn parse_date(value: &str) -> Option<DateTime<FixedOffset>> {
     if !iso_date_regex().is_match(value) {
         return None;
@@ -325,7 +335,7 @@ impl Operand for JsonValue {
     }
 
     fn date(&self) -> Option<DateTime<FixedOffset>> {
-        self.as_str().and_then(parse_date)
+        self.as_str().and_then(parse_condition_date)
     }
 
     fn equals(&self, left: &AttributeValue) -> bool {
@@ -368,7 +378,7 @@ impl Operand for AttributeValue {
     fn date(&self) -> Option<DateTime<FixedOffset>> {
         match self {
             Self::Date(date) => normalized_date(*date),
-            Self::String(value) => parse_date(value),
+            Self::String(value) => parse_condition_date(value),
             _ => None,
         }
     }
@@ -444,7 +454,7 @@ pub(crate) fn value_is_matched<R: Operand>(
         Operator::Before | Operator::After => {
             let left = context_value.and_then(|v| match v {
                 AttributeValue::Date(date) => normalized_date(*date),
-                AttributeValue::String(value) => parse_date(value),
+                AttributeValue::String(value) => parse_condition_date(value),
                 _ => None,
             });
             match (left, value.date()) {

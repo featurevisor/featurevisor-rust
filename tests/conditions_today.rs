@@ -48,7 +48,7 @@ fn datafile(schema: &str, condition: &Value) -> String {
 fn every_literal_comparison_keeps_todays_answer() {
     let fixture: Value =
         serde_json::from_str(include_str!("../conformance/conditions-today.json")).unwrap();
-    assert_eq!(fixture["version"], 1);
+    assert_eq!(fixture["version"], 2);
     let cases = fixture["cases"].as_array().unwrap();
     assert!(cases.len() > 150);
     let mut failures = Vec::new();

@@ -62,7 +62,7 @@ mod tests {
     fn portable_keys_hash_and_bucket_as_the_contract_pins_them() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../conformance/sdk-v3.json")).unwrap();
-        assert_eq!(fixture["version"], 16);
+        assert_eq!(fixture["version"], 17);
         let cases = fixture["bucketedNumbers"].as_array().unwrap();
         assert!(!cases.is_empty());
         for case in cases {

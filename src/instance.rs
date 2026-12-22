@@ -285,7 +285,12 @@ impl Featurevisor {
                     // A closed instance's modules are gone, so the callback answers alone.
                     None => {
                         let context = request.context.clone().unwrap_or_default();
-                        let scope = PackageEvaluationScope::new(&context, &|_, _| false, &|| false);
+                        let scope = PackageEvaluationScope::new(
+                            &context,
+                            &|_, _| false,
+                            &|_| None,
+                            &|| false,
+                        );
                         if !strict {
                             body(&scope);
                             return None;
@@ -407,8 +412,27 @@ impl Featurevisor {
             }
             false
         };
+        let reader = |source: &JsonValue| {
+            if failure.borrow().is_some() {
+                return None;
+            }
+            let error = match catch_unwind(AssertUnwindSafe(|| {
+                // A feature's own conditions and a variable's never see a package's readers.
+                crate::evaluate::read_source(source, &evaluated)
+            })) {
+                Ok(Ok(value)) => return value,
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => panic_message(error.as_ref()),
+            };
+            if strict {
+                *failure.borrow_mut() = Some(error);
+            } else {
+                self.report_package_error("read failed", error, request);
+            }
+            None
+        };
         let has_failed = || failure.borrow().is_some();
-        let scope = PackageEvaluationScope::new(&evaluated.context, &matcher, &has_failed);
+        let scope = PackageEvaluationScope::new(&evaluated.context, &matcher, &reader, &has_failed);
         if !strict {
             body(&scope);
             return None;

@@ -2381,6 +2381,23 @@ fn read<'a>(
     })
 }
 
+/// What a package's evaluation reads, as a `valueFrom` does: an attribute of the
+/// context, or a global or feature's variable with its path. Nothing is `None`,
+/// which a null value is not. A source written wrongly reads nothing.
+pub(crate) fn read_source(
+    source: &JsonValue,
+    options: &EvaluateOptions,
+) -> EvaluationResult<Option<JsonValue>> {
+    let Some(source) = source.as_object() else {
+        return Ok(None);
+    };
+    match read(source, options, None) {
+        Ok(read) => Ok(read.get().map(AttributeValue::to_json)),
+        Err(EvaluationError::Malformed) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Two reads compared, the other side read only when the left side has a value,
 /// since nothing can match a missing one.
 fn compare_reads(

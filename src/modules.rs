@@ -62,6 +62,7 @@ impl PackageEvaluationRequest {
 pub struct PackageEvaluationScope<'a> {
     context: &'a Context,
     matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
+    reader: &'a dyn Fn(&JsonValue) -> Option<JsonValue>,
     failed: &'a dyn Fn() -> bool,
 }
 
@@ -69,11 +70,13 @@ impl<'a> PackageEvaluationScope<'a> {
     pub(crate) fn new(
         context: &'a Context,
         matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
+        reader: &'a dyn Fn(&JsonValue) -> Option<JsonValue>,
         failed: &'a dyn Fn() -> bool,
     ) -> Self {
         Self {
             context,
             matcher,
+            reader,
             failed,
         }
     }
@@ -104,6 +107,19 @@ impl<'a> PackageEvaluationScope<'a> {
         readers: &HashMap<String, ConditionReader>,
     ) -> bool {
         (self.matcher)(conditions, readers)
+    }
+
+    /// Reads what a condition's `valueFrom` reads, in the evaluation's one
+    /// dependency session, with the entry as what asked for it: an attribute of
+    /// the scope's context (`{"attribute": "country"}`), or a global variable
+    /// (`{"variable": "limit"}`) or a feature's (`{"feature": "checkout",
+    /// "variable": "limits"}`), each with an optional `path` list. `None` is no
+    /// value, which differs from a null one. A read that fails, such as a
+    /// variable that reads itself, fails the whole of [`ModuleApi::evaluate`] and
+    /// every read and condition after it, and only itself in [`ModuleApi::read`],
+    /// with an `evaluation_error`.
+    pub fn read(&self, source: &JsonValue) -> Option<JsonValue> {
+        (self.reader)(source)
     }
 }
 
