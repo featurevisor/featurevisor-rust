@@ -259,11 +259,24 @@ pub(crate) fn fingerprint(value: &Value) -> u64 {
             Value::Object(entries) => {
                 (5u8, entries.len()).hash(state);
                 // Keys come in name order whatever the map keeps.
-                let mut sorted: Vec<(&String, &Value)> = entries.iter().collect();
-                sorted.sort_by(|first, second| first.0.cmp(second.0));
-                for (key, item) in sorted {
-                    key.hash(state);
-                    walk(item, depth + 1, state);
+                // Already in name order for the map serde_json uses unless a build keeps insertion
+                // order, so nothing is collected and sorted for the common map.
+                let ordered = entries
+                    .keys()
+                    .zip(entries.keys().skip(1))
+                    .all(|(first, second)| first < second);
+                if ordered {
+                    for (key, item) in entries {
+                        key.hash(state);
+                        walk(item, depth + 1, state);
+                    }
+                } else {
+                    let mut sorted: Vec<(&String, &Value)> = entries.iter().collect();
+                    sorted.sort_by(|first, second| first.0.cmp(second.0));
+                    for (key, item) in sorted {
+                        key.hash(state);
+                        walk(item, depth + 1, state);
+                    }
                 }
             }
         }

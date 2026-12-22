@@ -20,7 +20,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How many field handles a handle keeps.
 const HANDLES_LIMIT: usize = 1024;
@@ -118,7 +118,7 @@ struct HandleInner {
     options: Arc<HandleOptions>,
     form: Arc<HashMap<String, HashMap<String, messages::Message>>>,
     steps: Vec<Step>,
-    path: String,
+    path: OnceLock<String>,
     view: Option<Arc<View>>,
     handles: Mutex<HashMap<String, SchemaHandle>>,
     compiled: Mutex<FieldCache>,
@@ -144,18 +144,21 @@ fn copied(value: &Value) -> Value {
 
 impl SchemaHandle {
     pub(crate) fn new(core: Arc<Core>, key: &str, options: Arc<HandleOptions>) -> Self {
-        Self::build(core, key, options, Vec::new(), None)
+        let form = Arc::new(messages::form_messages(&options.messages));
+        Self::build(core, key, options, form, Vec::new(), None)
     }
 
+    /// A handle for steps of a schema. `form` is the options' messages worked out, which every
+    /// handle of the same options shares, and the path text waits until it is read.
     fn build(
         core: Arc<Core>,
         key: &str,
         options: Arc<HandleOptions>,
+        form: Arc<HashMap<String, HashMap<String, messages::Message>>>,
         steps: Vec<Step>,
         view: Option<Arc<View>>,
     ) -> Self {
-        let form = Arc::new(messages::form_messages(&options.messages));
-        let path = paths::format(&steps);
+        let path = OnceLock::new();
         Self {
             inner: Arc::new(HandleInner {
                 core,
@@ -183,7 +186,9 @@ impl SchemaHandle {
 
     /// The field's path in its schema, such as `address.city` or `items[].name`, or empty for the schema.
     pub fn path(&self) -> &str {
-        &self.inner.path
+        self.inner
+            .path
+            .get_or_init(|| paths::format(&self.inner.steps))
     }
 
     /// Its own key in the object it sits in, such as `city`, or empty for the schema itself.
@@ -315,7 +320,7 @@ impl SchemaHandle {
             |context, matcher, reader, failed| {
                 let root = store.resolve(&self.inner.key);
                 let sources = self.sources(context);
-                let adjust = views::adjuster(matcher);
+                let adjust = views::adjuster(store, matcher);
                 let shape = store.shape(&self.inner.key);
                 let reading = shape.reads_input.then(|| Reading::new(store, &adjust));
                 let mut run = Run::new(
@@ -466,6 +471,7 @@ impl SchemaHandle {
             Arc::clone(&self.inner.core),
             &self.inner.key,
             Arc::clone(&self.inner.options),
+            Arc::clone(&self.inner.form),
             self.inner.steps.clone(),
             Some(Arc::new(view)),
         )
@@ -555,7 +561,7 @@ impl SchemaHandle {
                 view.map(|view| &view.context),
                 |_, matcher, _| {
                     let adjust_view = view.map(|view| self.adjust_once(view, matcher));
-                    let adjust_plain = views::adjuster(matcher);
+                    let adjust_plain = views::adjuster(store, matcher);
                     let adjust: Adjust<'_> = match &adjust_view {
                         Some(adjust) => adjust,
                         None => &adjust_plain,
@@ -608,7 +614,7 @@ impl SchemaHandle {
             return Value::Object(Map::new());
         }
         let saved = saved.filter(|saved| !saved.is_null());
-        let above: Vec<String> = if self.inner.path.is_empty() {
+        let above: Vec<String> = if self.path().is_empty() {
             vec![self.inner.key.clone()]
         } else {
             Vec::new()
@@ -932,7 +938,7 @@ impl SchemaHandle {
             // A context of this call's own reads the input for this call alone.
             let input = match (view, &root) {
                 (Some(view), Some(root)) => {
-                    let adjust = views::adjuster(matcher);
+                    let adjust = views::adjuster(store, matcher);
                     if context.is_some() {
                         self.read_values(view, root, &adjust)
                     } else {
@@ -957,7 +963,7 @@ impl SchemaHandle {
     ) -> impl for<'n> Fn(&'n Value, Option<&Value>) -> views::Adjusted<'n> + 'a {
         let store = self.store();
         let version = format!("{} {}", store.context_version(), store.api.get_revision());
-        let adjust = views::adjuster(matcher);
+        let adjust = views::adjuster(store, matcher);
         move |node, value| {
             if !crate::mutations::has_mutations(node) {
                 return views::Adjusted {
@@ -1272,7 +1278,7 @@ impl SchemaHandle {
             let mut params = Map::new();
             params.insert("schema".into(), Value::from(self.inner.key.as_str()));
             if !self.inner.steps.is_empty() {
-                params.insert("field".into(), Value::from(self.inner.path.as_str()));
+                params.insert("field".into(), Value::from(self.path()));
             }
             engine::report(run, &Position::root(), "schemaNotFound", params, None);
             engine::translate(run, 0);
@@ -1492,6 +1498,7 @@ impl SchemaHandle {
                     Arc::clone(&self.inner.core),
                     &self.inner.key,
                     Arc::clone(&self.inner.options),
+                    Arc::clone(&self.inner.form),
                     all,
                     self.inner.view.clone(),
                 )
@@ -1655,8 +1662,8 @@ impl std::fmt::Debug for SchemaHandle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = formatter.debug_struct("SchemaHandle");
         debug.field("key", &self.inner.key);
-        if !self.inner.path.is_empty() {
-            debug.field("path", &self.inner.path);
+        if !self.path().is_empty() {
+            debug.field("path", &self.path());
         }
         debug.finish()
     }

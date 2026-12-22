@@ -30,6 +30,7 @@ pub(crate) type Adjust<'a> = &'a (dyn for<'n> Fn(&'n Value, Option<&Value>) -> A
 /// Applies a node's matching mutations. A node whose mutations cannot be applied stays as it is,
 /// since a view describes a form and validating reports the failure.
 pub(crate) fn adjuster<'a>(
+    store: &'a Store,
     matcher: Matcher<'a>,
 ) -> impl for<'n> Fn(&'n Value, Option<&Value>) -> Adjusted<'n> + 'a {
     move |node, value| {
@@ -40,9 +41,9 @@ pub(crate) fn adjuster<'a>(
             };
         }
         let id = matching_mutations(node, value.unwrap_or(&Value::Null), matcher);
-        match mutated_rules(node, &id) {
+        match store.mutated_rules(node, &id) {
             Ok(rules) => Adjusted {
-                rules: Followed::Shared(Arc::new(rules)),
+                rules: Followed::Shared(rules),
                 id,
             },
             Err(_) => Adjusted {
@@ -55,9 +56,21 @@ pub(crate) fn adjuster<'a>(
 
 /// Applies the mutations that always apply, for what describes a schema without an input.
 pub(crate) fn always<'n>(node: &'n Value, _: Option<&Value>) -> Adjusted<'n> {
-    adjuster(&|conditions: &Value, _: &featurevisor::ConditionReader| {
-        conditions.as_str() == Some("*")
-    })(node, None)
+    if !has_mutations(node) {
+        return unchanged(node, None);
+    }
+    let id = matching_mutations(
+        node,
+        &Value::Null,
+        &|conditions: &Value, _: &featurevisor::ConditionReader| conditions.as_str() == Some("*"),
+    );
+    match mutated_rules(node, &id) {
+        Ok(rules) => Adjusted {
+            rules: Followed::Shared(Arc::new(rules)),
+            id,
+        },
+        Err(_) => unchanged(node, None),
+    }
 }
 
 /// A node as it is, where no mutation applies.

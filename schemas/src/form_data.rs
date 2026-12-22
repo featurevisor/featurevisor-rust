@@ -247,18 +247,19 @@ fn settle(
         values::string(rules, "hash")
             .map_or_else(|| values::fingerprint(rules).to_string(), str::to_string)
     });
-    let (Value::Object(mut object), Some(rules), Some(self_id)) = (value.clone(), rules, self_id)
-    else {
+    let (Some(rules), Some(self_id)) = (rules, self_id) else {
         return value;
     };
+    let mut object = match value {
+        Value::Object(object) => object,
+        other => return other,
+    };
     if absent && above.contains(&self_id) {
-        return value;
+        return Value::Object(object);
     }
     let mut inside = above.to_vec();
     inside.push(self_id);
-    let properties = values::map(&rules, "properties")
-        .cloned()
-        .unwrap_or_default();
+    let properties = values::map(&rules, "properties");
     let required: Vec<String> = values::list(&rules, "required")
         .map(|list| {
             list.iter()
@@ -270,12 +271,12 @@ fn settle(
     let keys: Vec<String> = object.keys().cloned().collect();
     for key in keys {
         let child = properties
-            .get(&key)
+            .and_then(|properties| properties.get(&key))
             .or_else(|| values::child(&rules, "additionalProperties"));
         let held = object.remove(&key).unwrap_or(Value::Null);
         object.insert(key, settle(child, held, store, &inside, false));
     }
-    for (key, property) in &properties {
+    for (key, property) in properties.into_iter().flatten() {
         if object.contains_key(key) {
             continue;
         }

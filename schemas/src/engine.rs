@@ -140,7 +140,19 @@ pub(crate) struct Position<'a> {
 
 impl<'a> Position<'a> {
     pub(crate) fn root() -> Position<'static> {
-        Position::detached(Vec::new(), Lookup::default(), None)
+        // Nothing to carry, so nothing is allocated.
+        Position {
+            parent: None,
+            detached: None,
+            part: None,
+            step: None,
+            scopes: Vec::new(),
+            title: None,
+            own: None,
+            depth: 0,
+            mlen: 0,
+            around: None,
+        }
     }
 
     /// A place with its whole path and wording given.
@@ -346,7 +358,6 @@ const SHAPE_CODES: [&str; 8] = [
     "schemaNotFound",
     "format",
 ];
-const TYPES: [&str; 6] = ["string", "integer", "number", "boolean", "array", "object"];
 /// The most references a validation follows inside one another, which limits how
 /// deep a value can nest through them: a tree whose nodes each reference the tree's
 /// schema can be 128 levels deep. A loop of references at one value, which lint
@@ -997,7 +1008,17 @@ fn compile_string(node: &Value) -> Typed {
                 );
             }
         }
-        if min_length.is_some() || max_length.is_some() {
+        // The code points of text lie between a quarter of its bytes, rounded up, and all of them,
+        // so they are counted only when those bounds leave a limit unsettled.
+        let bytes = text.len();
+        let low = bytes.div_ceil(4) as f64;
+        let settled = min_length
+            .as_ref()
+            .map_or(true, |minimum| low >= minimum.as_f64().unwrap_or(0.0))
+            && max_length.as_ref().map_or(true, |maximum| {
+                (bytes as f64) <= maximum.as_f64().unwrap_or(f64::INFINITY)
+            });
+        if !settled {
             let length = code_point_length(text);
             if let Some(minimum) = min_length
                 .as_ref()
@@ -1335,17 +1356,56 @@ pub(crate) fn missing_params(key: &str, depends_on: Option<&str>) -> Map<String,
     }
 }
 
+/// An object's validators by field. A few are found by comparing names, which costs less than
+/// hashing the key of each value.
+enum Fields {
+    Few(Vec<(String, Validator)>),
+    Many(HashMap<String, Validator>),
+}
+
+impl Fields {
+    fn of(fields: Vec<(String, Validator)>) -> Self {
+        if fields.len() > 12 {
+            Self::Many(fields.into_iter().collect())
+        } else {
+            Self::Few(fields)
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Validator> {
+        match self {
+            Self::Few(fields) => fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, validate)| validate),
+            Self::Many(fields) => fields.get(key),
+        }
+    }
+}
+
 fn compile_object(node: &Value, store: &Store) -> Typed {
     let properties = values::map(node, "properties").cloned();
-    let compiled: HashMap<String, Validator> = properties
-        .iter()
-        .flatten()
-        .map(|(key, property)| (key.clone(), compile_node(property, store)))
-        .collect();
+    let compiled = Fields::of(
+        properties
+            .iter()
+            .flatten()
+            .map(|(key, property)| (key.clone(), compile_node(property, store)))
+            .collect(),
+    );
     let node = node.clone();
     // Without `dependentRequired`, what an object requires is the same for every value.
-    let required = (!values::child(&node, "dependentRequired").is_some_and(Value::is_object))
-        .then(|| required_keys(&node, &Value::Null));
+    let required =
+        (!values::child(&node, "dependentRequired").is_some_and(Value::is_object)).then(|| {
+            required_keys(&node, &Value::Null)
+                .into_iter()
+                .filter(|(key, _)| {
+                    !properties
+                        .as_ref()
+                        .and_then(|properties| properties.get(key))
+                        .is_some_and(is_excluded)
+                })
+                .collect::<Vec<_>>()
+        });
     let additional = values::child(&node, "additionalProperties").cloned();
     let open = additional == Some(Value::Bool(true));
     let compiled_additional = additional
@@ -1419,15 +1479,38 @@ fn compile_object(node: &Value, store: &Store) -> Typed {
     })
 }
 
-fn type_matches(kind: &str, value: &Value) -> bool {
-    match kind {
-        "string" => value.is_string(),
-        "integer" => value.as_number().is_some_and(values::is_integer),
-        "number" => value.is_number(),
-        "boolean" => value.is_boolean(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        _ => false,
+#[derive(Clone, Copy)]
+enum Kind {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Array,
+    Object,
+}
+
+impl Kind {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "string" => Self::String,
+            "integer" => Self::Integer,
+            "number" => Self::Number,
+            "boolean" => Self::Boolean,
+            "array" => Self::Array,
+            "object" => Self::Object,
+            _ => return None,
+        })
+    }
+
+    fn matches(self, value: &Value) -> bool {
+        match self {
+            Self::String => value.is_string(),
+            Self::Integer => value.as_number().is_some_and(values::is_integer),
+            Self::Number => value.is_number(),
+            Self::Boolean => value.is_boolean(),
+            Self::Array => value.is_array(),
+            Self::Object => value.is_object(),
+        }
     }
 }
 
@@ -1435,8 +1518,11 @@ fn type_matches(kind: &str, value: &Value) -> bool {
 /// the ones a read gave.
 struct TypedRules {
     declared: Option<Value>,
-    kind: Option<String>,
-    known: bool,
+    /// What the declared type is, none for a type the package does not know.
+    kind: Option<Kind>,
+    /// Whether the node has no keyword of a string's or a number's own, so judging its own keywords runs nothing.
+    plain_text: bool,
+    plain_number: bool,
     string: Option<Typed>,
     number: Option<Typed>,
     array: Option<Typed>,
@@ -1446,12 +1532,7 @@ struct TypedRules {
 impl TypedRules {
     fn judge(&self, value: &Value, run: &mut Run<'_>, at: &Position<'_>, rules: Option<&Value>) {
         if let Some(declared) = &self.declared {
-            let matches = self.known
-                && self
-                    .kind
-                    .as_deref()
-                    .is_some_and(|kind| type_matches(kind, value));
-            if !matches {
+            if !self.kind.is_some_and(|kind| kind.matches(value)) {
                 report(
                     run,
                     at,
@@ -1466,6 +1547,8 @@ impl TypedRules {
             }
         }
         let validate = match value {
+            Value::String(_) if rules.is_none() && self.plain_text => return,
+            Value::Number(_) if rules.is_none() && self.plain_number => return,
             Value::String(_) => &self.string,
             Value::Number(_) => &self.number,
             Value::Array(_) => &self.array,
@@ -1483,12 +1566,9 @@ impl TypedRules {
 fn compile_typed(node: &Value, store: &Store) -> (Validator, Typed) {
     // A type the package does not know, such as `null` or `"date"`, fails every value.
     let declared = values::child(node, "type").cloned();
-    let kind = declared
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let known = kind.as_deref().is_some_and(|kind| TYPES.contains(&kind));
-    let applies = |own: &[&str]| match (&declared, kind.as_deref()) {
+    let name = declared.as_ref().and_then(Value::as_str);
+    let kind = name.and_then(Kind::of);
+    let applies = |own: &[&str]| match (&declared, name) {
         (None, _) => true,
         (Some(_), Some(kind)) => own.contains(&kind),
         (Some(_), None) => false,
@@ -1499,9 +1579,20 @@ fn compile_typed(node: &Value, store: &Store) -> (Validator, Typed) {
         number: applies(&["integer", "number"]).then(|| compile_number(node)),
         array: applies(&["array"]).then(|| compile_array(node, store)),
         object: applies(&["object"]).then(|| compile_object(node, store)),
+        plain_text: !["minLength", "maxLength", "format", "pattern"]
+            .iter()
+            .any(|keyword| values::has(node, keyword)),
+        plain_number: ![
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+        ]
+        .iter()
+        .any(|keyword| values::has(node, keyword)),
         declared,
         kind,
-        known,
     });
     let own = Arc::clone(&parts);
     (
@@ -1635,7 +1726,24 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
     }
     if enumerated {
         let options = values::list(&node, "enum").cloned().unwrap_or_default();
-        return Arc::new(move |value, run, at| listed(&options, value, run, at));
+        // Text among many texts is found by hash, and anything else, or text not found, by the
+        // deep comparison, which also words the issue.
+        let without_format = !values::has(&node, "format");
+        let texts: Option<HashSet<String>> =
+            (options.len() > 4 && options.iter().all(Value::is_string)).then(|| {
+                options
+                    .iter()
+                    .filter_map(|option| option.as_str().map(str::to_string))
+                    .collect()
+            });
+        return Arc::new(move |value, run, at| {
+            if let (Some(texts), Some(text)) = (&texts, value.as_str()) {
+                if without_format && texts.contains(text) {
+                    return;
+                }
+            }
+            listed(&options, value, run, at)
+        });
     }
     own
 }

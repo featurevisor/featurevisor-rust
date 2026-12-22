@@ -450,10 +450,19 @@ pub(crate) fn choose(
     // An option source's enum names no list, so a wording that fills one in is passed over.
     let listless =
         code == "enum" && !params.contains_key("options") && !params.contains_key("titles");
-    let key = lookup.mpath.join(&SEPARATOR.to_string());
-    if let Some(form) = sources.form.get(&key).and_then(|codes| codes.get(code)) {
-        if fits(form, listless) {
-            return apply(form, params, &sources.info);
+    // The form's messages are looked up by the path as text, which is only built when it has any.
+    if !sources.form.is_empty() {
+        let mut key = String::new();
+        for (index, step) in lookup.mpath.iter().enumerate() {
+            if index > 0 {
+                key.push(SEPARATOR);
+            }
+            key.push_str(step);
+        }
+        if let Some(form) = sources.form.get(&key).and_then(|codes| codes.get(code)) {
+            if fits(form, listless) {
+                return apply(form, params, &sources.info);
+            }
         }
     }
     for scope in &lookup.scopes {

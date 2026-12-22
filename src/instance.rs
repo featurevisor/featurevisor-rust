@@ -376,15 +376,20 @@ impl Featurevisor {
             key: Some(request.key.clone()),
         });
         let failure: RefCell<Option<String>> = RefCell::new(None);
-        let evaluated = match crate::evaluate::before_modules(options.clone()) {
-            Ok(evaluated) => evaluated,
-            Err(error) => {
-                if strict {
-                    *failure.borrow_mut() = Some(error);
-                } else {
-                    self.report_package_error("beforeEvaluation failed", error, request);
+        // Without modules nothing changes the options or can fail, so they are not copied.
+        let evaluated = if options.modules.is_empty() {
+            options
+        } else {
+            match crate::evaluate::before_modules(options.clone()) {
+                Ok(evaluated) => evaluated,
+                Err(error) => {
+                    if strict {
+                        *failure.borrow_mut() = Some(error);
+                    } else {
+                        self.report_package_error("beforeEvaluation failed", error, request);
+                    }
+                    options
                 }
-                options
             }
         };
         let matcher = |conditions: &JsonValue, readers: &HashMap<String, ConditionReader>| {

@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex, RwLock};
 /// How many things the store remembers reporting, before it starts again.
 const REPORTED_LIMIT: usize = 1024;
 
+/// How many applications of mutations the store keeps, before it starts again.
+const MUTATED_LIMIT: usize = 256;
+
 const SECTION: &str = "schemas";
 const NAME: &str = "@featurevisor/schemas";
 
@@ -45,6 +48,9 @@ impl FeaturevisorModule for SchemasModule {
         false
     }
 }
+
+/// Rules with mutations applied, by the node's address and the ids, with the node they were made from.
+type Mutated = HashMap<(usize, String), (Value, Result<Arc<Value>, String>)>;
 
 /// A datafile's facts about schemas, by what they are and the schema's key, and which datafile it was.
 type Facts = (u64, HashMap<&'static str, HashMap<String, bool>>);
@@ -73,6 +79,9 @@ pub(crate) struct Store {
     /// What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
     facts: RwLock<Facts>,
     shapes: RwLock<(u64, HashMap<String, Shape>)>,
+    /// A node's rules with the mutations an id names applied, kept by the node's address and the id
+    /// with the node itself, which a hit is checked against since an address can be given again.
+    mutated: Mutex<Mutated>,
     /// How many datafiles the instance has taken, which the facts about schemas are kept for.
     generation: Arc<AtomicU64>,
     datafile_watch: Mutex<Option<Unsubscribe>>,
@@ -119,6 +128,7 @@ impl Store {
             compiled: Mutex::new(HashMap::new()),
             facts: RwLock::new((0, HashMap::new())),
             shapes: RwLock::new((0, HashMap::new())),
+            mutated: Mutex::new(HashMap::new()),
             generation,
             datafile_watch: Mutex::new(Some(datafile_watch)),
             reported: Mutex::new((String::new(), HashSet::new())),
@@ -249,6 +259,32 @@ impl Store {
         }
         shapes.1.insert(key.to_string(), found);
         found
+    }
+
+    /// A node's rules with the mutations an id names applied, which applying costs far more than
+    /// the validation they are for, so each node and id is applied once.
+    pub(crate) fn mutated_rules(&self, node: &Value, id: &str) -> Result<Arc<Value>, String> {
+        let key = (node as *const Value as usize, id.to_string());
+        if let Some((known, rules)) = self
+            .mutated
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+        {
+            if known == node {
+                return rules.clone();
+            }
+        }
+        let rules = crate::mutations::mutated_rules(node, id).map(Arc::new);
+        let mut mutated = self
+            .mutated
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if mutated.len() >= MUTATED_LIMIT {
+            mutated.clear();
+        }
+        mutated.insert(key, (node.clone(), rules.clone()));
+        rules
     }
 
     /// Whether what a schema says or accepts follows the context, through what its rules read.
