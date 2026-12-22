@@ -743,7 +743,7 @@ Validation reports every issue it finds, so a form can mark every field at once.
 | `const`, `enum`                        | The value is not one allowed                                                               |
 | `minimum`, `maximum`                   | A number is out of range                                                                   |
 | `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                         |
-| `multipleOf`                           | An integer is not a whole multiple                                                         |
+| `multipleOf`                           | A number is not a whole multiple                                                           |
 | `minLength`, `maxLength`               | A string is too short or too long                                                          |
 | `pattern`, `format`                    | A string has the wrong shape                                                               |
 | `minItems`, `maxItems`                 | An array has too few or too many items                                                     |
@@ -1089,9 +1089,13 @@ A datafile whose schema is unchanged calls nothing. `s.close()` stops every list
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, or that the `regex` crate cannot compile, such as one with lookbehind, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a check that returns an error or panics, with `schema_check_error`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed with `refineError` and one `schema_reference_depth` diagnostic. Each of these diagnostics is reported once per datafile revision.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, or that the `regex` crate cannot compile, such as one with lookbehind, fails every value with one `schema_pattern_unsupported` diagnostic. Patterns that use Unicode property escapes, such as `\p{L}`, fail closed in the same way, since lint keeps them out of the schemas a target delivers and the `regex` crate reads them by its own tables. A pattern never takes more than linear time.
 
-Patterns that use Unicode property escapes, such as `\p{L}`, fail closed in the same way, since lint keeps them out of the schemas a target delivers and the `regex` crate reads them by its own tables. A pattern never takes more than linear time.
+#### Schemas that cannot be applied
+
+A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a check that returns an error or panics, with `schema_check_error`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed with `refineError` and one `schema_reference_depth` diagnostic. Each of these diagnostics is reported once per datafile set.
+
+#### Values and keys
 
 A value is a `serde_json::Value`, so what is not JSON becomes JSON before it gets here. A struct or a record goes through `serde_json::to_value`, a decimal as whatever its `Serialize` writes, and a symbol or any other key as the text serde writes for it. Two keys that serialize to the same text are the caller's to keep apart, since `serde_json` keeps the later one. An integer too large for a double is read as the double it is, so two that a double cannot tell apart are the same and one beyond what a double holds fails `type`.
 

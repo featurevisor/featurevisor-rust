@@ -909,3 +909,73 @@ fn keeps_a_decimal_step_whole() {
         .attributes()
         .contains(&("step", "0.5".to_string())));
 }
+
+#[test]
+fn judges_a_one_of_of_references_by_what_they_say_now() {
+    let pick = r#""pick":{"hash":"p","oneOf":[{"schema":"a"},{"schema":"b"}]}"#;
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            &format!(r#"{{{pick},"a":{{"hash":"a","const":"x"}},"b":{{"hash":"b","const":"y"}}}}"#),
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    assert_eq!(
+        codes(&schemas.validate("pick", &json!("z"), None).issues),
+        ["enum"]
+    );
+    // Only a referenced schema changes, with the revision as it was.
+    f.set_datafile(
+        datafile(
+            "1",
+            &format!(
+                r#"{{{pick},"a":{{"hash":"a","const":"x"}},"b":{{"hash":"b2","type":"string"}}}}"#
+            ),
+        ),
+        true,
+    );
+    assert!(schemas.validate("pick", &json!("z"), None).is_valid());
+}
+
+#[test]
+fn reports_a_diagnostic_again_for_a_datafile_set_with_the_same_revision() {
+    let (f, seen) = instance();
+    let schemas = Schemas::new(&f);
+    assert!(!schemas.validate("broken", &json!("a"), None).is_valid());
+    assert!(!schemas.validate("broken", &json!("a"), None).is_valid());
+    let count = |seen: &Arc<Mutex<Vec<String>>>| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|code| *code == "schema_pattern_unsupported")
+            .count()
+    };
+    assert_eq!(count(&seen), 1);
+    f.set_datafile(datafile("1", SCHEMAS.replace("s1", "s2").as_str()), true);
+    assert!(!schemas.validate("broken", &json!("a"), None).is_valid());
+    assert_eq!(count(&seen), 2);
+}
+
+#[test]
+fn a_row_index_far_past_the_list_costs_nothing() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"order":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","minLength":2}}}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    let view = schemas
+        .get("order")
+        .with_input(&json!({ "items": [{ "name": "ab" }] }), None);
+    let started = std::time::Instant::now();
+    let field = view.field("items.999999999.name");
+    assert!(field.is_valid(&json!("ab"), None));
+    assert!(!field.is_valid(&json!("a"), None));
+    let _ = (field.constraints(), field.payload(), view.progress());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

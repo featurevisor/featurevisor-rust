@@ -176,6 +176,9 @@ fn map_children(node: &Value, map: &mut MapChild<'_>) -> Value {
     copy
 }
 
+/// How far past the end of a list a field's value is placed in a view's input.
+const MAX_PLACE_GAP: usize = 1024;
+
 /// Where a node of a view keeps the schemas it came through, whose references `resolve_tree` put it in place of.
 const INLINED: &str = "\u{0}inlined";
 
@@ -482,6 +485,11 @@ pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Val
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            // A row far past the end is a request's to name, so nothing is placed there and its
+            // value is judged on its own, rather than growing a list as long as the index.
+            if *index > list.len() + MAX_PLACE_GAP {
+                return Value::Array(list);
+            }
             if list.len() <= *index {
                 list.resize(*index + 1, Value::Null);
             }

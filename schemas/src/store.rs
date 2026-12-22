@@ -85,8 +85,8 @@ pub(crate) struct Store {
     /// How many datafiles the instance has taken, which the facts about schemas are kept for.
     generation: Arc<AtomicU64>,
     datafile_watch: Mutex<Option<Unsubscribe>>,
-    /// What was reported for the datafile of a revision, dropped for a new one.
-    reported: Mutex<(String, HashSet<String>)>,
+    /// What was reported for the current datafile, by the count of datafiles taken, dropped for a new one.
+    reported: Mutex<(u64, HashSet<String>)>,
     /// How often the instance's context or sticky values changed, counted from the first view on.
     context_changes: Arc<AtomicU64>,
     watching: Mutex<Vec<Unsubscribe>>,
@@ -131,7 +131,7 @@ impl Store {
             mutated: Mutex::new(HashMap::new()),
             generation,
             datafile_watch: Mutex::new(Some(datafile_watch)),
-            reported: Mutex::new((String::new(), HashSet::new())),
+            reported: Mutex::new((0, HashSet::new())),
             context_changes: Arc::new(AtomicU64::new(0)),
             watching: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
@@ -446,7 +446,7 @@ impl Store {
 
     /// Whether this is the first time of an id for the current datafile revision.
     fn once(&self, id: String) -> bool {
-        let revision = self.api.get_revision();
+        let revision = self.generation();
         let mut reported = self
             .reported
             .lock()

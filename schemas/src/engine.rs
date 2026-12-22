@@ -879,9 +879,16 @@ fn same_targets(first: &[Option<Arc<Value>>], second: &[Option<Arc<Value>>]) -> 
 }
 
 fn compile_one_of(node: &Value, store: &Store) -> Validator {
-    if is_const_list(node, store) {
+    // Whether the branches are all constants depends on the schemas a branch references, which
+    // can change without this node doing so, so it is decided on each call then.
+    let leads_through_reference = values::list(node, "oneOf")
+        .into_iter()
+        .flatten()
+        .any(|branch| values::string(branch, "schema").is_some());
+    if !leads_through_reference && is_const_list(node, store) {
         return compile_const_list(node);
     }
+    let constants = leads_through_reference.then(|| compile_const_list(node));
     let node = node.clone();
     let branch_nodes = values::list(&node, "oneOf").cloned().unwrap_or_default();
     let branches: Vec<Validator> = branch_nodes
@@ -897,6 +904,12 @@ fn compile_one_of(node: &Value, store: &Store) -> Validator {
         .all(|branch| values::string(branch, "schema").is_none())
         .then(|| select_branch(&branch_nodes, store));
     Arc::new(move |value, run, at| {
+        if let Some(constants) = &constants {
+            if is_const_list(&node, run.store) {
+                constants(value, run, at);
+                return;
+            }
+        }
         let cache = {
             let mut cache = variants.lock().unwrap_or_else(|error| error.into_inner());
             if !same_targets(&cache.targets, &targets_of(&node, run.store)) {
