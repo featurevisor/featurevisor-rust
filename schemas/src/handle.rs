@@ -22,6 +22,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 
+/// How many field handles a handle keeps.
+const HANDLES_LIMIT: usize = 1024;
+
 /// How many answers of its mutations a view keeps.
 const ADJUSTED_LIMIT: usize = 1000;
 
@@ -641,6 +644,11 @@ impl SchemaHandle {
     /// starts one level deep where nothing is saved, with what a default `written` in it holds left
     /// as it is, and goes no deeper than validating does where it is saved.
     fn start(&self, saved: Option<&Value>, above: &[String], written: bool) -> Option<Value> {
+        // A record as deep as validating allows must not need more stack than a small thread has.
+        values::deeper(|| self.start_here(saved, above, written))
+    }
+
+    fn start_here(&self, saved: Option<&Value>, above: &[String], written: bool) -> Option<Value> {
         let references = self.derive("references", Vec::new(), true, |described| {
             described
                 .map(|described| views::references_of(&described.node, self.store()))
@@ -1468,6 +1476,10 @@ impl SchemaHandle {
 
     fn handle(&self, id: String, steps: impl FnOnce() -> Vec<Step>) -> SchemaHandle {
         let mut handles = lock(&self.inner.handles);
+        // The paths a request names are its own to choose, so no more are kept than a form has fields.
+        if handles.len() >= HANDLES_LIMIT && !handles.contains_key(&id) {
+            handles.clear();
+        }
         handles
             .entry(id)
             .or_insert_with(|| {

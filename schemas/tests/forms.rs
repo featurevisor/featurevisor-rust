@@ -252,3 +252,39 @@ fn handles_and_views_are_used_from_many_threads_at_once() {
         }
     });
 }
+
+#[test]
+fn a_record_as_deep_as_validating_allows_starts_on_a_small_stack() {
+    let tree = schemas(json!({
+        "tree": {
+            "hash": "t1", "type": "object",
+            "properties": {"label": {"type": "string"}, "child": {"schema": "tree"}}
+        }
+    }))
+    .get("tree");
+    let mut saved = json!({"label": "leaf"});
+    for _ in 0..126 {
+        saved = json!({"label": "node", "child": saved});
+    }
+    let found = std::thread::Builder::new()
+        // The smallest a thread gets, where frames are as small as a release build's.
+        .stack_size(if cfg!(debug_assertions) {
+            8 << 20
+        } else {
+            256 << 10
+        })
+        .spawn(move || {
+            let valid = tree.validate(&saved, None).is_valid();
+            let view = tree.with_input(&saved, None);
+            let _ = view.payload();
+            let _ = view.progress();
+            let started = tree.starting_values(Some(&saved), None);
+            let depth = std::iter::successors(Some(&started), |value| value.get("child")).count();
+            std::mem::forget((saved, started));
+            (depth, valid)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(found, (127, true));
+}

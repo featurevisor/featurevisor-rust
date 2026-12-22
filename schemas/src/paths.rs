@@ -95,11 +95,10 @@ pub(crate) fn parse(path: &str) -> Vec<Step> {
                 steps.push(if inside.is_empty() {
                     Step::Items
                 } else {
-                    // Classified before the quotes come off, so ["0"] stays the key 0.
-                    let unquoted = inside.strip_prefix('"').unwrap_or(inside);
-                    let unquoted = unquoted.strip_prefix('\'').unwrap_or(unquoted);
-                    let unquoted = unquoted.strip_suffix('"').unwrap_or(unquoted);
-                    let unquoted = unquoted.strip_suffix('\'').unwrap_or(unquoted);
+                    // Classified before the quotes come off, so ["0"] stays the key 0. One quote of
+                    // either kind goes at each end.
+                    let unquoted = inside.strip_prefix(['"', '\'']).unwrap_or(inside);
+                    let unquoted = unquoted.strip_suffix(['"', '\'']).unwrap_or(unquoted);
                     step(inside, unquoted)
                 });
                 rest = after;

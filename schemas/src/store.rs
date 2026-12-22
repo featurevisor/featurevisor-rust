@@ -3,7 +3,7 @@
 //! changes one compiles it again and references resolve at call time.
 
 use crate::derived;
-use crate::engine::{self, Matcher, Validator};
+use crate::engine::{self, Followed, Matcher, Validator};
 use crate::keywords::Reader;
 use crate::messages::Scope;
 use crate::paths::Step;
@@ -15,10 +15,14 @@ use featurevisor::{
     LogLevel, ModuleApi, PackageAnswer, PackageEvaluationRequest, Unsubscribe,
 };
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+/// How many things the store remembers reporting, before it starts again.
+const REPORTED_LIMIT: usize = 1024;
 
 const SECTION: &str = "schemas";
 const NAME: &str = "@featurevisor/schemas";
@@ -195,7 +199,8 @@ impl Store {
         let entry = self.entry(key)?;
         Some(match values::string(&entry, "hash") {
             Some(hash) => format!("hash:{hash}"),
-            None => format!("entry:{:p}", Arc::as_ptr(&entry)),
+            // By what the entry holds, since the address of one that is dropped can be given to the next.
+            None => format!("content:{:x}", values::fingerprint(&entry)),
         })
     }
 
@@ -228,13 +233,14 @@ impl Store {
                 }
             }
         }
-        let found = self
-            .entry(key)
-            .map(|entry| Shape {
-                reads_input: views::reads_input(&entry, self),
-                always_changes: views::always_changes(&entry, self),
-            })
-            .unwrap_or_default();
+        // A key the datafile lacks is asked of again, so asking for keys keeps nothing.
+        let Some(entry) = self.entry(key) else {
+            return Shape::default();
+        };
+        let found = Shape {
+            reads_input: views::reads_input(&entry, self),
+            always_changes: views::always_changes(&entry, self),
+        };
         let mut shapes = self
             .shapes
             .write()
@@ -379,7 +385,10 @@ impl Store {
                 }
             }
         }
-        let found = self.entry(key).is_some_and(|entry| work(&entry));
+        let Some(entry) = self.entry(key) else {
+            return false;
+        };
+        let found = work(&entry);
         let mut facts = self
             .facts
             .write()
@@ -404,6 +413,10 @@ impl Store {
             .unwrap_or_else(|error| error.into_inner());
         if reported.0 != revision {
             *reported = (revision, HashSet::new());
+        }
+        // What a request names, such as a key the datafile lacks, never grows this without bound.
+        if reported.1.len() >= REPORTED_LIMIT && !reported.1.contains(&id) {
+            reported.1.clear();
         }
         reported.1.insert(id)
     }
@@ -463,7 +476,7 @@ impl Store {
             Failure::Depth => (
                 "schema_reference_depth",
                 format!("depth {schema}"),
-                format!("Schema {name} fails the value closed, since the value is nested more than 128 references deep."),
+                format!("Schema {name} fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value."),
                 json!({ "schemaKey": schema }),
                 None,
             ),
@@ -617,22 +630,48 @@ fn has_field(node: &Value, key: &str) -> bool {
     values::map(node, "properties").is_some_and(|properties| properties.contains_key(key))
 }
 
+/// A field of a node's `properties`, borrowed from it.
+fn property_of<'r>(node: &'r Value, name: &str) -> Option<&'r Value> {
+    values::map(node, "properties")?.get(name)
+}
+
+/// The node with its matching mutations applied, borrowed where none matched.
+fn adjust_node<'r>(
+    adjust: Option<Adjust<'_>>,
+    node: &Followed<'r>,
+    value: Option<&Value>,
+) -> Followed<'r> {
+    let Some(adjust) = adjust else {
+        return node.clone();
+    };
+    match node {
+        Followed::Own(own) => match adjust(own, value).rules {
+            Cow::Borrowed(_) => Followed::Own(own),
+            Cow::Owned(changed) => Followed::Shared(Arc::new(changed)),
+        },
+        Followed::Shared(shared) => match adjust(shared, value).rules {
+            Cow::Borrowed(_) => Followed::Shared(Arc::clone(shared)),
+            Cow::Owned(changed) => Followed::Shared(Arc::new(changed)),
+        },
+    }
+}
+
 /// Follows a path from a node, through references, properties, array items and the values an
 /// open object allows. It stops at oneOf, and gives None for a path the schema does not describe.
 /// In a view, each node on the way, and each schema it references, has its matching mutations
-/// applied for the value there.
-pub(crate) fn locate(
+/// applied for the value there. What it walks is borrowed, and only the field it finds is copied.
+pub(crate) fn locate<'r>(
     store: &Store,
-    root: &Value,
+    root: &'r Value,
     steps: &[Step],
     start: Option<(&[String], &[Scope])>,
     walk: Option<&Walk>,
 ) -> Option<Location> {
-    let mut node = root.clone();
-    let mut value = walk.and_then(|walk| walk.value.clone());
+    let mut node: Followed<'r> = Followed::Own(root);
+    let mut value: Option<&Value> = walk.and_then(|walk| walk.value.as_ref());
     let mut required = false;
     let mut dependent_on: Option<String> = None;
-    let mut around: Option<Value> = None;
+    let mut around: Option<&Value> = None;
     let mut excluded = false;
     let mut open = walk.map_or(true, |walk| walk.open);
     let (mpath, scopes) = start.unwrap_or((&[], &[]));
@@ -641,15 +680,13 @@ pub(crate) fn locate(
     for (index, step) in steps.iter().enumerate() {
         let in_view = walk.is_some_and(|walk| index >= walk.start);
         let adjust = walk.filter(|_| in_view).map(|walk| walk.adjust);
-        let adjusted = |node: &Value, value: &Option<Value>| match adjust {
-            Some(adjust) => adjust(node, value.as_ref()).rules.into_owned(),
-            None => node.clone(),
-        };
+        let adjusted =
+            |node: &Followed<'r>, value: Option<&Value>| adjust_node(adjust, node, value);
         required = false;
         dependent_on = None;
         // The node's messages, then those of each schema it references, at the same depth.
         let mut seen: Vec<String> = Vec::new();
-        let mut resolved = adjusted(&node, &value);
+        let mut resolved = adjusted(&node, value);
         // A nullable branch can lead back to the node it is in, which no path goes through.
         for hops in 0.. {
             if !resolved.is_object() || hops > 2 * engine::MAX_REFERENCE_DEPTH {
@@ -664,7 +701,7 @@ pub(crate) fn locate(
             let key = values::string(&resolved, "schema").map(str::to_string);
             let mut variant = key
                 .is_none()
-                .then(|| variants::variant_for(&resolved, value.as_ref(), store))
+                .then(|| variants::variant_for(&resolved, value, store))
                 .flatten();
             if let (Some(chosen), Step::Key(name)) = (&variant, step) {
                 if !has_field(chosen, name) {
@@ -684,7 +721,7 @@ pub(crate) fn locate(
                     .flatten()
             });
             if let Some(inner) = inner {
-                resolved = adjusted(&inner, &value);
+                resolved = adjusted(&Followed::Shared(Arc::new(inner)), value);
                 continue;
             }
             if values::list(&resolved, "oneOf").is_some() {
@@ -698,8 +735,10 @@ pub(crate) fn locate(
             }
             seen.push(key);
             let target = engine::reference_of(&resolved, store)?;
-            resolved = adjusted(&target, &value);
+            resolved = adjusted(&Followed::Shared(target), value);
         }
+        // What the walk goes on from: a field of the node as it stands, borrowed where it can be.
+        let child = |found: &Value| -> Followed<'r> { Followed::Shared(Arc::new(found.clone())) };
         match step {
             Step::Key(name) => {
                 // A key the object requires is required whatever `properties` holds.
@@ -708,8 +747,7 @@ pub(crate) fn locate(
                 if !required
                     && values::child(&resolved, "dependentRequired").is_some_and(Value::is_object)
                 {
-                    let keys =
-                        engine::required_keys(&resolved, value.as_ref().unwrap_or(&Value::Null));
+                    let keys = engine::required_keys(&resolved, value.unwrap_or(&Value::Null));
                     if let Some((_, trigger)) = keys.into_iter().find(|(key, _)| key == name) {
                         required = true;
                         dependent_on = trigger;
@@ -718,32 +756,42 @@ pub(crate) fn locate(
                 if let Some(property) =
                     values::map(&resolved, "properties").and_then(|properties| properties.get(name))
                 {
-                    node = property.clone();
+                    node = match &resolved {
+                        Followed::Own(own) => Followed::Own(property_of(own, name)?),
+                        Followed::Shared(_) => child(property),
+                    };
                     excluded = excluded || engine::is_excluded(&node);
                     mpath.push(name.clone());
                 } else {
-                    node = values::child(&resolved, "additionalProperties")
-                        .filter(|additional| additional.is_object())?
-                        .clone();
+                    let additional = values::child(&resolved, "additionalProperties")
+                        .filter(|additional| additional.is_object())?;
+                    node = match &resolved {
+                        Followed::Own(own) => {
+                            Followed::Own(values::child(own, "additionalProperties")?)
+                        }
+                        Followed::Shared(_) => child(additional),
+                    };
                     mpath.push("*".into());
                 }
                 if in_view {
-                    around = value.clone();
-                    value = value
-                        .as_ref()
-                        .and_then(|value| values::child(value, name))
-                        .cloned();
+                    around = value;
+                    value = value.and_then(|value| values::child(value, name));
                 }
             }
             Step::Values => {
-                node = values::child(&resolved, "additionalProperties")
-                    .filter(|additional| additional.is_object())?
-                    .clone();
+                let additional = values::child(&resolved, "additionalProperties")
+                    .filter(|additional| additional.is_object())?;
+                node = match &resolved {
+                    Followed::Own(own) => {
+                        Followed::Own(values::child(own, "additionalProperties")?)
+                    }
+                    Followed::Shared(_) => child(additional),
+                };
                 mpath.push("*".into());
                 // * names no one value.
                 open = true;
                 if in_view {
-                    around = value.clone();
+                    around = value;
                     value = None;
                 }
             }
@@ -752,18 +800,18 @@ pub(crate) fn locate(
                 if values::string(&resolved, "type") != Some("array") {
                     return None;
                 }
-                node = values::child(&resolved, "items")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "string" }));
+                node = match (&resolved, values::child(&resolved, "items")) {
+                    (Followed::Own(own), Some(_)) => Followed::Own(values::child(own, "items")?),
+                    (Followed::Shared(_), Some(items)) => child(items),
+                    (_, None) => Followed::Shared(Arc::new(json!({ "type": "string" }))),
+                };
                 mpath.push("[]".into());
                 open = open || matches!(step, Step::Items);
                 if in_view {
                     value = match step {
                         Step::Index(at) => value
-                            .as_ref()
                             .and_then(Value::as_array)
-                            .and_then(|list| list.get(*at))
-                            .cloned(),
+                            .and_then(|list| list.get(*at)),
                         _ => None,
                     };
                 }
@@ -771,13 +819,13 @@ pub(crate) fn locate(
         }
     }
     Some(Location {
-        node,
+        node: (*node).clone(),
         mpath,
         scopes,
-        value,
+        value: value.cloned(),
         required,
         dependent_on,
-        around,
+        around: around.cloned(),
         excluded,
         open,
     })

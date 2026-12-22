@@ -601,8 +601,9 @@ fn a_schema_that_references_itself_follows_the_value_and_fails_closed_in_a_loop(
             codes(&schemas.validate("list", &json!([1]), None).issues),
             ["oneOf"]
         );
-        // A schema that only references itself would never end, so it fails closed.
-        assert!(schemas.is_valid("tree", &json!("a"), None));
+        // A schema that only references itself would never end, so it fails closed, and a branch
+        // that leads back to it at the same value fails at once, so no value is taken by both.
+        assert!(!schemas.is_valid("tree", &json!("a"), None));
         assert_eq!(
             codes(&schemas.validate("tree", &json!(1), None).issues),
             ["oneOf"]

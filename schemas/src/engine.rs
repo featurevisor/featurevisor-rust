@@ -38,6 +38,9 @@ pub(crate) struct Run<'a> {
     pub depth: usize,
     // How many variants it passes through at this point, which a schema that leads to itself needs without a value.
     pub variant_depth: usize,
+    // The references being followed, each with how deep in the value, so one that comes back to a
+    // schema at the same value fails at once, rather than after as many steps as its branches multiply to.
+    pub following: Vec<(Arc<str>, usize)>,
     // Answers conditions in the schema's package evaluation, with the context its modules leave.
     pub matcher: Matcher<'a>,
     // Reads what a keyword or an entry's param names, in the same evaluation.
@@ -83,6 +86,7 @@ impl<'a> Run<'a> {
             shapes: Vec::new(),
             depth: 0,
             variant_depth: 0,
+            following: Vec::new(),
         }
     }
 
@@ -92,6 +96,7 @@ impl<'a> Run<'a> {
             trial: true,
             failed: false,
             shapes: Vec::new(),
+            following: self.following.clone(),
             ..*self
         }
     }
@@ -268,6 +273,15 @@ pub(crate) fn is_excluded(node: &Value) -> bool {
 pub(crate) enum Followed<'a> {
     Own(&'a Value),
     Shared(Arc<Value>),
+}
+
+impl Clone for Followed<'_> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Own(value) => Self::Own(value),
+            Self::Shared(value) => Self::Shared(Arc::clone(value)),
+        }
+    }
 }
 
 impl Deref for Followed<'_> {
@@ -730,6 +744,9 @@ fn compile_one_of(node: &Value, store: &Store) -> Validator {
     })
 }
 
+/// The longest list whose items are compared in pairs for repeats.
+const SHORT_LIST: usize = 16;
+
 fn code_point_length(text: &str) -> usize {
     text.chars().count()
 }
@@ -1007,14 +1024,21 @@ fn compile_array(node: &Value, store: &Store) -> Typed {
             );
         }
         if unique {
-            // One pass, since the length of a list is the sender's to choose.
-            let mut seen: HashSet<String> = HashSet::with_capacity(count);
-            let mut text = String::new();
-            let repeated = list.iter().position(|item| {
-                text.clear();
-                values::text_of(item, 0, &mut text);
-                !seen.insert(text.clone())
-            });
+            // A short list is compared in pairs, which costs no text. A longer one is found in one
+            // pass, since the length of a list is the sender's to choose.
+            let repeated = if count <= SHORT_LIST {
+                (1..count).find(|&index| {
+                    (0..index).any(|earlier| values::same_to(&list[earlier], &list[index], 0))
+                })
+            } else {
+                let mut seen: HashSet<String> = HashSet::with_capacity(count);
+                let mut text = String::new();
+                list.iter().position(|item| {
+                    text.clear();
+                    values::text_of(item, 0, &mut text);
+                    !seen.insert(text.clone())
+                })
+            };
             if let Some(repeated) = repeated {
                 report(
                     run,
@@ -1295,10 +1319,18 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
     if let Some(reference) = values::string(node, "schema").map(str::to_string) {
         // A use that mutations around it changed keeps its own node, kept until the schema it leads to changes.
         let overridden = values::child(node, OVERRIDES).is_some();
+        let key: Arc<str> = Arc::from(reference.as_str());
         let node = node.clone();
         let used: Mutex<Option<(Arc<Value>, Validator)>> = Mutex::new(None);
         return Arc::new(move |value, run, at| {
-            if run.depth >= MAX_REFERENCE_DEPTH {
+            let level = at.path.len();
+            // A walk only goes deeper into the value, so the same key at the same depth is the same value.
+            if run.depth >= MAX_REFERENCE_DEPTH
+                || run
+                    .following
+                    .iter()
+                    .any(|(key, at_level)| *at_level == level && **key == *reference)
+            {
                 run.store.fail(run.schema, Failure::Depth);
                 report(run, at, "refineError", Map::new(), None);
                 return;
@@ -1324,7 +1356,9 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
             match resolved {
                 Some(validate) => {
                     run.depth += 1;
-                    validate(value, run, at);
+                    run.following.push((Arc::clone(&key), level));
+                    values::deeper(|| validate(value, run, at));
+                    run.following.pop();
                     run.depth -= 1;
                 }
                 None => report(
@@ -1341,9 +1375,8 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
         return compile_one_of(node, store);
     }
     let (own, of_type) = compile_typed(node, store);
-    // A listed timestamp must still be one, so its typed rules run after the value matches.
-    let typed: Option<Validator> =
-        (values::string(node, "format") == Some("date-time")).then(|| Arc::clone(&own));
+    // A listed date, timestamp or version must still be one, so its typed rules run after the value matches.
+    let typed: Option<Validator> = values::has(node, "format").then(|| Arc::clone(&own));
     if let Some(constant) = values::child(node, "const").cloned() {
         return Arc::new(move |value, run, at| {
             if !values::same(value, &constant) {

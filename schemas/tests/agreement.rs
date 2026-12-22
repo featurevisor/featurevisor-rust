@@ -91,7 +91,11 @@ fn check(case: &Value) -> Result<(), String> {
                 expected["value"]
             )
         };
+        let before = expected["value"].clone();
         let result = handle.validate(&expected["value"], None);
+        if expected["value"] != before {
+            return Err(fail("value changed", "changed".into(), "unchanged".into()));
+        }
         let actual: Vec<String> = result
             .issues
             .iter()

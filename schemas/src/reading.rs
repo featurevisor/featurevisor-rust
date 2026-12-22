@@ -70,7 +70,7 @@ impl<'a> Reading<'a> {
             return Cow::Borrowed(value);
         }
         if !matches!(value, Value::Object(_) | Value::Array(_)) {
-            return self.read_at(&target, value, depth + 1, hops);
+            return values::deeper(|| self.read_at(&target, value, depth + 1, hops));
         }
         let key = (
             values::fingerprint(value),
@@ -84,7 +84,7 @@ impl<'a> Reading<'a> {
                 .as_ref()
                 .map_or(Cow::Borrowed(value), |read| Cow::Owned(read.clone()));
         }
-        let read = self.read_at(&target, value, depth + 1, hops);
+        let read = values::deeper(|| self.read_at(&target, value, depth + 1, hops));
         let kept = match &read {
             Cow::Borrowed(_) => None,
             Cow::Owned(read) => Some(read.clone()),

@@ -208,24 +208,34 @@ impl Drop for Core {
 /// the fields. Issues at one place keep the order they came in. Validation itself promises no
 /// order, since each platform walks a value in its own.
 pub fn order_issues(issues: &[Issue], handle: &SchemaHandle) -> Vec<Issue> {
+    // The fields of each place, listed once however many issues are about it.
+    let mut listed: HashMap<Vec<PathPart>, Vec<SchemaHandle>> = HashMap::new();
     let mut ranked: Vec<(Vec<usize>, usize)> = issues
         .iter()
         .enumerate()
         .map(|(index, issue)| {
             let mut rank = Vec::with_capacity(issue.path.len());
             let mut at = Some(handle.clone());
-            for step in &issue.path {
+            for (depth, step) in issue.path.iter().enumerate() {
                 match step {
-                    PathPart::Index(index) => {
-                        rank.push(*index);
-                        at = at.map(|at| at.field(&index.to_string()));
+                    PathPart::Index(row) => {
+                        rank.push(*row);
+                        at = at.map(|at| at.field(&row.to_string()));
                     }
                     PathPart::Key(key) => {
-                        let fields = at.as_ref().map(SchemaHandle::fields).unwrap_or_default();
-                        match fields.iter().position(|field| field.name() == *key) {
-                            Some(position) => {
+                        let fields = at.as_ref().map(|at| {
+                            listed
+                                .entry(issue.path[..depth].to_vec())
+                                .or_insert_with(|| at.fields())
+                        });
+                        let found = fields.and_then(|fields| {
+                            let position = fields.iter().position(|field| field.name() == *key)?;
+                            Some((position, fields[position].clone()))
+                        });
+                        match found {
+                            Some((position, field)) => {
                                 rank.push(position);
-                                at = Some(fields[position].clone());
+                                at = Some(field);
                             }
                             None => {
                                 // Past every field the schema describes, and nothing below it is ordered.

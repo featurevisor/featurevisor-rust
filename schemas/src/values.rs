@@ -49,7 +49,12 @@ pub(crate) fn same(first: &Value, second: &Value) -> bool {
 
 /// A number as JavaScript writes it: 2 for 2.0, 0.0001, 1e+21.
 pub(crate) fn number_text(number: &Number) -> String {
-    if number.is_i64() || number.is_u64() {
+    // Integers past what a double holds are written as the double they read as.
+    if (number.is_i64() || number.is_u64())
+        && number
+            .as_f64()
+            .is_some_and(|value| value.abs() < 9_007_199_254_740_992.0)
+    {
         return number.to_string();
     }
     let value = number.as_f64().unwrap_or(0.0);
@@ -143,6 +148,12 @@ pub(crate) fn map<'a>(node: &'a Value, key: &str) -> Option<&'a Map<String, Valu
     child(node, key)?.as_object()
 }
 
+/// Runs a step of a walk that goes deeper, on a new stack where the one it has is nearly used, so
+/// a value as deep as validating allows needs no more of a small thread's stack than a shallow one.
+pub(crate) fn deeper<T>(step: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(128 * 1024, 1024 * 1024, step)
+}
+
 /// Whether a character is white space as JavaScript's `\s` and `trim` read it.
 pub(crate) fn is_space(character: char) -> bool {
     matches!(character,
@@ -160,6 +171,32 @@ const MAX_TEXT_DEPTH: usize = 1024;
 
 /// A value as text that two values share when `same` calls them the same, so a repeat in a
 /// long list is found in one pass over it. Keys are sorted, numbers are written by value.
+/// Whether two values are the same, as `same` says, with any past what a schema reads taken as the
+/// same, as `text_of` takes them, so a hostile value cannot run the stack out.
+pub(crate) fn same_to(first: &Value, second: &Value, depth: usize) -> bool {
+    if depth > MAX_TEXT_DEPTH {
+        return true;
+    }
+    match (first, second) {
+        (Value::Array(first), Value::Array(second)) => {
+            first.len() == second.len()
+                && first
+                    .iter()
+                    .zip(second)
+                    .all(|(first, second)| same_to(first, second, depth + 1))
+        }
+        (Value::Object(first), Value::Object(second)) => {
+            first.len() == second.len()
+                && first.iter().all(|(key, item)| {
+                    second
+                        .get(key)
+                        .is_some_and(|other| same_to(item, other, depth + 1))
+                })
+        }
+        _ => same(first, second),
+    }
+}
+
 pub(crate) fn text_of(value: &Value, depth: usize, out: &mut String) {
     if depth > MAX_TEXT_DEPTH {
         out.push('…');
@@ -190,7 +227,11 @@ pub(crate) fn text_of(value: &Value, depth: usize, out: &mut String) {
             }
             out.push('}');
         }
-        Value::Number(number) => out.push_str(&number_text(number)),
+        // Numbers are doubles, so two integers a double cannot tell apart are the same.
+        Value::Number(number) => match number.as_f64().and_then(Number::from_f64) {
+            Some(number) => out.push_str(&number_text(&number)),
+            None => out.push_str(&number.to_string()),
+        },
         Value::String(text) => out.push_str(&quote(text)),
         other => out.push_str(&other.to_string()),
     }

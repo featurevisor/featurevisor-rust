@@ -50,13 +50,9 @@ fn constraints_at(view: &SchemaHandle, path: &Value) -> Value {
         return json!({});
     };
     let Some(last) = path.last() else {
+        // An object has no constraints of its own, only its fields have.
         return if view.render_as().as_deref() == Some("object") {
-            Value::Object(
-                view.field_constraints()
-                    .iter()
-                    .map(|(name, constraints)| (name.clone(), constraints_map(constraints)))
-                    .collect(),
-            )
+            json!({})
         } else {
             constraints_map(&view.constraints())
         };

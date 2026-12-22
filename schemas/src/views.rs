@@ -111,10 +111,30 @@ fn kids(node: &Value) -> Vec<Kid<'_>> {
 
 /// A copy of a node with each child mapped.
 fn map_children(node: &Value, map: &mut MapChild<'_>) -> Value {
-    let mut copy = node.clone();
+    // Copies what is not a child, so each level of a tree is copied once rather than once for every level above it.
+    let Some(own) = node.as_object() else {
+        return node.clone();
+    };
+    let object: Map<String, Value> = own
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "properties" | "items" | "additionalProperties" | "oneOf"
+            )
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut copy = Value::Object(object);
     let Some(object) = copy.as_object_mut() else {
         return copy;
     };
+    // A child that is no schema, such as `additionalProperties: true`, stays as it is.
+    for key in ["properties", "items", "additionalProperties", "oneOf"] {
+        if let Some(kept) = own.get(key) {
+            object.insert(key.to_string(), kept.clone());
+        }
+    }
     if let Some(properties) = values::map(node, "properties") {
         let mapped: Map<String, Value> = properties
             .iter()
@@ -202,13 +222,13 @@ pub(crate) fn resolve_tree(
     // How many variants of itself the walk has passed through at this value.
     hops: usize,
 ) -> Value {
-    let adjusted = adjust(node, value).rules.into_owned();
+    let adjusted = adjust(node, value).rules;
     if !adjusted.is_object() {
-        return adjusted;
+        return adjusted.into_owned();
     }
-    let mut current = match read {
+    let mut current: Cow<'_, Value> = match read {
         Some(read) if !read_keywords(&adjusted).is_empty() || is_default_read(&adjusted) => {
-            describe_keywords(&adjusted, read, around)
+            Cow::Owned(describe_keywords(&adjusted, read, around))
         }
         _ => adjusted,
     };
@@ -235,7 +255,7 @@ pub(crate) fn resolve_tree(
                 .into_iter()
                 .map(|(key, _)| Value::String(key))
                 .collect();
-            if let Some(map) = current.as_object_mut() {
+            if let Some(map) = current.to_mut().as_object_mut() {
                 map.insert("required".into(), Value::Array(required));
             }
         }
@@ -269,7 +289,7 @@ pub(crate) fn resolve_tree(
         .then(|| reference_of(&current, store))
         .flatten();
     let Some(target) = target else {
-        return current;
+        return current.into_owned();
     };
     let mut nested = seen.to_vec();
     nested.push(key.clone());

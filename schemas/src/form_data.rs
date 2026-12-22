@@ -16,6 +16,9 @@ fn number_text() -> &'static Regex {
     })
 }
 
+/// The most steps a name can have, past which it names no field.
+const MAX_STEPS: usize = 256;
+
 /// What a list that is not there yet leaves in its place until the gaps are closed.
 fn hole() -> Value {
     Value::Object(Map::from_iter([("\u{0}hole".to_string(), Value::Null)]))
@@ -325,7 +328,9 @@ pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: 
     let mut room = entries.len();
     for (name, raw) in entries {
         let mut steps = paths::parse(name);
+        // No form is as deep as this, and a name is a request's to make as long as it likes.
         if steps.is_empty()
+            || steps.len() > MAX_STEPS
             || steps
                 .iter()
                 .any(|step| matches!(step, Step::Index(index) if *index >= entries.len()))
