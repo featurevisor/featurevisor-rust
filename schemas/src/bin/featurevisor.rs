@@ -40,6 +40,14 @@ fn constraints_map(constraints: &FieldConstraints) -> Value {
     if constraints.multiple {
         found.insert("multiple".into(), json!(true));
     }
+    for (name, value) in [
+        ("minItems", constraints.min_items),
+        ("maxItems", constraints.max_items),
+    ] {
+        if let Some(value) = value {
+            found.insert(name.into(), json!(value));
+        }
+    }
     Value::Object(found)
 }
 
@@ -79,6 +87,45 @@ fn constraints_at(view: &SchemaHandle, path: &Value) -> Value {
         .map_or_else(|| json!({}), constraints_map)
 }
 
+/// The fields a view leaves out, as `expectedExcluded` lists them: every field of each object the
+/// value holds, the root included, and each key it holds besides, such as one of another variant,
+/// and each row of each list it holds. An excluded field is listed, and nothing inside it. A field
+/// the value lacks is listed when excluded, but an object or a list it lacks is not walked.
+fn excluded_in(
+    handle: &SchemaHandle,
+    value: &Value,
+    path: &mut Vec<Value>,
+    found: &mut Vec<Value>,
+) {
+    if value.is_object() || path.is_empty() {
+        let mut keys: Vec<String> = handle.fields().iter().map(SchemaHandle::name).collect();
+        for key in value.as_object().into_iter().flat_map(Map::keys) {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        for key in keys {
+            let child = handle.field(&key);
+            let own = value.get(&key);
+            path.push(json!(key));
+            if child.excluded() {
+                found.push(Value::Array(path.clone()));
+            } else if let Some(own) = own.filter(|own| own.is_object() || own.is_array()) {
+                excluded_in(&child, own, path, found);
+            }
+            path.pop();
+        }
+    } else if let (Value::Array(rows), Some("list")) = (value, handle.render_as()) {
+        for (index, row) in rows.iter().enumerate() {
+            if row.is_object() || row.is_array() {
+                path.push(json!(index));
+                excluded_in(&handle.field(&index.to_string()), row, path, found);
+                path.pop();
+            }
+        }
+    }
+}
+
 /// The issues a value has, as a test result shows them, without the schema key every issue
 /// repeats, and what a form reads at each path a spec expects constraints for, once the schema's
 /// handle has the value.
@@ -108,17 +155,15 @@ fn validate(f: &Featurevisor, schema: &str, value: &Value, paths: &[Value]) -> S
             Value::Object(described)
         })
         .collect();
-    let constraints = if paths.is_empty() {
-        Vec::new()
-    } else {
-        let view = schemas.get(schema).with_input(value, None);
-        paths
-            .iter()
-            .map(|path| constraints_at(&view, path))
-            .collect()
-    };
+    let view = schemas.get(schema).with_input(value, None);
+    let constraints = paths
+        .iter()
+        .map(|path| constraints_at(&view, path))
+        .collect();
+    let mut excluded = Vec::new();
+    excluded_in(&view, value, &mut Vec::new(), &mut excluded);
     schemas.close();
-    SchemaChecked::new(issues, constraints)
+    SchemaChecked::new(issues, constraints).with_excluded(excluded)
 }
 
 fn main() {

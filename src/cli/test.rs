@@ -1503,6 +1503,7 @@ fn schema_assertion(
         .cloned()
         .unwrap_or_default();
     let mut found: Vec<JsonValue> = Vec::new();
+    let mut excluded_found: Vec<JsonValue> = Vec::new();
     if !datafile
         .sections
         .get("schemas")
@@ -1539,6 +1540,7 @@ fn schema_assertion(
         );
         f.close();
         found = checked.constraints;
+        excluded_found = checked.excluded;
         check_issues(assertion, &checked.issues, &mut fail);
     } else {
         fail(
@@ -1547,6 +1549,34 @@ fn schema_assertion(
             None,
         );
         return errors;
+    }
+    if let Some(expected) = assertion.get("expectedExcluded") {
+        // Every field listed, and no other, in any order.
+        let expected = expected.as_array().cloned().unwrap_or_default();
+        let text = |path: &JsonValue| path.to_string();
+        let found_text: Vec<String> = excluded_found.iter().map(text).collect();
+        let expected_text: Vec<String> = expected.iter().map(text).collect();
+        let mut lines: Vec<String> = expected_text
+            .iter()
+            .filter(|path| !found_text.contains(path))
+            .map(|path| format!("       missing: {path}"))
+            .collect();
+        lines.extend(
+            found_text
+                .iter()
+                .filter(|path| !expected_text.contains(path))
+                .map(|path| format!("       unexpected: {path}")),
+        );
+        if !lines.is_empty() {
+            fail(
+                format!(
+                    "The excluded fields differ from expectedExcluded:\n{}",
+                    lines.join("\n")
+                ),
+                JsonValue::Array(expected),
+                Some(JsonValue::Array(excluded_found.clone())),
+            );
+        }
     }
     if !expected_constraints.is_empty() {
         let lines = constraint_lines(&expected_constraints, &found);
@@ -1585,7 +1615,7 @@ fn undelivered_schema_message(
 }
 
 /// The constraints a spec can expect, in the order the contract lists them.
-const CONSTRAINT_MEMBERS: [&str; 7] = [
+const CONSTRAINT_MEMBERS: [&str; 9] = [
     "required",
     "minLength",
     "maxLength",
@@ -1593,6 +1623,8 @@ const CONSTRAINT_MEMBERS: [&str; 7] = [
     "max",
     "step",
     "multiple",
+    "minItems",
+    "maxItems",
 ];
 
 /// How each constraint a spec expects differs from what a form reads, with `undefined` for one
@@ -1883,7 +1915,78 @@ fn execute(options: &TestOptions) -> Result<TestReport, String> {
             .and_then(JsonValue::as_array)
             .ok_or_else(|| format!("Test {key:?} needs an assertions array"))?;
 
+        // A spec lint refuses fails every case without building, reading or evaluating anything for it.
+        let refusal: Vec<(Vec<JsonValue>, String)> = test
+            .get("_test")
+            .and_then(|meta| meta.get("refusal"))
+            .and_then(JsonValue::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| {
+                        let path: Vec<JsonValue> = entry
+                            .get("path")
+                            .and_then(JsonValue::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let message = entry
+                            .get("message")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_default();
+                        let place = path
+                            .iter()
+                            .map(|part| {
+                                part.as_str()
+                                    .map_or_else(|| part.to_string(), str::to_string)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        let text = if place.is_empty() {
+                            format!("{source}: {message}")
+                        } else {
+                            format!("{source}, {place}: {message}")
+                        };
+                        (path, text)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let refused = |path: Vec<JsonValue>, message: String| ReportError {
+            message,
+            error_type: Some("spec".into()),
+            path: Some(path),
+            expected: None,
+            actual: None,
+            details: Some(json!({ "code": "invalid_test_spec" })),
+        };
+
         for assertion in assertions {
+            if !refusal.is_empty() {
+                let (id, matrix_values, _) = case_metadata(assertion)?;
+                cases.push(CaseResult {
+                    id: id.clone(),
+                    description: assertion
+                        .get("description")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string),
+                    environment: None,
+                    target: None,
+                    context: JsonValue::Object(Map::new()),
+                    matrix_values,
+                    passed: false,
+                    errors: refusal
+                        .iter()
+                        .map(|(path, text)| refused(path.clone(), text.clone()))
+                        .collect(),
+                    rerun: rerun(
+                        &id,
+                        options.common.project_directory_path.as_deref(),
+                        set.as_deref(),
+                        &unique_targets(options.common.target.clone()),
+                    ),
+                });
+                continue;
+            }
             if assertion
                 .get("target")
                 .and_then(JsonValue::as_str)
@@ -1940,6 +2043,28 @@ fn execute(options: &TestOptions) -> Result<TestReport, String> {
                 errors,
                 rerun: rerun(
                     &id,
+                    options.common.project_directory_path.as_deref(),
+                    set.as_deref(),
+                    &unique_targets(options.common.target.clone()),
+                ),
+            });
+        }
+        if cases.is_empty() && !refusal.is_empty() {
+            // A spec without an expanded assertion fails as one case.
+            cases.push(CaseResult {
+                id: String::new(),
+                description: None,
+                environment: None,
+                target: None,
+                context: JsonValue::Object(Map::new()),
+                matrix_values: JsonValue::Object(Map::new()),
+                passed: false,
+                errors: refusal
+                    .iter()
+                    .map(|(path, text)| refused(path.clone(), text.clone()))
+                    .collect(),
+                rerun: rerun(
+                    "",
                     options.common.project_directory_path.as_deref(),
                     set.as_deref(),
                     &unique_targets(options.common.target.clone()),

@@ -21,8 +21,11 @@ pub struct SchemaChecked {
     /// set the rule, `message` and `params`, in the order validation found them.
     pub issues: Vec<serde_json::Value>,
     /// The constraints a form reads at each field a spec expects some for, as an object with
-    /// the names a spec uses: `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`.
+    /// the names a spec uses: `required`, `minLength`, `maxLength`, `min`, `max`, `step`, `multiple`,
+    /// `minItems` and `maxItems`.
     pub constraints: Vec<serde_json::Value>,
+    /// The fields the view of the value leaves out, each a path of keys and row indexes.
+    pub excluded: Vec<serde_json::Value>,
 }
 
 impl SchemaChecked {
@@ -31,7 +34,14 @@ impl SchemaChecked {
         Self {
             issues,
             constraints,
+            excluded: Vec::new(),
         }
+    }
+
+    /// The same with the fields the view of the value leaves out.
+    pub fn with_excluded(mut self, excluded: Vec<serde_json::Value>) -> Self {
+        self.excluded = excluded;
+        self
     }
 }
 
