@@ -250,8 +250,8 @@ fn placed_steps(steps: &[Step], places: Option<&RowPlaces>) -> Vec<Step> {
             }
             Step::Index(index) => {
                 let rows = at.and_then(|at| at.rows.as_ref());
-                let position =
-                    rows.and_then(|(order, _)| order.iter().position(|each| each == index));
+                // The indexes are sorted, so a body of many rows is never searched through for each name.
+                let position = rows.and_then(|(order, _)| order.binary_search(index).ok());
                 at = rows.and_then(|(_, places)| places.get(index));
                 match position {
                     None => Step::Items,
