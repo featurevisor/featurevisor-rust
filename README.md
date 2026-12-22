@@ -836,7 +836,7 @@ A handle is one schema as an object your code holds: it validates, and describes
 
 `field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
 
-A field's handle reads a blank value as a missing field, so `sign_up.field("taxId").validate(&Value::Null, None)` passes and `sign_up.field("displayName").validate(&Value::Null, None)` reports `required`, since `signUp` requires a display name. Before the datafile has arrived, or when its target does not deliver the schema, `hash()` is `None`, so a form can wait for it.
+Form libraries validate an empty field by passing no value, and Rust has none apart from `Value::Null`. So a field's handle reads `Value::Null` as the rules read it, as missing, as [Count an empty input as missing](https://featurevisor.com/docs/schemas/#count-an-empty-input-as-missing) says, unless the field says `blank: value`. `sign_up.field("taxId").validate(&Value::Null, None)` passes, `sign_up.field("displayName").validate(&Value::Null, None)` reports `required`, since `signUp` requires a display name, and `sign_up.field("password").validate(&Value::Null, None)` reports `type`, since its `blank: value` keeps null as a value, which is not text. Before the datafile has arrived, or when its target does not deliver the schema, `hash()` is `None`, so a form can wait for it.
 
 ### Read constraints and choices
 
