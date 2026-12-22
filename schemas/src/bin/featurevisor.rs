@@ -51,6 +51,24 @@ fn constraints_map(constraints: &FieldConstraints) -> Value {
     Value::Object(found)
 }
 
+/// A field path written from its steps, never by joining them with dots: a key is quoted in
+/// brackets so it reads as that one key whatever it holds, and an index follows a dot.
+fn field_path(steps: &[Value]) -> String {
+    let mut text = String::new();
+    for step in steps {
+        match step.as_str() {
+            Some(key) => text.push_str(&format!("[{}]", json!(key))),
+            None => {
+                if !text.is_empty() {
+                    text.push('.');
+                }
+                text.push_str(&step.to_string());
+            }
+        }
+    }
+    text
+}
+
 /// A field's constraints as a form reads them from a view: the object holding it lists them by
 /// key, so a row's field reads its row's, and the value itself has its own.
 fn constraints_at(view: &SchemaHandle, path: &Value) -> Value {
@@ -70,20 +88,25 @@ fn constraints_at(view: &SchemaHandle, path: &Value) -> Value {
         return json!({});
     };
     let parent = if path.len() > 1 {
-        let steps: Vec<String> = path[..path.len() - 1]
-            .iter()
-            .map(|step| {
-                step.as_str()
-                    .map_or_else(|| step.to_string(), str::to_string)
-            })
-            .collect();
-        view.field(&steps.join("."))
+        view.field(&field_path(&path[..path.len() - 1]))
     } else {
         view.clone()
     };
+    // How a handle writes the key: quoted where a path would read it otherwise.
+    let reads_as_index = name == "0"
+        || (name.len() <= 9
+            && !name.starts_with('0')
+            && !name.is_empty()
+            && name.bytes().all(|byte| byte.is_ascii_digit()));
+    let written =
+        if name.is_empty() || name == "*" || name.contains(['.', '[', ']']) || reads_as_index {
+            format!("[{}]", json!(name))
+        } else {
+            name.to_string()
+        };
     parent
         .field_constraints()
-        .get(name)
+        .get(&written)
         .map_or_else(|| json!({}), constraints_map)
 }
 
@@ -105,7 +128,7 @@ fn excluded_in(
             }
         }
         for key in keys {
-            let child = handle.field(&key);
+            let child = handle.field(&field_path(&[json!(key)]));
             let own = value.get(&key);
             path.push(json!(key));
             if child.excluded() {
@@ -119,7 +142,12 @@ fn excluded_in(
         for (index, row) in rows.iter().enumerate() {
             if row.is_object() || row.is_array() {
                 path.push(json!(index));
-                excluded_in(&handle.field(&index.to_string()), row, path, found);
+                excluded_in(
+                    &handle.field(&field_path(&[json!(index)])),
+                    row,
+                    path,
+                    found,
+                );
                 path.pop();
             }
         }

@@ -1915,42 +1915,47 @@ fn execute(options: &TestOptions) -> Result<TestReport, String> {
             .and_then(JsonValue::as_array)
             .ok_or_else(|| format!("Test {key:?} needs an assertions array"))?;
 
-        // A spec lint refuses fails every case without building, reading or evaluating anything for it.
-        let refusal: Vec<(Vec<JsonValue>, String)> = test
-            .get("_test")
-            .and_then(|meta| meta.get("refusal"))
+        // A spec lint refuses fails every case without building, reading or evaluating anything for
+        // it, with the refusals of the case's own `_case.refusal`, or the spec's where it has none.
+        let spec_refusal = test.get("_test").and_then(|meta| meta.get("refusal"));
+        let spec_refused = spec_refusal
             .and_then(JsonValue::as_array)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|entry| {
-                        let path: Vec<JsonValue> = entry
-                            .get("path")
-                            .and_then(JsonValue::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let message = entry
-                            .get("message")
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or_default();
-                        let place = path
-                            .iter()
-                            .map(|part| {
-                                part.as_str()
-                                    .map_or_else(|| part.to_string(), str::to_string)
-                            })
-                            .collect::<Vec<_>>()
-                            .join(".");
-                        let text = if place.is_empty() {
-                            format!("{source}: {message}")
-                        } else {
-                            format!("{source}, {place}: {message}")
-                        };
-                        (path, text)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .is_some_and(|entries| !entries.is_empty());
+        let refusals = |list: Option<&JsonValue>| -> Vec<(Vec<JsonValue>, String)> {
+            list.and_then(JsonValue::as_array)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            let path: Vec<JsonValue> = entry
+                                .get("path")
+                                .and_then(JsonValue::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let message = entry
+                                .get("message")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or_default();
+                            let place = path
+                                .iter()
+                                .map(|part| {
+                                    part.as_str()
+                                        .map_or_else(|| part.to_string(), str::to_string)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(".");
+                            let text = if place.is_empty() {
+                                format!("{source}: {message}")
+                            } else {
+                                format!("{source}, {place}: {message}")
+                            };
+                            (path, text)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let refusal = refusals(spec_refusal);
         let refused = |path: Vec<JsonValue>, message: String| ReportError {
             message,
             error_type: Some("spec".into()),
@@ -1961,8 +1966,10 @@ fn execute(options: &TestOptions) -> Result<TestReport, String> {
         };
 
         for assertion in assertions {
-            if !refusal.is_empty() {
+            if spec_refused {
                 let (id, matrix_values, _) = case_metadata(assertion)?;
+                let own = refusals(assertion.get("_case").and_then(|case| case.get("refusal")));
+                let own = if own.is_empty() { refusal.clone() } else { own };
                 cases.push(CaseResult {
                     id: id.clone(),
                     description: assertion
@@ -1974,7 +1981,7 @@ fn execute(options: &TestOptions) -> Result<TestReport, String> {
                     context: JsonValue::Object(Map::new()),
                     matrix_values,
                     passed: false,
-                    errors: refusal
+                    errors: own
                         .iter()
                         .map(|(path, text)| refused(path.clone(), text.clone()))
                         .collect(),
@@ -2049,7 +2056,7 @@ fn execute(options: &TestOptions) -> Result<TestReport, String> {
                 ),
             });
         }
-        if cases.is_empty() && !refusal.is_empty() {
+        if cases.is_empty() && spec_refused {
             // A spec without an expanded assertion fails as one case.
             cases.push(CaseResult {
                 id: String::new(),
