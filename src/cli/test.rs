@@ -1497,6 +1497,12 @@ fn schema_assertion(
         fail(message, json!("datafile"), None);
         return errors;
     };
+    let expected_constraints = assertion
+        .get("expectedConstraints")
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut found: Vec<JsonValue> = Vec::new();
     if !datafile
         .sections
         .get("schemas")
@@ -1504,36 +1510,134 @@ fn schema_assertion(
         .is_some_and(|schemas| schemas.contains_key(schema))
     {
         fail(
-            format!(
-                "Target \"{}\" does not deliver schema \"{schema}\". Tag the schema for it, or list it in its includeSchemas.",
-                target.unwrap_or("undefined")
-            ),
+            undelivered_schema_message(schema, environment, target, datafile),
             json!(schema),
             None,
         );
-        return errors;
-    }
-    let Some(validate) = super::schema_validator() else {
+    } else if let Some(validate) = super::schema_validator() {
+        let f = crate::create_featurevisor(FeaturevisorOptions {
+            datafile: Some(input(datafile.clone())),
+            context: Some(context_from_json(assertion.get("context"))),
+            sticky_features: assertion
+                .get("stickyFeatures")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
+            sticky_variables: assertion
+                .get("stickyVariables")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
+            log_level: Some(LogLevel::Fatal),
+            ..Default::default()
+        });
+        let paths: Vec<JsonValue> = expected_constraints
+            .iter()
+            .map(|expected| expected.get("path").cloned().unwrap_or(JsonValue::Null))
+            .collect();
+        let checked = validate(
+            &f,
+            schema,
+            assertion.get("value").unwrap_or(&JsonValue::Null),
+            &paths,
+        );
+        f.close();
+        found = checked.constraints;
+        check_issues(assertion, &checked.issues, &mut fail);
+    } else {
         fail(
             "Schema specs need featurevisor-schemas. Run the CLI from it, with cargo run -p featurevisor-schemas --features cli --bin featurevisor.".into(),
             json!("featurevisor-schemas"),
             None,
         );
         return errors;
-    };
-    let f = crate::create_featurevisor(FeaturevisorOptions {
-        datafile: Some(input(datafile.clone())),
-        context: Some(context_from_json(assertion.get("context"))),
-        log_level: Some(LogLevel::Fatal),
-        ..Default::default()
-    });
-    let issues = validate(
-        &f,
-        schema,
-        assertion.get("value").unwrap_or(&JsonValue::Null),
-    );
-    f.close();
+    }
+    if !expected_constraints.is_empty() {
+        let lines = constraint_lines(&expected_constraints, &found);
+        if !lines.is_empty() {
+            fail(
+                format!(
+                    "The constraints differ from expectedConstraints:\n{}",
+                    lines.join("\n")
+                ),
+                JsonValue::Array(expected_constraints),
+                Some(JsonValue::Array(found)),
+            );
+        }
+    }
+    errors
+}
 
+/// Why an assertion's datafile lacks the schema it tests, for each way it can.
+fn undelivered_schema_message(
+    schema: &str,
+    environment: Option<&str>,
+    target: Option<&str>,
+    datafile: &crate::DatafileContent,
+) -> String {
+    if let Some(target) = target {
+        if datafile.schema_version == "2" {
+            return format!("Target \"{target}\" builds datafiles with schema \"2\", which carry no schemas. Test schema \"{schema}\" without a target, or with one that builds schema \"4\".");
+        }
+        return format!("Target \"{target}\" does not deliver schema \"{schema}\". Tag the schema for it, or list it in its includeSchemas.");
+    }
+    // A datafile without a target carries every schema, so this one could not be read.
+    let environment = environment
+        .map(|environment| format!(" for environment \"{environment}\""))
+        .unwrap_or_default();
+    format!("The datafile{environment} lacks schema \"{schema}\", since its file could not be read. Run lint to see why.")
+}
+
+/// The constraints a spec can expect, in the order the contract lists them.
+const CONSTRAINT_MEMBERS: [&str; 7] = [
+    "required",
+    "minLength",
+    "maxLength",
+    "min",
+    "max",
+    "step",
+    "multiple",
+];
+
+/// How each constraint a spec expects differs from what a form reads, with `undefined` for one
+/// the field does not have, one line each, indented as the issues' lines are.
+fn constraint_lines(expected: &[JsonValue], found: &[JsonValue]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (index, entry) in expected.iter().enumerate() {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        let actual = found.get(index).and_then(JsonValue::as_object);
+        let mut members: Vec<&str> = CONSTRAINT_MEMBERS.to_vec();
+        members.extend(
+            entry
+                .keys()
+                .map(String::as_str)
+                .filter(|member| *member != "path" && !CONSTRAINT_MEMBERS.contains(member)),
+        );
+        for member in members {
+            let Some(want) = entry.get(member) else {
+                continue;
+            };
+            let mut got = actual.and_then(|actual| actual.get(member));
+            if member == "required" && got.is_none() {
+                got = Some(&JsonValue::Bool(false));
+            }
+            if got.is_some_and(|got| issue_value_equal(got, want)) {
+                continue;
+            }
+            lines.push(format!(
+                "       {} {member}: expected {want}, found {}",
+                entry.get("path").unwrap_or(&JsonValue::Null),
+                got.map_or_else(|| "undefined".to_string(), JsonValue::to_string)
+            ));
+        }
+    }
+    lines
+}
+
+/// Compares what the schemas package found with what an assertion expects of its validity and its issues.
+fn check_issues(
+    assertion: &JsonValue,
+    issues: &[JsonValue],
+    fail: &mut dyn FnMut(String, JsonValue, Option<JsonValue>),
+) {
     let valid = issues.is_empty();
     if let Some(expected) = assertion
         .get("expectedToBeValid")
@@ -1565,7 +1669,7 @@ fn schema_assertion(
         .and_then(JsonValue::as_array)
     {
         // Each expected issue pairs with one issue found, and every issue found must be expected.
-        let mut left = issues.clone();
+        let mut left = issues.to_vec();
         let mut missing = Vec::new();
         for expected in expected_issues {
             match left
@@ -1593,11 +1697,10 @@ fn schema_assertion(
                     lines.join("\n")
                 ),
                 JsonValue::Array(expected_issues.clone()),
-                Some(JsonValue::Array(issues)),
+                Some(JsonValue::Array(issues.to_vec())),
             );
         }
     }
-    errors
 }
 
 /// Whether an issue has every field an expected issue gives, params by JSON equality.
@@ -2682,6 +2785,28 @@ mod tests {
         assert_eq!(
             scenario_errors[0].details.as_ref().unwrap()["checkKey"],
             json!("named checks[1]")
+        );
+    }
+
+    #[test]
+    fn constraints_that_differ_are_told_by_member_with_undefined_for_what_a_field_lacks() {
+        let expected = vec![
+            json!({"path": ["taxId"], "required": true, "maxLength": 10}),
+            json!({"path": ["name"], "required": false, "min": 1.0}),
+        ];
+        let found = vec![json!({"maxLength": 10.0}), json!({"min": 1})];
+        assert_eq!(
+            super::constraint_lines(&expected, &found),
+            ["       [\"taxId\"] required: expected true, found false"]
+        );
+        let missing = super::constraint_lines(&expected, &[]);
+        assert_eq!(
+            missing,
+            [
+                "       [\"taxId\"] required: expected true, found false",
+                "       [\"taxId\"] maxLength: expected 10, found undefined",
+                "       [\"name\"] min: expected 1.0, found undefined",
+            ]
         );
     }
 }
