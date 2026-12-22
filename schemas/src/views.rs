@@ -3,7 +3,7 @@
 
 use crate::engine::{
     child_of, condition_tree, follow_node, is_excluded, reads_outside, reference_of, required_keys,
-    sole_branch, Matcher, MAX_REFERENCE_DEPTH,
+    sole_branch, Followed, Matcher, MAX_REFERENCE_DEPTH,
 };
 use crate::keywords::{
     describe_keywords, inputs_of_source, is_default_read, read_keywords, Reader, READ_KEYWORDS,
@@ -14,12 +14,12 @@ use crate::store::Store;
 use crate::values;
 use crate::variants::{assign, variant_for, variants_of};
 use serde_json::{Map, Value};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A node with the mutations that matched applied, and which they were.
 pub(crate) struct Adjusted<'n> {
-    pub rules: Cow<'n, Value>,
+    pub rules: Followed<'n>,
     /// The matching mutations as an id such as `0,2,`, the same for the same ones.
     pub id: String,
 }
@@ -35,18 +35,18 @@ pub(crate) fn adjuster<'a>(
     move |node, value| {
         if !has_mutations(node) {
             return Adjusted {
-                rules: Cow::Borrowed(node),
+                rules: Followed::Own(node),
                 id: String::new(),
             };
         }
         let id = matching_mutations(node, value.unwrap_or(&Value::Null), matcher);
         match mutated_rules(node, &id) {
             Ok(rules) => Adjusted {
-                rules: Cow::Owned(rules),
+                rules: Followed::Shared(Arc::new(rules)),
                 id,
             },
             Err(_) => Adjusted {
-                rules: Cow::Borrowed(node),
+                rules: Followed::Own(node),
                 id: String::new(),
             },
         }
@@ -63,7 +63,7 @@ pub(crate) fn always<'n>(node: &'n Value, _: Option<&Value>) -> Adjusted<'n> {
 /// A node as it is, where no mutation applies.
 pub(crate) fn unchanged<'n>(node: &'n Value, _: Option<&Value>) -> Adjusted<'n> {
     Adjusted {
-        rules: Cow::Borrowed(node),
+        rules: Followed::Own(node),
         id: String::new(),
     }
 }
@@ -224,11 +224,11 @@ pub(crate) fn resolve_tree(
 ) -> Value {
     let adjusted = adjust(node, value).rules;
     if !adjusted.is_object() {
-        return adjusted.into_owned();
+        return adjusted.into_value();
     }
-    let mut current: Cow<'_, Value> = match read {
+    let mut current: Followed<'_> = match read {
         Some(read) if !read_keywords(&adjusted).is_empty() || is_default_read(&adjusted) => {
-            Cow::Owned(describe_keywords(&adjusted, read, around))
+            Followed::Shared(Arc::new(describe_keywords(&adjusted, read, around)))
         }
         _ => adjusted,
     };
@@ -255,9 +255,11 @@ pub(crate) fn resolve_tree(
                 .into_iter()
                 .map(|(key, _)| Value::String(key))
                 .collect();
-            if let Some(map) = current.to_mut().as_object_mut() {
+            let mut changed = (*current).clone();
+            if let Some(map) = changed.as_object_mut() {
                 map.insert("required".into(), Value::Array(required));
             }
+            current = Followed::Shared(Arc::new(changed));
         }
         return map_children(&current, &mut |child, name, many| {
             let child_value = if many.is_some() {
@@ -289,7 +291,7 @@ pub(crate) fn resolve_tree(
         .then(|| reference_of(&current, store))
         .flatten();
     let Some(target) = target else {
-        return current.into_owned();
+        return current.into_value();
     };
     let mut nested = seen.to_vec();
     nested.push(key.clone());
@@ -544,18 +546,31 @@ pub(crate) struct Written {
     pub past: Vec<(String, Value)>,
 }
 
+/// A node of the schema one step down, borrowed where the node is, and copied where it is shared.
+fn down<'n>(
+    from: &Followed<'n>,
+    pick: &dyn for<'x> Fn(&'x Value) -> Option<&'x Value>,
+) -> Option<Followed<'n>> {
+    match from {
+        Followed::Own(own) => pick(own).map(Followed::Own),
+        Followed::Shared(shared) => {
+            pick(shared).map(|found| Followed::Shared(Arc::new(found.clone())))
+        }
+    }
+}
+
 /// Follows an operation's path through `properties`, `items` and references to the field it writes into.
 fn written_by(operation: &Value, node: &Value, store: &Store) -> Written {
-    let path = values::list(operation, "path").cloned().unwrap_or_default();
+    let path: &[Value] = values::list(operation, "path").map_or(&[], Vec::as_slice);
     let mut at = String::new();
     let mut owner: Option<String> = None;
-    let mut before: Option<Value> = Some(node.clone());
+    let mut before: Option<Followed<'_>> = Some(Followed::Own(node));
     let mut index = 0;
     let mut past: Vec<(String, Value)> = Vec::new();
     while index < path.len() {
         let next = path.get(index + 1);
         let mut passed: Vec<String> = Vec::new();
-        let mut each = before.clone();
+        let mut each: Option<Followed<'_>> = before.clone();
         while let Some(key) = each
             .as_ref()
             .and_then(|each| values::string(each, "schema").map(str::to_string))
@@ -567,43 +582,53 @@ fn written_by(operation: &Value, node: &Value, store: &Store) -> Written {
             };
             passed.push(key);
             past.push((at.clone(), (*target).clone()));
-            each = Some((*target).clone());
+            each = Some(Followed::Shared(target));
         }
-        before = before
-            .as_ref()
-            .and_then(|before| follow_node(before, store))
-            .map(|followed| (*followed).clone());
+        before = before.and_then(|before| match before {
+            Followed::Own(own) => follow_node(own, store),
+            Followed::Shared(shared) => follow_node(&shared, store)
+                .map(|followed| Followed::Shared(Arc::new((*followed).clone()))),
+        });
         match (path[index].as_str(), next) {
             (Some("properties"), Some(Value::String(name))) => {
                 owner = Some(at.clone());
                 at = placed(&at, name);
-                before = before
-                    .as_ref()
-                    .and_then(|before| values::child(before, "properties"))
-                    .and_then(|properties| values::child(properties, name))
-                    .cloned();
+                before = before.and_then(|before| {
+                    down(&before, &|node| {
+                        values::child(values::child(node, "properties")?, name)
+                    })
+                });
                 index += 2;
             }
             (Some("items"), _) => {
                 at = format!("{at}[]");
-                before = before
-                    .as_ref()
-                    .and_then(|before| values::child(before, "items"))
-                    .cloned();
+                before =
+                    before.and_then(|before| down(&before, &|node| values::child(node, "items")));
                 index += 1;
             }
             (Some("oneOf"), Some(Value::Number(number))) => {
                 // A branch's fields sit where the node's do.
-                before = before
-                    .as_ref()
-                    .and_then(|before| values::list(before, "oneOf"))
-                    .and_then(|branches| branches.get(number.as_u64().unwrap_or(u64::MAX) as usize))
-                    .cloned();
+                let branch = number.as_u64().unwrap_or(u64::MAX) as usize;
+                before = before.and_then(|before| {
+                    down(&before, &|node| values::list(node, "oneOf")?.get(branch))
+                });
                 index += 2;
             }
             _ => break,
         }
     }
+    // What the field holds of the list a change to what is required reaches, which is all it is asked for.
+    let before = path
+        .get(index)
+        .and_then(Value::as_str)
+        .filter(|keyword| matches!(*keyword, "required" | "dependentRequired"))
+        .and_then(|keyword| {
+            let held = values::child(before.as_ref()?, keyword)?;
+            Some(Value::Object(Map::from_iter([(
+                keyword.to_string(),
+                held.clone(),
+            )])))
+        });
     let rest: Vec<Value> = path[index..].to_vec();
     let mut part = values::child(operation, "value")
         .cloned()
@@ -1110,7 +1135,7 @@ pub(crate) fn progress_of(
         store: &Store,
         result: &mut Progress,
     ) {
-        let mut resolved = adjust(current, Some(value)).rules.into_owned();
+        let mut resolved = adjust(current, Some(value)).rules.into_value();
         let mut followed: Vec<String> = seen.to_vec();
         while let Some(key) = values::string(&resolved, "schema").map(str::to_string) {
             if followed.contains(&key) {
@@ -1120,7 +1145,7 @@ pub(crate) fn progress_of(
             let Some(target) = reference_of(&resolved, store) else {
                 return;
             };
-            resolved = adjust(&target, Some(value)).rules.into_owned();
+            resolved = adjust(&target, Some(value)).rules.into_value();
         }
         // The variant the value says it is, or the branch that takes it, such as a nullable object's.
         let branch = variant_for(&resolved, Some(value), store)

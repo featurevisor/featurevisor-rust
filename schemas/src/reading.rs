@@ -246,7 +246,7 @@ impl<'a> Reading<'a> {
         let mut current = node.clone();
         let mut at = Some(value.clone());
         for part in path {
-            let mut rules = (self.adjust)(&current, at.as_ref()).rules.into_owned();
+            let mut rules = (self.adjust)(&current, at.as_ref()).rules.into_value();
             for _ in 0..MAX_REFERENCE_DEPTH {
                 if values::string(&rules, "schema").is_none() {
                     break;
@@ -254,7 +254,7 @@ impl<'a> Reading<'a> {
                 let Some(target) = reference_of(&rules, self.store) else {
                     break;
                 };
-                rules = (self.adjust)(&target, at.as_ref()).rules.into_owned();
+                rules = (self.adjust)(&target, at.as_ref()).rules.into_value();
             }
             let properties = resolve_node(&rules, self.store, at.as_ref())
                 .and_then(|resolved| values::child(&resolved, "properties").cloned());

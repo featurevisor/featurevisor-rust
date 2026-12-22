@@ -2,7 +2,7 @@
 
 use crate::checks::{CheckFn, CheckInfo, LookupFn, OptionSource};
 use crate::derived::{self, Constraints, SchemaOption};
-use crate::engine::{self, Matcher, Position, Run, Validator};
+use crate::engine::{self, Followed, Matcher, Position, Run, Validator};
 use crate::form_data;
 use crate::issues::{Issue, ParseError, Read, ValidationError, ValidationResult};
 use crate::keywords::Reader;
@@ -45,7 +45,7 @@ struct View {
 #[derive(Default)]
 struct Adjusted {
     version: String,
-    found: HashMap<(u64, u64), (Value, String)>,
+    found: HashMap<(u64, u64), (Arc<Value>, String)>,
 }
 
 struct ViewShared {
@@ -961,7 +961,7 @@ impl SchemaHandle {
         move |node, value| {
             if !crate::mutations::has_mutations(node) {
                 return views::Adjusted {
-                    rules: Cow::Borrowed(node),
+                    rules: Followed::Own(node),
                     id: String::new(),
                 };
             }
@@ -979,7 +979,7 @@ impl SchemaHandle {
                 }
                 if let Some((rules, id)) = known.found.get(&key) {
                     return views::Adjusted {
-                        rules: Cow::Owned(rules.clone()),
+                        rules: Followed::Shared(Arc::clone(rules)),
                         id: id.clone(),
                     };
                 }
@@ -990,10 +990,21 @@ impl SchemaHandle {
             if known.found.len() >= ADJUSTED_LIMIT {
                 known.found.clear();
             }
-            known
-                .found
-                .insert(key, (found.rules.clone().into_owned(), found.id.clone()));
-            found
+            match found.rules {
+                Followed::Shared(rules) => {
+                    known
+                        .found
+                        .insert(key, (Arc::clone(&rules), found.id.clone()));
+                    views::Adjusted {
+                        rules: Followed::Shared(rules),
+                        id: found.id,
+                    }
+                }
+                own => views::Adjusted {
+                    rules: own,
+                    id: found.id,
+                },
+            }
         }
     }
 
@@ -1281,16 +1292,16 @@ impl SchemaHandle {
                     &mut scopes,
                     &mut Vec::new(),
                 );
-                let at = Position {
-                    path: Vec::new(),
-                    lookup: engine::lookup(
+                let at = Position::detached(
+                    Vec::new(),
+                    engine::lookup(
                         located.lookup.mpath.clone(),
                         scopes,
                         engine::title_of(&located.node, store),
                         None,
                     ),
-                    around: None,
-                };
+                    None,
+                );
                 let name = self.name();
                 engine::report(
                     run,
@@ -1304,11 +1315,7 @@ impl SchemaHandle {
             (located.validate)(
                 read,
                 run,
-                &Position {
-                    path: Vec::new(),
-                    lookup: located.lookup.clone(),
-                    around: located.around.as_ref(),
-                },
+                &Position::detached(Vec::new(), located.lookup.clone(), located.around.as_ref()),
             );
         }
         // Last, once mutations have named their issues.
@@ -1442,11 +1449,7 @@ impl SchemaHandle {
             "optionSource"
         };
         params.insert(name.into(), Value::from(check.key.as_str()));
-        let at = Position {
-            path,
-            lookup,
-            around: None,
-        };
+        let at = Position::detached(path, lookup, None);
         let own = if code == "refineError" {
             None
         } else {

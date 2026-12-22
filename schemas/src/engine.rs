@@ -102,34 +102,225 @@ impl<'a> Run<'a> {
     }
 }
 
-/// Where a validator is in the value, and how issues there are worded.
+/// A step of a path, borrowing the key it names.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+/// A whole path and its wording, for a place that is not below the one before it.
+#[derive(Clone)]
+struct Detached {
+    path: Vec<PathPart>,
+    lookup: Lookup,
+}
+
+/// Where a validator is in the value, and how issues there are worded. A place borrows the one
+/// above it and adds only its own step, since a value that passes reports nothing, and the path
+/// and the message path are built, by walking up, only where an issue is reported or an entry
+/// needs them.
 #[derive(Clone)]
 pub(crate) struct Position<'a> {
-    pub path: Vec<PathPart>,
-    pub lookup: Lookup,
+    parent: Option<&'a Position<'a>>,
+    /// The whole path and wording, where this place stands alone.
+    detached: Option<Box<Detached>>,
+    part: Option<Part<'a>>,
+    /// The step of the message path, `[]` for an item and `*` for an open object's value.
+    step: Option<&'a str>,
+    /// What this place adds: the schema messages of its node, and its title and an entry's message.
+    scopes: Vec<Scope>,
+    title: Option<String>,
+    own: Option<String>,
+    depth: usize,
+    mlen: usize,
     /// The object the field sits in, whose fields a lookup's key can read.
     pub around: Option<&'a Value>,
 }
 
 impl<'a> Position<'a> {
     pub(crate) fn root() -> Position<'static> {
+        Position::detached(Vec::new(), Lookup::default(), None)
+    }
+
+    /// A place with its whole path and wording given.
+    pub(crate) fn detached<'b>(
+        path: Vec<PathPart>,
+        lookup: Lookup,
+        around: Option<&'b Value>,
+    ) -> Position<'b> {
         Position {
-            path: Vec::new(),
-            lookup: Lookup::default(),
-            around: None,
+            parent: None,
+            depth: path.len(),
+            mlen: lookup.mpath.len(),
+            detached: Some(Box::new(Detached { path, lookup })),
+            part: None,
+            step: None,
+            scopes: Vec::new(),
+            title: None,
+            own: None,
+            around,
         }
     }
 
-    fn child<'b>(&self, part: PathPart, mpath: &str, around: Option<&'b Value>) -> Position<'b> {
-        let mut path = self.path.clone();
-        path.push(part);
-        let mut lookup_path = self.lookup.mpath.clone();
-        lookup_path.push(mpath.to_string());
+    fn child<'b>(
+        &'b self,
+        part: Part<'b>,
+        step: &'b str,
+        around: Option<&'b Value>,
+    ) -> Position<'b> {
         Position {
-            path,
-            lookup: lookup(lookup_path, self.lookup.scopes.clone(), None, None),
+            parent: Some(self),
+            detached: None,
+            part: Some(part),
+            step: Some(step),
+            scopes: Vec::new(),
+            title: None,
+            own: None,
+            depth: self.depth + 1,
+            mlen: self.mlen + 1,
             around,
         }
+    }
+
+    /// The same place with a node's schema messages and title added.
+    fn with<'b>(&'b self, scope: Option<Scope>, title: Option<String>) -> Position<'b> {
+        Position {
+            parent: Some(self),
+            detached: None,
+            part: None,
+            step: None,
+            scopes: scope.into_iter().collect(),
+            title,
+            own: None,
+            depth: self.depth,
+            mlen: self.mlen,
+            around: self.around,
+        }
+    }
+
+    /// How many steps deep in the value the place is.
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// How many steps its message path has.
+    pub(crate) fn message_depth(&self) -> usize {
+        self.mlen
+    }
+
+    /// The places from the topmost that stands alone, or the first, down to this one.
+    fn chain(&self) -> Vec<&Position<'a>> {
+        let mut frames = vec![self];
+        let mut at = self;
+        while let Some(parent) = at.parent {
+            frames.push(parent);
+            at = parent;
+        }
+        frames.reverse();
+        frames
+    }
+
+    /// The path, in keys and indexes.
+    pub(crate) fn path(&self) -> Vec<PathPart> {
+        let mut path = Vec::with_capacity(self.depth);
+        for frame in self.chain() {
+            if let Some(detached) = &frame.detached {
+                path.extend(detached.path.iter().cloned());
+            }
+            match frame.part {
+                Some(Part::Key(key)) => path.push(PathPart::Key(key.to_string())),
+                Some(Part::Index(index)) => path.push(PathPart::Index(index)),
+                None => {}
+            }
+        }
+        path
+    }
+
+    /// The message path, with `[]` for items and `*` for open values.
+    pub(crate) fn mpath(&self) -> Vec<String> {
+        let mut mpath = Vec::with_capacity(self.mlen);
+        for frame in self.chain() {
+            if let Some(detached) = &frame.detached {
+                mpath.extend(detached.lookup.mpath.iter().cloned());
+            }
+            if let Some(step) = frame.step {
+                mpath.push(step.to_string());
+            }
+        }
+        mpath
+    }
+
+    /// The schema messages around the place, from the outside in.
+    pub(crate) fn scopes(&self) -> Vec<Scope> {
+        let mut scopes = Vec::new();
+        for frame in self.chain() {
+            if let Some(detached) = &frame.detached {
+                scopes.extend(detached.lookup.scopes.iter().cloned());
+            }
+            scopes.extend(frame.scopes.iter().cloned());
+        }
+        scopes
+    }
+
+    /// The title of the field this place is, which the place of a node of the same field shares.
+    pub(crate) fn title(&self) -> Option<String> {
+        let mut at = self;
+        loop {
+            if let Some(title) = &at.title {
+                return Some(title.clone());
+            }
+            if at.part.is_some() {
+                return None;
+            }
+            match (at.parent, &at.detached) {
+                (Some(parent), _) => at = parent,
+                (None, Some(detached)) => return detached.lookup.title.clone(),
+                (None, None) => return None,
+            }
+        }
+    }
+
+    /// An issue entry's own message, which a place of the same field shares.
+    fn own(&self) -> Option<String> {
+        let mut at = self;
+        loop {
+            if let Some(own) = &at.own {
+                return Some(own.clone());
+            }
+            if at.part.is_some() {
+                return None;
+            }
+            match (at.parent, &at.detached) {
+                (Some(parent), _) => at = parent,
+                (None, Some(detached)) => return detached.lookup.own.clone(),
+                (None, None) => return None,
+            }
+        }
+    }
+
+    /// The path and the wording the place carries, for reporting an issue, from one walk up.
+    pub(crate) fn report_parts(&self) -> (Vec<PathPart>, Lookup) {
+        let mut path = Vec::with_capacity(self.depth);
+        let mut mpath = Vec::with_capacity(self.mlen);
+        let mut scopes = Vec::new();
+        for frame in self.chain() {
+            if let Some(detached) = &frame.detached {
+                path.extend(detached.path.iter().cloned());
+                mpath.extend(detached.lookup.mpath.iter().cloned());
+                scopes.extend(detached.lookup.scopes.iter().cloned());
+            }
+            match frame.part {
+                Some(Part::Key(key)) => path.push(PathPart::Key(key.to_string())),
+                Some(Part::Index(index)) => path.push(PathPart::Index(index)),
+                None => {}
+            }
+            if let Some(step) = frame.step {
+                mpath.push(step.to_string());
+            }
+            scopes.extend(frame.scopes.iter().cloned());
+        }
+        (path, lookup(mpath, scopes, self.title(), self.own()))
     }
 }
 
@@ -197,20 +388,21 @@ pub(crate) fn report(
 ) {
     run.failed = true;
     if SHAPE_CODES.contains(&code) {
-        run.shapes.push(at.path.clone());
+        run.shapes.push(at.path());
     }
     // Nothing words an issue of an evaluation that failed, so no application code runs for it.
     if run.trial || (run.halted)() {
         return;
     }
     // The field's title, so a message can say {title} is required.
-    if let Some(title) = &at.lookup.title {
+    let (path, found) = at.report_parts();
+    if let Some(title) = &found.title {
         params.insert("title".into(), Value::String(title.clone()));
     }
-    let message = messages::choose(code, &params, &at.path, &at.lookup, run.sources, own);
+    let message = messages::choose(code, &params, &path, &found, run.sources, own);
     run.issues.push(Issue {
         message,
-        path: at.path.clone(),
+        path,
         code: code.to_string(),
         params,
         schema: run.schema.to_string(),
@@ -241,22 +433,22 @@ pub(crate) fn missing_field(
     field: Option<&Value>,
     store: &Store,
 ) -> Position<'static> {
-    let mut mpath = at.lookup.mpath.clone();
+    let mut mpath = at.mpath();
     mpath.push(key.to_string());
-    let mut scopes = at.lookup.scopes.clone();
+    let mut scopes = at.scopes();
     own_scopes(field, mpath.len(), store, &mut scopes, &mut Vec::new());
-    let mut path = at.path.clone();
+    let mut path = at.path();
     path.push(PathPart::Key(key.to_string()));
-    Position {
+    Position::detached(
         path,
-        lookup: lookup(
+        lookup(
             mpath,
             scopes,
             field.and_then(|field| title_of(field, store)),
             None,
         ),
-        around: None,
-    }
+        None,
+    )
 }
 
 /// A plain object's own value for a key.
@@ -273,6 +465,26 @@ pub(crate) fn is_excluded(node: &Value) -> bool {
 pub(crate) enum Followed<'a> {
     Own(&'a Value),
     Shared(Arc<Value>),
+}
+
+impl Followed<'_> {
+    /// The node held by no one else, which only a changed one is.
+    pub(crate) fn into_shared(self) -> Followed<'static> {
+        match self {
+            Self::Own(value) => Followed::Shared(Arc::new(value.clone())),
+            Self::Shared(shared) => Followed::Shared(shared),
+        }
+    }
+
+    /// The node as a value of its own.
+    pub(crate) fn into_value(self) -> Value {
+        match self {
+            Self::Own(value) => value.clone(),
+            Self::Shared(shared) => {
+                Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone())
+            }
+        }
+    }
 }
 
 impl Clone for Followed<'_> {
@@ -1050,7 +1262,7 @@ fn compile_array(node: &Value, store: &Store) -> Typed {
             }
         }
         for (index, item) in list.iter().enumerate() {
-            let position = at.child(PathPart::Index(index), "[]", at.around);
+            let position = at.child(Part::Index(index), "[]", at.around);
             match &items {
                 Some(items) => items(item, run, &position),
                 // An array without items holds strings only.
@@ -1072,18 +1284,9 @@ fn compile_array(node: &Value, store: &Store) -> Typed {
 
 /// Where a key an object has no field for sits, worded by the object's messages, without a title of its own.
 fn untitled(at: &Position<'_>, key: &str) -> Position<'static> {
-    let mut path = at.path.clone();
+    let mut path = at.path();
     path.push(PathPart::Key(key.to_string()));
-    Position {
-        path,
-        lookup: lookup(
-            at.lookup.mpath.clone(),
-            at.lookup.scopes.clone(),
-            None,
-            None,
-        ),
-        around: None,
-    }
+    Position::detached(path, lookup(at.mpath(), at.scopes(), None, None), None)
 }
 
 /// The keys an object requires for a value, in order, each with the key that asks for it, or none
@@ -1185,19 +1388,11 @@ fn compile_object(node: &Value, store: &Store) -> Typed {
         }
         for (key, child) in object {
             if let Some(validate) = compiled.get(key) {
-                validate(
-                    child,
-                    run,
-                    &at.child(PathPart::Key(key.clone()), key, Some(value)),
-                );
+                validate(child, run, &at.child(Part::Key(key), key, Some(value)));
             } else if open {
                 continue;
             } else if let Some(additional) = &compiled_additional {
-                additional(
-                    child,
-                    run,
-                    &at.child(PathPart::Key(key.clone()), "*", Some(value)),
-                );
+                additional(child, run, &at.child(Part::Key(key), "*", Some(value)));
             } else if properties.is_some() || closed {
                 // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                 report(
@@ -1323,7 +1518,7 @@ fn compile_rules(node: &Value, store: &Store) -> Validator {
         let node = node.clone();
         let used: Mutex<Option<(Arc<Value>, Validator)>> = Mutex::new(None);
         return Arc::new(move |value, run, at| {
-            let level = at.path.len();
+            let level = at.depth();
             // A walk only goes deeper into the value, so the same key at the same depth is the same value.
             if run.depth >= MAX_REFERENCE_DEPTH
                 || run
@@ -1546,7 +1741,7 @@ fn compile_mutations(node: &Value) -> Validator {
                 (
                     issue.code.clone(),
                     issue.params.clone(),
-                    issue.path.get(at.path.len()..).unwrap_or(&[]).to_vec(),
+                    issue.path.get(at.depth()..).unwrap_or(&[]).to_vec(),
                 )
             };
             // An issue entry's issue sits at its own path, so the mutation is one that changed `issues`.
@@ -1681,7 +1876,7 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
         }
         let shapes_found: Vec<Vec<PathPart>> = run.shapes[before..]
             .iter()
-            .map(|path| path[at.path.len().min(path.len())..].to_vec())
+            .map(|path| path[at.depth().min(path.len())..].to_vec())
             .collect();
         // `input` reads the value at this node, as a mutation's conditions do.
         let reader = input_reader(value);
@@ -1708,7 +1903,8 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
             {
                 continue;
             }
-            let mut scopes = at.lookup.scopes.clone();
+            let mut scopes = at.scopes();
+            let mpath_depth = at.message_depth();
             let mut field: Option<Value> = Some(node.clone());
             let mut held: Option<Value> = Some(value.clone());
             for (depth, part) in parts.iter().enumerate() {
@@ -1720,31 +1916,31 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
                 held = held.as_ref().and_then(|held| child_of(held, part).cloned());
                 own_scopes(
                     field.as_ref(),
-                    at.lookup.mpath.len() + depth + 1,
+                    mpath_depth + depth + 1,
                     run.store,
                     &mut scopes,
                     &mut Vec::new(),
                 );
             }
             let title = if parts.is_empty() {
-                at.lookup.title.clone()
+                at.title()
             } else {
                 field.as_ref().and_then(|field| title_of(field, run.store))
             };
-            let mut path = at.path.clone();
+            let mut path = at.path();
             path.extend(parts.iter().map(|part| PathPart::Key(part.clone())));
-            let mut mpath = at.lookup.mpath.clone();
+            let mut mpath = at.mpath();
             mpath.extend(parts.iter().cloned());
-            let target = Position {
+            let target = Position::detached(
                 path,
-                lookup: lookup(
+                lookup(
                     mpath,
                     scopes,
                     title,
                     values::string(entry, "message").map(str::to_string),
                 ),
-                around: None,
-            };
+                None,
+            );
             let key = values::child(entry, "key").cloned().unwrap_or(Value::Null);
             // The entry's own params, read only now that it reports, never over `refine` or `title`.
             let mut found = values::map(entry, "params")
@@ -1875,28 +2071,16 @@ pub(crate) fn compile_node(node: &Value, store: &Store) -> Validator {
         return rules;
     }
     Arc::new(move |value, run, at| {
-        let mut scopes = at.lookup.scopes.clone();
-        if let Some(messages) = &messages {
-            scopes.push(Scope {
-                messages: Arc::clone(messages),
-                base: at.lookup.mpath.len(),
-            });
-        }
+        let scope = messages.as_ref().map(|messages| Scope {
+            messages: Arc::clone(messages),
+            base: at.message_depth(),
+        });
         // A reference's own title wins over the title of the schema it references.
-        let found = lookup(
-            at.lookup.mpath.clone(),
-            scopes,
-            at.lookup.title.clone().or_else(|| title.clone()),
-            at.lookup.own.clone(),
-        );
-        rules(
-            value,
-            run,
-            &Position {
-                path: at.path.clone(),
-                lookup: found,
-                around: at.around,
-            },
-        );
+        let own = if at.title().is_some() {
+            None
+        } else {
+            title.clone()
+        };
+        rules(value, run, &at.with(scope, own));
     })
 }

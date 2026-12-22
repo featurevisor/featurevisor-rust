@@ -15,7 +15,6 @@ use featurevisor::{
     LogLevel, ModuleApi, PackageAnswer, PackageEvaluationRequest, Unsubscribe,
 };
 use serde_json::{json, Value};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -646,12 +645,12 @@ fn adjust_node<'r>(
     };
     match node {
         Followed::Own(own) => match adjust(own, value).rules {
-            Cow::Borrowed(_) => Followed::Own(own),
-            Cow::Owned(changed) => Followed::Shared(Arc::new(changed)),
+            Followed::Own(_) => Followed::Own(own),
+            changed => changed.into_shared(),
         },
         Followed::Shared(shared) => match adjust(shared, value).rules {
-            Cow::Borrowed(_) => Followed::Shared(Arc::clone(shared)),
-            Cow::Owned(changed) => Followed::Shared(Arc::new(changed)),
+            Followed::Own(_) => Followed::Shared(Arc::clone(shared)),
+            changed => changed.into_shared(),
         },
     }
 }
