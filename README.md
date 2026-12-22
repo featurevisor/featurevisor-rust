@@ -687,7 +687,7 @@ Schemas validate data against the [schemas](https://featurevisor.com/docs/schema
 
 Schemas are experimental, so their API may change in a minor release, as in JavaScript. [What stays the same](https://featurevisor.com/docs/schemas/#what-stays-the-same) lists what only a major release changes.
 
-The examples validate `signUp` as [Test the rules](https://featurevisor.com/docs/schemas/mutations/#test-the-rules) shows it whole. It words a few issues itself and gives no field a title. Where an example reads annotations or choices, it adds those of [Schema annotations](https://featurevisor.com/docs/schemas/annotations/), and says so. The conveniences `result.flatten()`, `Issue::field()`, `Constraints::attributes()`, `SchemaOption::title()` and the `read` of a check are this SDK's own, which JavaScript lacks.
+The examples validate `signUp` as [Test the rules](https://featurevisor.com/docs/schemas/mutations/#test-the-rules) shows it whole. It words a few issues itself and gives no field a title. Where an example reads annotations or choices, it adds those of [Schema annotations](https://featurevisor.com/docs/schemas/annotations/), and says so. The conveniences `result.flattened()`, `SchemaIssue::field()`, `FieldConstraints::attributes()`, `SchemaOption::title()` and the `read` of a check are this SDK's own, which JavaScript lacks.
 
 ### Create a schemas instance
 
@@ -727,7 +727,7 @@ if !result.is_valid() {
 }
 ```
 
-- `s.validate(key, &value, context)` returns a `ValidationResult` with its `issues`, and `result.value(&value)` when there are none. It never coerces or fills defaults.
+- `s.validate(key, &value, context)` returns a `SchemaResult` with its `issues`, and `result.value(&value)` when there are none. It never coerces or fills defaults.
 - The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `result.value(&value)` is the value as they read it, without what the schema [leaves out](https://featurevisor.com/docs/schemas/#send-what-was-checked) and with text trimmed. With nothing to leave out or trim, it is the one you gave, which is not copied and never changes. A value the rules change comes back as the maps and lists the package works with.
 - `s.is_valid(key, &value, context)` returns a boolean.
 - `s.parse::<T>(key, &value, context)` validates and then deserializes that same `value` into your own type, or returns `ParseError::Invalid` with the issues.
@@ -772,24 +772,24 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about.
 
-`result.flatten()` groups the messages by field, in the shape of Zod's `flattenError`:
+`result.flattened()` groups the messages by field, in the shape of Zod's `flattenError`:
 
 ```rust
 if !result.is_valid() {
     // { "formErrors": [], "fieldErrors": { "displayName": ["Use at least 2 characters"] } }
-    return (StatusCode::UNPROCESSABLE_ENTITY, Json(result.flatten()));
+    return (StatusCode::UNPROCESSABLE_ENTITY, Json(result.flattened()));
 }
 ```
 
 Issues, flattened issues, constraints, options and progress serialize to JSON as JavaScript's do: an issue is `{ "message", "path", "code", "params", "schema", "mutation"? }` with `mutation` left out when no mutation set the rule, and constraints use `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, leaving out what is unset.
 
-Your own issues, such as `That email is registered` from a unique index, go through the same functions. `Issue::new(path, code, message)` builds one with an empty schema and params, and `flatten_issues` groups any list of them:
+Your own issues, such as `That email is registered` from a unique index, go through the same functions. `SchemaIssue::new(path, code, message)` builds one with an empty schema and params, and `flatten_issues` groups any list of them:
 
 ```rust
-use featurevisor_schemas::{flatten_issues, order_issues, Issue};
+use featurevisor_schemas::{flatten_issues, order_issues, SchemaIssue};
 
 let mut issues = result.issues;
-issues.push(Issue::new(["email"], "taken", "That email is registered"));
+issues.push(SchemaIssue::new(["email"], "taken", "That email is registered"));
 let body = flatten_issues(&order_issues(&issues, &s.get("signUp")));
 ```
 
@@ -820,7 +820,7 @@ A handle is one schema as an object your code holds: it validates, and describes
 | `fields()`                                      | An object's fields' handles, in [order](#read-annotations), each with its `name()`                                         |
 | `constraints()`, `field_constraints()`          | HTML validation attributes, by field path from `field_constraints()`, [below](#read-constraints-and-choices)               |
 | `options()`, `field_options()`, `option(value)` | Its choices, by field path from `field_options()`, and one choice by value                                                 |
-| `render_as()`                                   | What its rules say the field renders as, such as `Some("select")`                                                          |
+| `render_as()`                                   | What its rules say the field renders as, such as `Some(RenderAs::SELECT)`                                                       |
 | `annotations()`                                 | Its [annotations](#read-annotations)                                                                                       |
 | `with_input(&input, context)`                   | The same handle with an [input](#follow-the-values-typed-so-far)                                                           |
 | `starting_values(saved, context)`               | The values [a form starts with](#start-a-form)                                                                             |
@@ -1110,7 +1110,7 @@ async fn sign_up(Json(body): Json<serde_json::Value>) -> Response {
     match s.parse::<SignUp>("signUp", &body, None) {
         Ok(sign_up) => create_account(sign_up).await.into_response(),
         Err(ParseError::Invalid(result)) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, Json(result.flatten())).into_response()
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(result.flattened())).into_response()
         }
         Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }
