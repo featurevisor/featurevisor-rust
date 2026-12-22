@@ -1,69 +1,74 @@
 //! A `oneOf` whose branches one field tells apart, as one object for a value.
 
 use crate::engine::{annotations_of, follow_node, Followed};
-use crate::store::Store;
+use crate::nodes::{once, Kept, Made};
+use crate::store::Edition;
 use crate::values;
 use serde_json::{Map, Value};
+use std::sync::{Arc, OnceLock};
 
 /// A `oneOf` whose branches are objects told apart by one field, which holds another constant in each.
 pub(crate) struct Variants {
     /// The field that tells the branches apart, such as `method`.
     pub key: String,
     pub branches: Vec<Branch>,
+    /// The node as one object with no branch, then with each, once a value asks for it.
+    settled: Vec<OnceLock<Made>>,
+    /// Whether these are kept for the node, so what is made of them is kept too.
+    kept: bool,
 }
 
 pub(crate) struct Branch {
-    pub node: Value,
+    pub node: Arc<Value>,
     /// The constant the field holds in this branch.
     pub value: Value,
 }
 
-fn fields_of(node: &Value) -> Map<String, Value> {
-    values::map(node, "properties").cloned().unwrap_or_default()
+fn has_field(node: &Value, key: &str) -> bool {
+    values::map(node, "properties").is_some_and(|properties| properties.contains_key(key))
 }
 
 /// The constant a branch's field holds, or none for a field that holds no one text, number or boolean.
-fn constant_at(branch: &Value, key: &str, store: &Store) -> Option<Value> {
+fn constant_at(branch: &Value, key: &str, edition: &Edition) -> Option<Value> {
     let field = values::child(values::child(branch, "properties")?, key)?;
-    let constant = follow_node(field, store)?.get("const").cloned()?;
+    let constant = follow_node(field, edition)?.get("const").cloned()?;
     (!constant.is_null() && !constant.is_array() && !constant.is_object()).then_some(constant)
 }
 
-/// Whether the same field tells the same branches apart by the same constants.
-pub(crate) fn same_variants(first: &Option<Variants>, second: &Option<Variants>) -> bool {
-    match (first, second) {
-        (Some(first), Some(second)) => {
-            first.key == second.key
-                && first.branches.len() == second.branches.len()
-                && first
-                    .branches
-                    .iter()
-                    .zip(&second.branches)
-                    .all(|(one, other)| {
-                        one.node == other.node && values::same(&one.value, &other.value)
-                    })
-        }
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-/// The variants a node has, or none for one that has none.
 /// Where the node of variants no value has chosen yet says so, which takes any key only until one is chosen.
 pub(crate) const UNCHOSEN: &str = "\u{0}unchosen";
 
-pub(crate) fn variants_of(node: &Value, store: &Store) -> Option<Variants> {
+/// The variants a node has, or none for one that has none, kept for a node of the edition.
+pub(crate) fn variants_of(node: &Value, edition: &Edition) -> Option<Arc<Variants>> {
+    values::list(node, "oneOf")?;
+    variants_in(edition.kept(node).as_deref(), node, edition)
+}
+
+/// The same with what is kept of the node, where that is known.
+pub(crate) fn variants_in(
+    kept: Option<&Kept>,
+    node: &Value,
+    edition: &Edition,
+) -> Option<Arc<Variants>> {
+    once(
+        kept,
+        |kept| &kept.variants,
+        || found_in(node, edition, kept.is_some()).map(Arc::new),
+    )
+}
+
+fn found_in(node: &Value, edition: &Edition, kept: bool) -> Option<Variants> {
     let list = values::list(node, "oneOf")?;
-    let mut nodes: Vec<Value> = Vec::new();
+    let mut nodes: Vec<Arc<Value>> = Vec::new();
     for branch in list {
-        let followed = follow_node(branch, store)?;
+        let followed = follow_node(branch, edition)?;
         // A branch that is the node itself would be a variant of itself without end, which lint refuses.
         if let Followed::Shared(shared) = &followed {
             if **shared == *node {
                 return None;
             }
         }
-        nodes.push((*followed).clone());
+        nodes.push(edition.shared(followed));
     }
     let objects = nodes.iter().all(|branch| {
         values::map(branch, "properties").is_some()
@@ -73,12 +78,12 @@ pub(crate) fn variants_of(node: &Value, store: &Store) -> Option<Variants> {
         return None;
     }
     // In name order, so every SDK finds the same one. Lint refuses a second.
-    let mut names: Vec<String> = fields_of(&nodes[0]).keys().cloned().collect();
+    let mut names: Vec<&String> = values::map(&nodes[0], "properties")?.keys().collect();
     names.sort();
-    for key in &names {
+    let found = names.into_iter().find_map(|key| {
         let constants: Vec<Option<Value>> = nodes
             .iter()
-            .map(|branch| constant_at(branch, key, store))
+            .map(|branch| constant_at(branch, key, edition))
             .collect();
         let distinct = constants.iter().enumerate().all(|(index, value)| {
             value.as_ref().is_some_and(|value| {
@@ -88,21 +93,24 @@ pub(crate) fn variants_of(node: &Value, store: &Store) -> Option<Variants> {
                     .all(|earlier| !values::same(earlier, value))
             })
         });
-        if distinct {
-            return Some(Variants {
-                key: key.clone(),
-                branches: nodes
-                    .into_iter()
-                    .zip(constants)
-                    .map(|(node, value)| Branch {
-                        node,
-                        value: value.unwrap_or(Value::Null),
-                    })
-                    .collect(),
-            });
-        }
-    }
-    None
+        distinct.then(|| (key.clone(), constants))
+    });
+    let (key, constants) = found?;
+    Some(Variants {
+        key,
+        settled: std::iter::repeat_with(OnceLock::new)
+            .take(nodes.len() + 1)
+            .collect(),
+        branches: nodes
+            .into_iter()
+            .zip(constants)
+            .map(|(node, value)| Branch {
+                node,
+                value: value.unwrap_or(Value::Null),
+            })
+            .collect(),
+        kept,
+    })
 }
 
 impl Variants {
@@ -115,6 +123,40 @@ impl Variants {
             .iter()
             .position(|branch| values::same(&branch.value, given))
             .map_or(-1, |index| index as isize)
+    }
+
+    /// The node these are of as one object, with one of its branches or, for -1, with none.
+    pub(crate) fn settled(&self, node: &Value, index: isize, edition: &Edition) -> &Made {
+        let slot = &self.settled[(index + 1) as usize];
+        if let Some(made) = slot.get() {
+            return made;
+        }
+        let made = Made::of(Arc::new(settle(node, self, index, edition)));
+        let made = slot.get_or_init(|| made);
+        if self.kept {
+            edition.hold(&made.node);
+        }
+        made
+    }
+
+    /// Whether a field belongs to one of the branches, rather than to them all.
+    fn has(&self, key: &str) -> bool {
+        self.branches
+            .iter()
+            .any(|branch| has_field(&branch.node, key))
+    }
+
+    /// The fields a value holds that belong only to variants it is not, such as a card's on a bank
+    /// transfer. `own` is the node as the variant it is.
+    pub(crate) fn strays(&self, own: &Value, value: &Value) -> Vec<String> {
+        value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, _)| key)
+            .filter(|key| !has_field(own, key) && self.has(key))
+            .cloned()
+            .collect()
     }
 }
 
@@ -144,7 +186,7 @@ fn listed(first: Option<&Value>, second: Option<&Value>) -> Vec<Value> {
 /// The field that tells the variants apart, as a form offers it: a choice of every variant, with
 /// what each branch's annotations say about it, under what the node itself says of the field
 /// beside its `oneOf`.
-fn choice_of(node: &Value, variants: &Variants, store: &Store) -> Value {
+fn choice_of(node: &Value, variants: &Variants, edition: &Edition) -> Value {
     let shared = values::child(node, "properties")
         .and_then(|properties| values::child(properties, &variants.key));
     if let Some(shared) = shared.filter(|shared| shared.is_object()) {
@@ -155,7 +197,7 @@ fn choice_of(node: &Value, variants: &Variants, store: &Store) -> Value {
     let mut options = Map::new();
     let members = values::list(node, "oneOf").cloned().unwrap_or_default();
     for (member, branch) in members.iter().zip(&variants.branches) {
-        let mut said = annotations_of(member, store, &mut Vec::new()).unwrap_or_default();
+        let mut said = annotations_of(member, edition, &mut Vec::new()).unwrap_or_default();
         said.remove("order");
         if !said.is_empty() {
             let name = branch
@@ -229,7 +271,7 @@ fn beside(operation: &Value, node: &Value, required: &[Value]) -> Value {
 }
 
 /// A node with one of its branches, or none, as one object: the shared fields, then the branch's own.
-pub(crate) fn settle(node: &Value, variants: &Variants, index: isize, store: &Store) -> Value {
+fn settle(node: &Value, variants: &Variants, index: isize, edition: &Edition) -> Value {
     let empty = Value::Object(Map::new());
     let branch = if index < 0 {
         &empty
@@ -258,7 +300,7 @@ pub(crate) fn settle(node: &Value, variants: &Variants, index: isize, store: &St
     });
     let shared_choice = Value::Object(Map::from_iter([(
         variants.key.clone(),
-        choice_of(node, variants, store),
+        choice_of(node, variants, edition),
     )]));
     let properties = assign(&[
         values::child(node, "properties"),
@@ -340,57 +382,32 @@ fn truthy(value: &Value) -> bool {
 
 /// A node with variants as one object for a value: its shared fields with those of the variant
 /// the value says it is, and with none of any variant before it says. None for a node without variants.
-pub(crate) fn variant_for(node: &Value, value: Option<&Value>, store: &Store) -> Option<Value> {
-    let variants = variants_of(node, store)?;
+pub(crate) fn variant_for(
+    node: &Value,
+    value: Option<&Value>,
+    edition: &Edition,
+) -> Option<Arc<Value>> {
+    let variants = variants_of(node, edition)?;
     let index = value.map_or(-1, |value| variants.chosen(value));
-    Some(settle(node, &variants, index, store))
+    Some(Arc::clone(&variants.settled(node, index, edition).node))
 }
 
 /// The first variant that has a field, for a path in a schema that no value has chosen a variant of.
-pub(crate) fn variant_with(node: &Value, key: &str, store: &Store) -> Option<Value> {
-    let variants = variants_of(node, store)?;
-    let shared = key == variants.key
-        || values::map(node, "properties").is_some_and(|properties| properties.contains_key(key));
-    let index = if shared {
+pub(crate) fn variant_with(node: &Value, key: &str, edition: &Edition) -> Option<Arc<Value>> {
+    let variants = variants_of(node, edition)?;
+    let index = if key == variants.key || has_field(node, key) {
         -1
     } else {
         variants
             .branches
             .iter()
-            .position(|branch| {
-                values::map(&branch.node, "properties")
-                    .is_some_and(|properties| properties.contains_key(key))
-            })
+            .position(|branch| has_field(&branch.node, key))
             .map_or(-1, |index| index as isize)
     };
-    Some(settle(node, &variants, index, store))
+    Some(Arc::clone(&variants.settled(node, index, edition).node))
 }
 
 /// Whether a field belongs to one of a node's variants, rather than to them all.
-pub(crate) fn of_variant(node: &Value, key: &str, store: &Store) -> bool {
-    variants_of(node, store).is_some_and(|variants| {
-        variants.branches.iter().any(|branch| {
-            values::map(&branch.node, "properties")
-                .is_some_and(|properties| properties.contains_key(key))
-        })
-    })
-}
-
-/// The fields a value holds that belong only to variants it is not, such as a card's on a bank transfer.
-pub(crate) fn stray_fields(node: &Value, value: &Value, store: &Store) -> Vec<String> {
-    let (Some(object), Some(variants)) = (value.as_object(), variants_of(node, store)) else {
-        return Vec::new();
-    };
-    let own = settle(node, &variants, variants.chosen(value), store);
-    object
-        .keys()
-        .filter(|key| {
-            !values::map(&own, "properties").is_some_and(|properties| properties.contains_key(*key))
-                && variants.branches.iter().any(|branch| {
-                    values::map(&branch.node, "properties")
-                        .is_some_and(|properties| properties.contains_key(*key))
-                })
-        })
-        .cloned()
-        .collect()
+pub(crate) fn of_variant(node: &Value, key: &str, edition: &Edition) -> bool {
+    variants_of(node, edition).is_some_and(|variants| variants.has(key))
 }

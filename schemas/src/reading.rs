@@ -2,11 +2,11 @@
 //! as the variant it says it is.
 
 use crate::engine::{
-    child_of, is_excluded, reference_of, resolve_node, sole_branch, MAX_REFERENCE_DEPTH,
+    child_of, is_excluded, reference_of, resolve_node, sole_branch, Followed, MAX_REFERENCE_DEPTH,
 };
-use crate::store::Store;
+use crate::store::Edition;
 use crate::values;
-use crate::variants::{of_variant, stray_fields, variant_for};
+use crate::variants::{of_variant, variants_of};
 use crate::views::Adjust;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -39,7 +39,7 @@ type Taken = (Value, Option<Rc<Value>>);
 /// the two are settled together: each round reads the value given under the mutations that
 /// matched the round before, until the same ones match.
 pub(crate) struct Reading<'a> {
-    store: &'a Store,
+    edition: &'a Edition,
     adjust: Adjust<'a>,
     /// A value that nests through references is read once for each schema it meets, however many
     /// rounds the nodes around it take. By the value, the schema and what is set over it.
@@ -54,9 +54,9 @@ pub(crate) struct Reading<'a> {
 }
 
 impl<'a> Reading<'a> {
-    pub(crate) fn new(store: &'a Store, adjust: Adjust<'a>) -> Self {
+    pub(crate) fn new(edition: &'a Edition, adjust: Adjust<'a>) -> Self {
         Self {
-            store,
+            edition,
             adjust,
             known: RefCell::default(),
             taken: RefCell::default(),
@@ -67,10 +67,10 @@ impl<'a> Reading<'a> {
     }
 
     /// A reading that keeps what is excluded, which judges a saved record.
-    pub(crate) fn keeping_excluded(store: &'a Store, adjust: Adjust<'a>) -> Self {
+    pub(crate) fn keeping_excluded(edition: &'a Edition, adjust: Adjust<'a>) -> Self {
         Self {
             keep_excluded: true,
-            ..Self::new(store, adjust)
+            ..Self::new(edition, adjust)
         }
     }
 
@@ -86,7 +86,7 @@ impl<'a> Reading<'a> {
         depth: usize,
         hops: usize,
     ) -> Cow<'v, Value> {
-        let Some(target) = reference_of(reference, self.store) else {
+        let Some(target) = reference_of(reference, self.edition) else {
             return Cow::Borrowed(value);
         };
         // Validating fails closed at the same depth, so nothing past it needs reading.
@@ -134,17 +134,15 @@ impl<'a> Reading<'a> {
             };
             let absent = (!self.keep_excluded && is_excluded(field))
                 || (is_blank(given)
-                    && resolve_node(field, self.store, None)
-                        .and_then(|resolved| values::string(&resolved, "blank").map(str::to_string))
-                        .as_deref()
-                        == Some("absent"));
+                    && resolve_node(field, self.edition, None)
+                        .is_some_and(|found| values::string(&found, "blank") == Some("absent")));
             let found = (!absent).then(|| self.read_at(field, given, depth, 0));
             // An optional object left with no values, as a form's untouched group is, is not there.
             let absent = absent
                 || found.as_ref().is_some_and(|found| {
                     found.as_object().is_some_and(|map| map.is_empty())
                         && properties.is_some_and(|properties| properties.contains_key(key))
-                        && crate::views::holds_object(field, self.store)
+                        && crate::views::holds_object(field, self.edition)
                         && !required_of(node, value).contains(key)
                 });
             let found = if absent { None } else { found };
@@ -199,15 +197,18 @@ impl<'a> Reading<'a> {
         if hops >= MAX_REFERENCE_DEPTH {
             return Cow::Borrowed(value);
         }
-        if let Some(variant) = variant_for(node, Some(value), self.store) {
+        if let Some(variants) = variants_of(node, self.edition) {
+            let variant = &variants
+                .settled(node, variants.chosen(value), self.edition)
+                .node;
             // Fields of a variant the value is not are left over from another choice, as an excluded one is.
             let stray = if self.keep_excluded {
                 Vec::new()
             } else {
-                stray_fields(node, value, self.store)
+                variants.strays(variant, value)
             };
             if stray.is_empty() {
-                return self.read_at(&variant, value, depth, hops + 1);
+                return self.read_at(variant, value, depth, hops + 1);
             }
             let mut own = value.clone();
             if let Some(own) = own.as_object_mut() {
@@ -215,10 +216,10 @@ impl<'a> Reading<'a> {
                     own.remove(key);
                 }
             }
-            return Cow::Owned(self.read_at(&variant, &own, depth, hops + 1).into_owned());
+            return Cow::Owned(self.read_at(variant, &own, depth, hops + 1).into_owned());
         }
         if values::list(node, "oneOf").is_some() {
-            if let Some(branch) = sole_branch(node, value, self.store) {
+            if let Some(branch) = sole_branch(node, value, self.edition) {
                 return self.read_at(branch, value, depth, hops + 1);
             }
             let took = self.settling.get().then(|| {
@@ -299,35 +300,44 @@ impl<'a> Reading<'a> {
 
     /// Whether the field at a path from a node, or one it sits in, is excluded, for a value already read.
     pub(crate) fn excludes(&self, node: &Value, path: &[String], value: &Value) -> bool {
-        let mut current = node.clone();
-        let mut at = Some(value.clone());
+        let mut current: Followed<'_> = Followed::Own(node);
+        let mut at = Some(value);
         for part in path {
-            let mut rules = (self.adjust)(&current, at.as_ref()).rules.into_value();
+            let mut rules = self.adjusted(&current, at);
             for _ in 0..MAX_REFERENCE_DEPTH {
                 if values::string(&rules, "schema").is_none() {
                     break;
                 }
-                let Some(target) = reference_of(&rules, self.store) else {
+                let Some(target) = reference_of(&rules, self.edition) else {
                     break;
                 };
-                rules = (self.adjust)(&target, at.as_ref()).rules.into_value();
+                rules = self.adjusted(&Followed::Shared(target), at);
             }
-            let properties = resolve_node(&rules, self.store, at.as_ref())
-                .and_then(|resolved| values::child(&resolved, "properties").cloned());
-            let next = properties
-                .as_ref()
-                .and_then(|properties| child_of(properties, part).cloned());
+            let next = resolve_node(&rules, self.edition, at).and_then(|resolved| {
+                let field = child_of(child_of(&resolved, "properties")?, part)?;
+                Some(self.edition.alone(field))
+            });
             // Neither an excluded field applies, nor one of a variant the value does not say it is.
-            if next.as_ref().is_some_and(is_excluded) {
+            let applies = match &next {
+                Some(next) => !is_excluded(next),
+                None => !of_variant(&rules, part, self.edition),
+            };
+            if !applies {
                 return true;
             }
-            if next.is_none() && rules.is_object() && of_variant(&rules, part, self.store) {
-                return true;
-            }
-            current = next.unwrap_or(Value::Null);
-            at = at.as_ref().and_then(|at| child_of(at, part)).cloned();
+            let Some(next) = next else {
+                return false;
+            };
+            current = Followed::Shared(next);
+            at = at.and_then(|at| child_of(at, part));
         }
         false
+    }
+
+    /// A node with the mutations that match a value applied.
+    fn adjusted<'n>(&self, node: &Followed<'n>, value: Option<&Value>) -> Followed<'n> {
+        let changed = (self.adjust)(node, value).rules.changed();
+        changed.map_or_else(|| node.clone(), Followed::Shared)
     }
 
     /// Notes the branch that took a value under a `oneOf` its kind could not choose from, and the

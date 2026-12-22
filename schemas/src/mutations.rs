@@ -1,13 +1,17 @@
 //! A node's mutations: which match a value, what they change, and which issue they name.
 
 use crate::engine::{self, Matcher, OVERRIDES};
+use crate::nodes::{once, Kept};
 use crate::paths::PathPart;
-use crate::store::Store;
+use crate::store::Edition;
 use crate::values;
 use crate::variants;
+use crate::views;
 use featurevisor::ConditionReader;
 use featurevisor::{apply_variable_operations, VariableMutationOperation, VariableValue};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Stands for a branch of a `oneOf` in a rule's path, since a value says which one it is, and a path does not.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,18 +25,62 @@ pub(crate) fn has_mutations(node: &Value) -> bool {
     values::list(node, "mutations").is_some_and(|mutations| !mutations.is_empty())
 }
 
-/// Which of a node's mutations match the value at it, as an id such as "0,2,". `input` reads the
-/// value at this node, so a mutation in `address` reads the address's own fields.
-pub(crate) fn matching_mutations(node: &Value, value: &Value, matcher: Matcher<'_>) -> String {
-    matching_read(node, &engine::input_reader(value), matcher)
+/// The fields the conditions of a node's mutations read, as `input` and `valueFrom` name them.
+fn inputs_in(kept: Option<&Kept>, node: &Value) -> Arc<Vec<String>> {
+    once(
+        kept,
+        |kept| &kept.inputs,
+        || {
+            let mut inputs: Vec<String> = Vec::new();
+            for mutation in values::list(node, "mutations").into_iter().flatten() {
+                let conditions = values::child(mutation, "conditions").unwrap_or(&Value::Null);
+                views::inputs_of(conditions, &mut |path| {
+                    if !inputs.iter().any(|known| known == path) {
+                        inputs.push(path.to_string());
+                    }
+                });
+            }
+            Arc::new(inputs)
+        },
+    )
 }
 
-/// As `matching_mutations`, with the value's reader made already.
-pub(crate) fn matching_read(
+/// Which of a node's mutations match the value at it, as an id such as "0,2,". `input` reads the
+/// value at this node, so a mutation in `address` reads the address's own fields.
+pub(crate) fn matching_mutations(
+    kept: Option<&Kept>,
     node: &Value,
-    reader: &ConditionReader,
+    value: &Value,
     matcher: Matcher<'_>,
 ) -> String {
+    // Conditions read the few fields they name, so only those are copied for them.
+    let inputs = inputs_in(kept, node);
+    let read: Vec<Option<Value>> = inputs
+        .iter()
+        .map(|path| engine::read_input(value, path))
+        .collect();
+    let missed = Arc::new(AtomicBool::new(false));
+    let reader: ConditionReader = {
+        let missed = Arc::clone(&missed);
+        Arc::new(
+            move |path: &str| match inputs.iter().position(|known| known == path) {
+                Some(at) => read[at].clone(),
+                None => {
+                    missed.store(true, Ordering::Relaxed);
+                    None
+                }
+            },
+        )
+    };
+    let id = matching_read(node, &reader, matcher);
+    if missed.load(Ordering::Relaxed) {
+        // A way to name a field this does not know reads the value itself.
+        return matching_read(node, &engine::input_reader(value), matcher);
+    }
+    id
+}
+
+fn matching_read(node: &Value, reader: &ConditionReader, matcher: Matcher<'_>) -> String {
     let mut id = String::new();
     for (index, mutation) in values::list(node, "mutations")
         .into_iter()
@@ -131,22 +179,49 @@ fn variable_of(value: &Value) -> VariableValue {
     }
 }
 
-/// Runs operations as the SDK does. The attribution's own list is not the SDK's to read.
-fn apply(rules: Value, operations: &[Value]) -> Result<Value, String> {
-    let stripped: Vec<Value> = operations
-        .iter()
-        .map(|operation| {
-            let mut operation = operation.clone();
-            if let Some(operation) = operation.as_object_mut() {
-                operation.remove("own");
-            }
-            operation
-        })
-        .collect();
-    let operations: Vec<VariableMutationOperation> =
-        serde_json::from_value(Value::Array(stripped)).map_err(|error| error.to_string())?;
-    let applied = apply_variable_operations(&variable_of(&rules), &operations)?;
-    Ok(applied.to_json())
+/// Keys the SDK refuses in a path.
+const UNSAFE_KEYS: [&str; 3] = ["__proto__", "prototype", "constructor"];
+
+/// Runs an operation as the SDK does, on the part of the rules its path leads to, since the SDK
+/// takes and gives a copy of all it is handed.
+fn apply(rules: &mut Value, operation: &Value) -> Result<(), String> {
+    let mut path = values::list(operation, "path").map_or(&[][..], Vec::as_slice);
+    let mut current = rules;
+    while let [Value::String(key), _, ..] = path {
+        let held = values::child(current, key).is_some_and(|next| !next.is_null());
+        if !held || UNSAFE_KEYS.contains(&key.as_str()) {
+            break;
+        }
+        path = &path[1..];
+        current = &mut current[key.as_str()];
+    }
+    // The last step into an object is about one key, whatever the others hold.
+    if let ([Value::String(key)], Value::Object(map)) = (path, &mut *current) {
+        let held = map.get_mut(key).map(std::mem::take);
+        let part = Value::Object(held.map(|held| (key.clone(), held)).into_iter().collect());
+        let mut applied = run(&part, operation, path)?;
+        match applied.as_object_mut().and_then(|part| part.remove(key)) {
+            Some(value) => map.insert(key.clone(), value),
+            None => map.remove(key),
+        };
+        return Ok(());
+    }
+    *current = run(current, operation, path)?;
+    Ok(())
+}
+
+/// Runs one operation at a path in the SDK. The attribution's own list is not the SDK's to read.
+fn run(rules: &Value, operation: &Value, path: &[Value]) -> Result<Value, String> {
+    let mut operation = operation.clone();
+    if let Some(operation) = operation.as_object_mut() {
+        operation.remove("own");
+        if operation.get("path").is_some_and(Value::is_array) {
+            operation.insert("path".into(), Value::Array(path.to_vec()));
+        }
+    }
+    let operation: VariableMutationOperation =
+        serde_json::from_value(operation).map_err(|error| error.to_string())?;
+    Ok(apply_variable_operations(&variable_of(rules), &[operation])?.to_json())
 }
 
 /// Applies one mutation's operations, as the SDK does. A change past a reference stays with the
@@ -199,7 +274,7 @@ fn apply_mutation(mut rules: Value, mutation: &Value) -> Result<Value, String> {
             }
             applied = json!({ "op": "set", "path": &path[..owner], "value": value });
         }
-        rules = apply(rules, std::slice::from_ref(&applied))?;
+        apply(&mut rules, &applied)?;
     }
     Ok(rules)
 }
@@ -263,10 +338,12 @@ fn operation_reaches(rules: &Value, operation: &Value, path: &[Value]) -> bool {
 
 /// A node's rules with the mutations an id names applied in order, without `mutations`.
 pub(crate) fn mutated_rules(node: &Value, id: &str) -> Result<Value, String> {
-    let mut rules = node.clone();
-    if let Some(rules) = rules.as_object_mut() {
-        rules.remove("mutations");
-    }
+    let own = node.as_object().into_iter().flatten();
+    let mut rules = Value::Object(
+        own.filter(|(key, _)| *key != "mutations")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
     let mutations = values::list(node, "mutations").cloned().unwrap_or_default();
     for index in matched(id) {
         rules = apply_mutation(rules, &mutations[index])?;
@@ -291,7 +368,7 @@ pub(crate) fn rule_of(
     path: &[PathPart],
     code: &str,
     params: &Map<String, Value>,
-    store: &Store,
+    edition: &Edition,
 ) -> (Vec<Part>, bool) {
     // A missing or an extra key is a rule of the object around it.
     let parent = matches!(code, "required" | "additionalProperties");
@@ -374,7 +451,7 @@ pub(crate) fn rule_of(
         let node = if current.is_object() { current } else { &empty };
         // Which variant it is, is always asked for while there are variants, so only a change to
         // which branches there are is about it, never one inside a branch.
-        if variants::variants_of(node, store).is_some_and(|found| found.key == key) {
+        if variants::variants_of(node, edition).is_some_and(|found| found.key == key) {
             at.push(Part::Name("oneOf".into()));
             at.push(Part::AnyBranch);
             return (at, false);
@@ -390,7 +467,7 @@ pub(crate) fn rule_of(
         at.push(Part::Name(
             path.last().map(PathPart::to_string).unwrap_or_default(),
         ));
-    } else if code == "enum" && current.is_object() && engine::is_const_list(current, store) {
+    } else if code == "enum" && current.is_object() && engine::is_const_list(current, edition) {
         // A list of consts reports `enum` for itself, so its rule is its `oneOf`, branches and all.
         at.push(Part::Name("oneOf".into()));
     } else {

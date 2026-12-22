@@ -5,14 +5,14 @@ use crate::derived::{is_object_node, non_null_branch, takes_null};
 use crate::engine::{reference_of, resolve_keyed, resolve_node, MAX_REFERENCE_DEPTH};
 use crate::keywords::Reader;
 use crate::paths::{self, Step};
-use crate::store::{locate, Location, Store, Walk};
+use crate::store::{locate, Edition, Location, Walk};
 use crate::values;
 use crate::variants::variant_for;
 use crate::views::Adjust;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// What an `integer` field reads: a sign and digits, so `55.000` or `1e3` stay text its type refuses.
 fn integer_text() -> &'static Regex {
@@ -57,13 +57,13 @@ fn agreed_kind(kinds: &[Option<String>]) -> Option<String> {
 
 /// The kind of value a field's text fills. A nullable field's is its other branch's, and that of
 /// a `oneOf` of several, such as choices written as constants, is the kind they all have.
-fn field_type(node: &Value, store: &Store) -> Option<String> {
-    field_type_on_the_way(node, store, &[])
+fn field_type(node: &Value, edition: &Edition) -> Option<String> {
+    field_type_on_the_way(node, edition, &[])
 }
 
 /// `ancestors` holds the schemas on the way, so a schema that comes back to itself stops.
-fn field_type_on_the_way(node: &Value, store: &Store, ancestors: &[String]) -> Option<String> {
-    let (resolved, schema) = resolve_keyed(node, store)?;
+fn field_type_on_the_way(node: &Value, edition: &Edition, ancestors: &[String]) -> Option<String> {
+    let (resolved, schema) = resolve_keyed(node, edition)?;
     let mut on_the_way = ancestors.to_vec();
     if let Some(schema) = schema {
         if ancestors.contains(&schema) {
@@ -84,10 +84,10 @@ fn field_type_on_the_way(node: &Value, store: &Store, ancestors: &[String]) -> O
     let kinds: Vec<Option<String>> = branches
         .iter()
         .filter(|branch| {
-            resolve_node(branch, store, None)
+            resolve_node(branch, edition, None)
                 .is_some_and(|each| values::child(&each, "const") != Some(&Value::Null))
         })
-        .map(|branch| field_type_on_the_way(branch, store, &on_the_way))
+        .map(|branch| field_type_on_the_way(branch, edition, &on_the_way))
         .collect();
     match kinds.len() {
         0 => None,
@@ -318,21 +318,28 @@ pub(crate) struct FormReading {
 
 /// The rules a node has for a value: with the mutations that match it applied, through references,
 /// the variant the value chooses and a nullable one's other branch, as validating walks them.
-fn rules_for(node: &Value, value: &Value, store: &Store, adjust: Adjust<'_>) -> Option<Value> {
-    let mut current = adjust(node, Some(value)).rules.into_value();
+fn rules_for(
+    node: &Value,
+    value: &Value,
+    edition: &Edition,
+    adjust: Adjust<'_>,
+) -> Option<Arc<Value>> {
+    let mut current = edition.shared(adjust(node, Some(value)).rules);
     for _ in 0..=MAX_REFERENCE_DEPTH {
         if !current.is_object() {
             return None;
         }
         let next = if values::string(&current, "schema").is_some() {
-            reference_of(&current, store).map(|target| (*target).clone())
+            reference_of(&current, edition)
         } else {
-            variant_for(&current, Some(value), store).or_else(|| nullable_of(&current, store))
+            variant_for(&current, Some(value), edition)
+                .or_else(|| nullable_of(&current, edition).map(|branch| edition.shared(branch)))
         };
-        match next {
-            None => return Some(current),
-            Some(next) => current = adjust(&next, Some(value)).rules.into_value(),
-        }
+        let Some(next) = next else {
+            return Some(current);
+        };
+        let changed = adjust(&next, Some(value)).rules.changed();
+        current = changed.unwrap_or(next);
     }
     None
 }
@@ -342,7 +349,7 @@ fn keep_row<'f>(
     root: &mut Slot,
     steps: &[Step],
     find: &dyn Fn(&[Step]) -> Option<Location<'f>>,
-    store: &Store,
+    edition: &Edition,
 ) {
     for end in (0..steps.len()).rev() {
         if !matches!(steps[end], Step::Index(_)) {
@@ -351,8 +358,8 @@ fn keep_row<'f>(
         let row = &steps[..=end];
         if let Some(located) = find(row) {
             // A row that can be null is the object of its other branch.
-            if resolve_node(&located.node, store, None).is_some_and(|resolved| {
-                non_null_branch(&resolved, store).is_some_and(|branch| is_object_node(&branch))
+            if resolve_node(&located.node, edition, None).is_some_and(|resolved| {
+                non_null_branch(&resolved, edition).is_some_and(|branch| is_object_node(&branch))
             }) {
                 set_at(root, row, Value::Object(Map::new()), true);
                 return;
@@ -368,12 +375,12 @@ fn keep_row<'f>(
 fn settle(
     node: Option<&Value>,
     value: Value,
-    store: &Store,
+    edition: &Edition,
     adjust: Adjust<'_>,
     above: &[String],
     absent: bool,
 ) -> Value {
-    let rules = node.and_then(|node| rules_for(node, &value, store, adjust));
+    let rules = node.and_then(|node| rules_for(node, &value, edition, adjust));
     if let Value::Array(list) = value {
         let items = rules
             .as_ref()
@@ -381,7 +388,7 @@ fn settle(
             .and_then(|rules| values::child(rules, "items"));
         let settled: Vec<Value> = list
             .into_iter()
-            .map(|item| settle(items, item, store, adjust, above, false))
+            .map(|item| settle(items, item, edition, adjust, above, false))
             .collect();
         return Value::Array(settled);
     }
@@ -416,18 +423,19 @@ fn settle(
             .and_then(|properties| properties.get(&key))
             .or_else(|| values::child(&rules, "additionalProperties"));
         let held = object.remove(&key).unwrap_or(Value::Null);
-        object.insert(key, settle(child, held, store, adjust, &inside, false));
+        object.insert(key, settle(child, held, edition, adjust, &inside, false));
     }
     for (key, property) in properties.into_iter().flatten() {
         if object.contains_key(key) {
             continue;
         }
         // Only a box reads unticked as false. A yes or no question nobody answered is missing.
-        if crate::derived::render_as(Some(property), store, 0, &[]).as_deref() == Some("boolean") {
+        if crate::derived::render_as(Some(property), edition, 0, &[]).as_deref() == Some("boolean")
+        {
             object.insert(key.clone(), Value::Bool(false));
             continue;
         }
-        match field_type(property, store).as_deref() {
+        match field_type(property, edition).as_deref() {
             Some("array") if required.contains(key) => {
                 object.insert(key.clone(), Value::Array(Vec::new()));
             }
@@ -435,7 +443,7 @@ fn settle(
                 let filled = settle(
                     Some(property),
                     Value::Object(Map::new()),
-                    store,
+                    edition,
                     adjust,
                     &inside,
                     true,
@@ -463,7 +471,7 @@ fn settle(
 pub(crate) fn read_form_data<'f>(
     node: &Value,
     entries: &[(String, String)],
-    store: &Store,
+    edition: &Edition,
     form: &'f FormWalk<'f>,
 ) -> FormReading {
     let mut result = Slot::Object(BTreeMap::new());
@@ -475,7 +483,7 @@ pub(crate) fn read_form_data<'f>(
     };
     let find = |steps: &[Step]| -> Option<Location<'f>> {
         let steps = placed_steps(steps, form.rows.as_ref());
-        let mut found = locate(store, node, &steps, None, Some(&walk))?;
+        let mut found = locate(edition, node, &steps, None, Some(&walk))?;
         // A node as a form reads its text: with what its keywords read answered, such as a list of choices.
         if let Some(read) = form.read {
             if !crate::keywords::read_keywords(&found.node).is_empty() {
@@ -483,7 +491,11 @@ pub(crate) fn read_form_data<'f>(
                     .around
                     .zip(form.value.as_ref())
                     .and_then(|(end, value)| crate::views::value_at(value, &steps[..end]));
-                found.node = crate::keywords::describe_keywords(&found.node, read, around);
+                found.node = Arc::new(crate::keywords::describe_keywords(
+                    &found.node,
+                    read,
+                    around,
+                ));
             }
         }
         Some(found)
@@ -505,36 +517,43 @@ pub(crate) fn read_form_data<'f>(
         };
         if raw.is_empty() {
             // Clearing a nullable field is how a form sets it to null.
-            if takes_null(&field.node, store, 0)
-                && field_type(&field.node, store).as_deref() != Some("array")
+            if takes_null(&field.node, edition, 0)
+                && field_type(&field.node, edition).as_deref() != Some("array")
             {
                 set_at(&mut result, &steps, Value::Null, false);
             } else if matches!(steps.last(), Some(Step::Index(_)))
-                && !resolve_node(&field.node, store, None)
+                && !resolve_node(&field.node, edition, None)
                     .is_some_and(|resolved| is_object_node(&resolved))
             {
                 // A list's item is a value, so an empty one keeps its place.
                 set_at(&mut result, &steps, Value::from(""), false);
             } else {
-                keep_row(&mut result, &steps, &find, store);
+                keep_row(&mut result, &steps, &find, edition);
             }
             continue;
         }
         // A name given several times, or written `tags[]`, fills a list field.
-        let mut kind = field_type(&field.node, store);
+        let mut kind = field_type(&field.node, edition);
         if kind.as_deref() == Some("array") && !matches!(steps.last(), Some(Step::Items)) {
             steps.push(Step::Items);
             match find(&steps) {
                 Some(located) => field = located,
                 None => continue,
             }
-            kind = field_type(&field.node, store);
+            kind = field_type(&field.node, edition);
         }
         set_at(&mut result, &steps, read_text(raw, kind.as_deref()), false);
     }
     let rows = places_of(&result);
     FormReading {
-        value: settle(Some(node), result.finish(), store, form.adjust, &[], false),
+        value: settle(
+            Some(node),
+            result.finish(),
+            edition,
+            form.adjust,
+            &[],
+            false,
+        ),
         rows,
     }
 }

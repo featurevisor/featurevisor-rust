@@ -526,3 +526,128 @@ fn rows_that_a_double_cannot_tell_apart_come_back_as_they_were_given() {
         assert_eq!(result.value(&given), Some(&want), "{key}");
     }
 }
+
+/// A form whose payment is one of two schemas it only references, told apart by a constant.
+fn checkout(constant: &str, field: &str) -> Value {
+    let mut card = json!({"hash": format!("card-{constant}-{field}"), "type": "object",
+        "properties": {"kind": {"const": constant}}, "required": ["kind", field]});
+    card["properties"][field] = json!({"type": "string", "minLength": 4, "trim": true});
+    json!({
+        "form": {"hash": "form", "type": "object",
+            "properties": {
+                "express": {"type": "boolean"},
+                "pay": {"oneOf": [{"schema": "card"}, {"schema": "bank"}]},
+                "others": {"type": "array", "items": {"oneOf": [{"schema": "card"}, {"schema": "bank"}]}}
+            },
+            "mutations": [{"key": "express",
+                "conditions": {"input": "express", "operator": "equals", "value": true},
+                "operations": [{"op": "set", "path": ["properties", "pay", "annotations"],
+                    "value": {"title": "Pay now"}}]}]},
+        "card": card,
+        "bank": {"hash": "bank", "type": "object",
+            "properties": {"kind": {"const": "bank"}, "iban": {"type": "string"}},
+            "required": ["kind", "iban"]}
+    })
+}
+
+/// What a form's handle and a view of it say of a few values, each asked on its own.
+fn answers(form: &SchemaHandle) -> Vec<String> {
+    let mut answers = Vec::new();
+    for kind in ["card", "credit", "bank"] {
+        for express in [false, true] {
+            let pay = json!({"kind": kind, "number": " 12 "});
+            let value = json!({"express": express, "pay": pay, "others": [pay, {"kind": "bank"}]});
+            let view = form.with_input(&value, None);
+            let field = view.field("pay");
+            answers.push(format!("{:?}", form.validate(&value, None).issues));
+            answers.push(format!("{:?}", view.validate(&value, None).issues));
+            answers.push(format!("{:?}", field.validate(&pay, None).issues));
+            answers.push(format!("{:?}", field.field_constraints()));
+            answers.push(format!("{:?}", field.annotations()));
+        }
+    }
+    answers
+}
+
+#[test]
+fn a_variant_only_referenced_is_read_as_it_is_after_each_change() {
+    let of = |constant: &str, field: &str| answers(&schemas(checkout(constant, field)).get("form"));
+    let steps = [
+        ("card", "number"),
+        // Its constant alone, then its fields alone, and then as it was at first.
+        ("credit", "number"),
+        ("credit", "token"),
+        ("card", "number"),
+    ];
+    let f = instance(checkout("card", "number"), Vec::new());
+    let form = Schemas::new(&f).get("form");
+    let mut before = Vec::new();
+    for (at, (constant, field)) in steps.iter().enumerate() {
+        let card = json!({"card": checkout(constant, field)["card"]});
+        f.set_datafile(datafile(&at.to_string(), card), false);
+        let found = answers(&form);
+        assert_eq!(found, of(constant, field), "{constant} {field}");
+        assert_ne!(found, before, "{constant} {field}");
+        // What is kept by now says the same.
+        assert_eq!(answers(&form), found);
+        before = found;
+    }
+}
+
+#[test]
+fn a_variant_that_goes_away_and_comes_back_is_read_as_it_is_each_time() {
+    let whole = checkout("card", "number");
+    let mut without = whole.clone();
+    without.as_object_mut().unwrap().remove("card");
+    let f = instance(whole.clone(), Vec::new());
+    let form = Schemas::new(&f).get("form");
+    let here = answers(&form);
+    let gone = answers(&schemas(without.clone()).get("form"));
+    assert_ne!(here, gone);
+    for _ in 0..3 {
+        f.set_datafile(datafile("2", without.clone()), true);
+        assert_eq!(answers(&form), gone);
+        f.set_datafile(datafile("1", whole.clone()), true);
+        assert_eq!(answers(&form), here);
+    }
+}
+
+#[test]
+fn threads_validating_while_the_datafile_changes_read_one_datafile_or_the_other() {
+    let [first, second] = [("card", "number"), ("credit", "token")]
+        .map(|(constant, field)| checkout(constant, field));
+    let [of_first, of_second] =
+        [&first, &second].map(|definitions| answers(&schemas(definitions.clone()).get("form")));
+    let f = instance(first.clone(), Vec::new());
+    let form = Schemas::new(&f).get("form");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    for (at, found) in answers(&form).into_iter().enumerate() {
+                        assert!(
+                            found == of_first[at] || found == of_second[at],
+                            "{at}: {found}"
+                        );
+                    }
+                }
+            });
+        }
+        // The threads stop however this ends, so a failure is reported.
+        let changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for turn in 0..200 {
+                let (definitions, wanted) = if turn % 2 == 0 {
+                    (&second, &of_second)
+                } else {
+                    (&first, &of_first)
+                };
+                f.set_datafile(datafile(&turn.to_string(), definitions.clone()), true);
+                // The thread that changed it reads the new one from then on.
+                assert_eq!(&answers(&form), wanted, "{turn}");
+            }
+        }));
+        done.store(true, Ordering::SeqCst);
+        changed.unwrap_or_else(|error| std::panic::resume_unwind(error));
+    });
+}

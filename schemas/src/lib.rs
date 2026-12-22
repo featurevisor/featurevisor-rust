@@ -40,6 +40,7 @@ mod issues;
 mod keywords;
 mod messages;
 mod mutations;
+mod nodes;
 mod paths;
 mod patterns;
 mod reading;
@@ -386,7 +387,7 @@ impl Schemas {
             Arc::new(HandleOptions::default()),
         );
         // Only for a key the datafile has, so asking for keys it lacks keeps nothing.
-        if self.core.store.entry(key).is_some() {
+        if self.core.store.has(key) {
             handles.insert(key.to_string(), handle.clone());
         }
         handle
@@ -427,7 +428,7 @@ impl Schemas {
 
     /// Whether the datafile carries a schema.
     pub fn has(&self, key: &str) -> bool {
-        self.core.store.entry(key).is_some()
+        self.core.store.has(key)
     }
 
     /// Stops every subscription and removes the module from the Featurevisor instance, for every clone.

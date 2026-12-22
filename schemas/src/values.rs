@@ -1,6 +1,8 @@
 //! Values as JSON has them, the way the JavaScript package reads them.
 
 use serde_json::{Map, Number, Value};
+use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 pub(crate) fn kind_of(value: &Value) -> &'static str {
@@ -244,67 +246,114 @@ pub(crate) fn text_of(value: &Value, depth: usize, out: &mut String) {
 /// and the key is random, so no request can be written to make two meet. The walk takes no stack,
 /// however deep the value.
 pub(crate) fn fingerprint(value: &Value) -> u128 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hash, Hasher};
-    static KEY: OnceLock<RandomState> = OnceLock::new();
-    let mut state = KEY.get_or_init(RandomState::new).build_hasher();
-    let mut left = vec![value];
-    while let Some(value) = left.pop() {
-        match value {
-            Value::Null => state.write_u8(0),
-            Value::Bool(flag) => state.write_u8(1 + u8::from(*flag)),
-            Value::Number(number) => match (number.as_u64(), number.as_i64()) {
-                (Some(whole), _) => {
-                    state.write_u8(3);
-                    state.write_u64(whole);
-                }
-                (None, Some(negative)) => {
-                    state.write_u8(4);
-                    state.write_i64(negative);
-                }
-                (None, None) => {
-                    state.write_u8(5);
-                    number.to_string().hash(&mut state);
-                }
-            },
-            Value::String(text) => {
-                state.write_u8(6);
-                text.hash(&mut state);
-            }
-            Value::Array(items) => {
-                state.write_u8(7);
-                state.write_usize(items.len());
-                left.extend(items);
-            }
-            Value::Object(entries) => {
-                state.write_u8(8);
-                state.write_usize(entries.len());
-                // In name order already for the map serde_json uses, unless a build keeps insertion
-                // order, so nothing is sorted for the common map.
-                let ordered = entries
-                    .keys()
-                    .zip(entries.keys().skip(1))
-                    .all(|(first, second)| first < second);
-                if ordered {
-                    for (key, item) in entries {
-                        key.hash(&mut state);
-                        left.push(item);
+    let mut print = Print::new();
+    print.value(value);
+    print.finish()
+}
+
+/// A fingerprint as it is made, for one made of parts.
+pub(crate) struct Print {
+    state: DefaultHasher,
+    /// Whether keys in another order make another fingerprint.
+    ordered: bool,
+}
+
+impl Print {
+    pub(crate) fn new() -> Self {
+        static KEY: OnceLock<RandomState> = OnceLock::new();
+        Self {
+            state: KEY.get_or_init(RandomState::new).build_hasher(),
+            ordered: false,
+        }
+    }
+
+    /// One that tells two orders of the same keys apart, which a build can keep.
+    pub(crate) fn ordered() -> Self {
+        Self {
+            ordered: true,
+            ..Self::new()
+        }
+    }
+
+    /// Starts what holds so many nodes, told apart from any value by what a value starts with.
+    pub(crate) fn nodes(&mut self, count: usize) {
+        self.state.write_u8(9);
+        self.state.write_usize(count);
+    }
+
+    pub(crate) fn text(&mut self, text: &str) {
+        text.hash(&mut self.state);
+    }
+
+    /// Adds another fingerprint, which stands for what it was made of.
+    pub(crate) fn print(&mut self, print: u128) {
+        self.state.write_u128(print);
+    }
+
+    pub(crate) fn value(&mut self, value: &Value) {
+        let state = &mut self.state;
+        let mut left = vec![value];
+        while let Some(value) = left.pop() {
+            match value {
+                Value::Null => state.write_u8(0),
+                Value::Bool(flag) => state.write_u8(1 + u8::from(*flag)),
+                Value::Number(number) => match (number.as_u64(), number.as_i64()) {
+                    (Some(whole), _) => {
+                        state.write_u8(3);
+                        state.write_u64(whole);
                     }
-                } else {
-                    let mut sorted: Vec<(&String, &Value)> = entries.iter().collect();
-                    sorted.sort_by(|first, second| first.0.cmp(second.0));
-                    for (key, item) in sorted {
-                        key.hash(&mut state);
-                        left.push(item);
+                    (None, Some(negative)) => {
+                        state.write_u8(4);
+                        state.write_i64(negative);
+                    }
+                    (None, None) => {
+                        state.write_u8(5);
+                        number.to_string().hash(state);
+                    }
+                },
+                Value::String(text) => {
+                    state.write_u8(6);
+                    text.hash(state);
+                }
+                Value::Array(items) => {
+                    state.write_u8(7);
+                    state.write_usize(items.len());
+                    left.extend(items);
+                }
+                Value::Object(entries) => {
+                    state.write_u8(8);
+                    state.write_usize(entries.len());
+                    // In name order already for the map serde_json uses, unless a build keeps insertion
+                    // order, so nothing is sorted for the common map.
+                    let ordered = self.ordered
+                        || entries
+                            .keys()
+                            .zip(entries.keys().skip(1))
+                            .all(|(first, second)| first < second);
+                    if ordered {
+                        for (key, item) in entries {
+                            key.hash(state);
+                            left.push(item);
+                        }
+                    } else {
+                        let mut sorted: Vec<(&String, &Value)> = entries.iter().collect();
+                        sorted.sort_by(|first, second| first.0.cmp(second.0));
+                        for (key, item) in sorted {
+                            key.hash(state);
+                            left.push(item);
+                        }
                     }
                 }
             }
         }
     }
-    // Two answers of one keyed hash, the second after one more byte.
-    let first = state.finish();
-    state.write_u8(u8::MAX);
-    u128::from(first) << 64 | u128::from(state.finish())
+
+    /// Two answers of one keyed hash, the second after one more byte.
+    pub(crate) fn finish(mut self) -> u128 {
+        let first = self.state.finish();
+        self.state.write_u8(u8::MAX);
+        u128::from(first) << 64 | u128::from(self.state.finish())
+    }
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use crate::keywords::Reader;
 use crate::messages::{self, Lookup, MessageInfo, Sources};
 use crate::paths::{self, PathPart, PathTree, Step, MAX_PATH_STEPS};
 use crate::reading::Reading;
-use crate::store::{self, Store, Walk};
+use crate::store::{self, Edition, Moment, Ready, Store, Walk};
 use crate::values;
 use crate::views::{self, Adjust, SchemaProgress};
 use crate::{CheckError, Core, HandleOptions};
@@ -37,28 +37,32 @@ struct View {
     context: Context,
     start: usize,
     /// What every handle of the view shares, until the datafile or the context changes.
-    shared: Mutex<Option<ViewShared>>,
-    /// What each node's matching mutations gave for each value, by what the node and value hold,
-    /// until the datafile or the context changes, since every field walks from the schema's root.
-    adjusted: Mutex<Adjusted>,
+    shared: Mutex<ViewShared>,
 }
 
-/// The rules a node came to, and which of its mutations matched.
-type Answered = (Arc<Value>, String);
+/// A value of a view that a node's mutations are matched against.
+#[derive(PartialEq, Eq, Hash)]
+enum Matched {
+    /// The view's values as they were given.
+    Given,
+    /// The same as the rules read them.
+    Read,
+    /// Any other, by a fingerprint of what it holds.
+    Other(u128),
+}
+
+/// The rules a node came to, where that is not the node, and which of its mutations matched.
+type Answered = (Option<Arc<Value>>, String);
 
 #[derive(Default)]
-struct Adjusted {
-    version: u64,
-    /// By the fingerprints of the node and the value they were made for.
-    found: HashMap<(u128, Option<u128>), Answered>,
-}
-
 struct ViewShared {
-    entry: Arc<Value>,
-    version: u64,
+    changes: u64,
     /// The values as the rules read them, once a handle has asked.
     read: Option<Arc<Value>>,
     judged: Option<Arc<Judged>>,
+    /// What each node's matching mutations gave for each value, by a fingerprint of the node, since
+    /// every field walks from the schema's root.
+    adjusted: HashMap<(u128, Matched), Answered>,
 }
 
 /// What validating the fields of a view needs of its own values, worked out once while each field
@@ -134,19 +138,11 @@ struct Described {
     value: Option<Arc<Value>>,
 }
 
-/// The schema's node and validator, its shape and what a valid answer says, for one datafile.
-struct Ready {
-    root: (Arc<Value>, Validator),
-    shape: store::Shape,
-    valid: Option<Arc<Value>>,
-}
-
 /// Where a field's handle sits outside a view, with the edition it was located in.
-type FieldCache = Option<(u64, Arc<Value>, Located)>;
+type FieldCache = Option<(u64, Located)>;
 
 #[derive(Default)]
 struct Memo {
-    entry: Option<Arc<Value>>,
     changes: u64,
     described: Option<Option<Described>>,
     made: HashMap<&'static str, Arc<dyn Any + Send + Sync>>,
@@ -162,9 +158,7 @@ struct HandleInner {
     view: Option<Arc<View>>,
     handles: Mutex<HashMap<String, SchemaHandle>>,
     compiled: Mutex<FieldCache>,
-    /// What a validation asks of the schema, kept until a schema changes.
-    ready: Mutex<Option<(u64, Arc<Ready>)>>,
-    memo: Mutex<Option<Memo>>,
+    memo: Mutex<Memo>,
 }
 
 /// A schema's handle, or a field's. Everything it does reads the current
@@ -212,8 +206,7 @@ impl SchemaHandle {
                 view,
                 handles: Mutex::new(HashMap::new()),
                 compiled: Mutex::new(None),
-                ready: Mutex::new(None),
-                memo: Mutex::new(None),
+                memo: Mutex::default(),
             }),
         }
     }
@@ -245,7 +238,10 @@ impl SchemaHandle {
     pub fn validate(&self, value: &Value, context: Option<&Context>) -> SchemaResult {
         // The rules answer in the schema's evaluation, which modules see through every
         // phase, and checks in code run after it.
-        let (rule_issues, located, sources, judged) = self.answered(value, context);
+        let store = self.store();
+        let now = store.moment();
+        let edition = &*now.edition;
+        let (rule_issues, located, sources, judged) = self.answered(value, context, &now);
         let checks = if located.is_some() {
             self.checks()
         } else {
@@ -255,7 +251,6 @@ impl SchemaHandle {
         let Some(located) = located.filter(|_| !checks.is_empty()) else {
             return SchemaResult::new(rule_issues, judged);
         };
-        let store = self.store();
         let sources = &sources;
         // After the evaluation, so wording a check's issue matches no conditions.
         let matcher: Matcher<'_> = &|_, _| false;
@@ -265,7 +260,7 @@ impl SchemaHandle {
         let check_input = located.input.as_deref().unwrap_or(value).clone();
         // Judging the whole input again is only for a check that reads other fields.
         let read_issues = if whole && checks.iter().any(|check| !check.reads.is_empty()) {
-            self.root_rule_issues(&check_input, context)
+            self.root_rule_issues(edition, &check_input, context)
         } else {
             rule_issues.clone()
         };
@@ -284,7 +279,7 @@ impl SchemaHandle {
         // adds has its title, and a view's mutations read the context its validation had.
         let merged = self.context_for(context);
         store.read(&self.inner.key, Some(&merged), |_, matcher_of_rules, _| {
-            let adjust = views::adjuster(store, matcher_of_rules);
+            let adjust = views::adjuster(edition, matcher_of_rules);
             // The places a check failed, where the checks after it are not asked.
             let mut failed: HashSet<Vec<PathPart>> = HashSet::new();
             let walk = Walk {
@@ -311,7 +306,7 @@ impl SchemaHandle {
                     // variant the context does not offer, as none runs behind a rule issue.
                     if !target_path.is_empty() {
                         let applies = store::locate(
-                            store,
+                            edition,
                             &located.node,
                             &paths::steps_of(&target_path),
                             Some((&located.lookup.mpath, &located.lookup.scopes)),
@@ -384,6 +379,7 @@ impl SchemaHandle {
                             sources,
                             self.inner.core.translate.as_ref(),
                             store,
+                            edition,
                             matcher,
                         );
                         issues.extend(self.report_check(
@@ -413,58 +409,46 @@ impl SchemaHandle {
         &self,
         value: &Value,
         given: Option<&Context>,
+        now: &Moment<'_>,
     ) -> (Vec<SchemaIssue>, Option<Located>, Sources, Read) {
         let store = self.store();
+        let edition = &*now.edition;
         let merged = self.context_for(given);
         let mut ran = None;
-        // Read before the evaluation takes its context, for what is kept of a view's values.
-        let changes = store.changes();
         let evaluation = store.evaluate(
             &self.inner.key,
             Some(&merged),
             |context, matcher, reader, failed| {
-                let ready = self.ready();
-                let root = ready
-                    .as_ref()
-                    .map(|ready| (Arc::clone(&ready.root.0), Arc::clone(&ready.root.1)));
+                let ready = edition.ready(&self.inner.key);
                 let sources = self.sources(context);
-                let adjust = views::adjuster(store, matcher);
-                let shape = ready
-                    .as_ref()
-                    .map_or_else(|| store.shape(&self.inner.key), |ready| ready.shape);
-                let reading = shape.reads_input.then(|| Reading::new(store, &adjust));
+                let adjust = views::adjuster(edition, matcher);
+                let reads_input = ready.as_ref().is_some_and(|ready| ready.shape.reads_input);
+                let reading = reads_input.then(|| Reading::new(edition, &adjust));
                 let mut run = Run::new(
                     &self.inner.key,
                     &sources,
                     self.inner.core.translate.as_ref(),
                     store,
+                    edition,
                     matcher,
                 );
                 // A condition that failed fails the value closed, so nothing words the rest.
                 run.halted = failed;
                 run.reader = reader;
                 run.reading = reading.as_ref();
-                run.changes = changes;
-                let (located, judged) =
-                    self.apply_rules(value, &mut run, root.as_ref(), shape.always_changes);
+                run.kept = self.inner.view.as_ref().and_then(|_| now.still());
+                let (located, judged) = self.apply_rules(value, &mut run, ready.as_ref());
                 if failed() {
                     ran = Some((Vec::new(), None, sources, Read::Absent));
                     return PackageAnswer::new("invalid");
                 }
                 // `apply_rules` has translated, last, once mutations named their issues.
-                let answer = match &root {
+                let answer = match &ready {
                     // A valid answer is the same every time, so it is shared.
-                    Some((node, _)) if !run.failed => {
-                        match ready
-                            .as_ref()
-                            .and_then(|ready| ready.valid.clone())
-                            .or_else(|| store.valid_details(&self.inner.key, node))
-                        {
-                            Some(details) => PackageAnswer::new("valid").with_details(details),
-                            None => validation_answer(&run, Some(node)),
-                        }
+                    Some(ready) if !run.failed => {
+                        PackageAnswer::new("valid").with_details(Arc::clone(ready.valid))
                     }
-                    _ => validation_answer(&run, root.as_ref().map(|(node, _)| &**node)),
+                    _ => validation_answer(&run, ready.as_ref().map(|ready| &**ready.node)),
                 };
                 let issues = run.issues;
                 ran = Some((issues, located, sources, judged));
@@ -483,6 +467,7 @@ impl SchemaHandle {
                     &sources,
                     self.inner.core.translate.as_ref(),
                     store,
+                    edition,
                     &|_, _| false,
                 );
                 engine::report(&mut run, &Position::root(), "refineError", Map::new(), None);
@@ -492,26 +477,6 @@ impl SchemaHandle {
             _ => {}
         }
         (issues, located, sources, judged)
-    }
-
-    /// What a validation asks of the schema, made once per edition, so a call looks up
-    /// nothing by key. None for a schema the datafile lacks.
-    fn ready(&self) -> Option<Arc<Ready>> {
-        let store = self.store();
-        let edition = store.edition();
-        if let Some((known, ready)) = &*lock(&self.inner.ready) {
-            if *known == edition {
-                return Some(Arc::clone(ready));
-            }
-        }
-        let root = store.resolve(&self.inner.key)?;
-        let ready = Arc::new(Ready {
-            shape: store.shape(&self.inner.key),
-            valid: store.valid_details(&self.inner.key, &root.0),
-            root,
-        });
-        *lock(&self.inner.ready) = Some((edition, Arc::clone(&ready)));
-        Some(ready)
     }
 
     /// The context a call evaluates with: a view's, with one given to the call merged over it.
@@ -612,8 +577,7 @@ impl SchemaHandle {
             values,
             context,
             start,
-            shared: Mutex::new(None),
-            adjusted: Mutex::new(Adjusted::default()),
+            shared: Mutex::default(),
         };
         Self::build(
             Arc::clone(&self.inner.core),
@@ -626,16 +590,15 @@ impl SchemaHandle {
     }
 
     /// The node as the datafile holds it, whose every mutation and issue says what its rules read.
-    fn written(&self) -> Option<Value> {
-        let store = self.store();
-        let root = store.node(&self.inner.key)?;
-        store::locate(store, &root, &self.inner.steps, None, None).map(|field| field.node)
+    fn written(&self, edition: &Edition) -> Option<Arc<Value>> {
+        let root = edition.node(&self.inner.key)?;
+        store::locate(edition, &root, &self.inner.steps, None, None).map(|field| field.node)
     }
 
     /// The fields, relative to this handle, that its mutations' and issues' conditions read.
     pub fn reads(&self) -> Vec<String> {
-        let mut own = self.derive("reads", Vec::new(), false, |_| {
-            views::reads_of(self.written().as_ref(), self.store())
+        let mut own = self.derive("reads", Vec::new(), false, |now, _| {
+            views::reads_of(self.written(&now.edition).as_deref(), &now.edition)
         });
         for (read, _) in self.check_reads() {
             if !own.contains(&read) {
@@ -674,8 +637,8 @@ impl SchemaHandle {
     /// The hash the build wrote for the schema, which names the rules that answer, or none when
     /// the datafile has no such schema. A field's handle gives its schema's.
     pub fn hash(&self) -> Option<String> {
-        let entry = self.store().entry(&self.inner.key)?;
-        values::string(&entry, "hash").map(str::to_string)
+        let edition = self.store().edition();
+        values::string(edition.entry(&self.inner.key)?, "hash").map(str::to_string)
     }
 
     /// Text that changes whenever the same value could validate otherwise: with the schema's
@@ -683,14 +646,16 @@ impl SchemaHandle {
     /// anything but the value.
     pub fn version(&self) -> String {
         let store = self.store();
-        let Some(hash) = self.hash() else {
+        let now = store.moment();
+        let entry = now.edition.entry(&self.inner.key);
+        let Some(hash) = entry.and_then(|entry| values::string(entry, "hash")) else {
             return store.api.get_revision();
         };
-        if !store.follows_context(&self.inner.key) {
-            return hash;
+        if !now.edition.follows_context(&self.inner.key) {
+            return hash.to_string();
         }
         let context = self.inner.view.as_ref().map(|view| &view.context);
-        store.contextual_version(&self.inner.key, &hash, context)
+        store.contextual_version(&now, &self.inner.key, hash, context)
     }
 
     /// The fields, relative to this handle, whose rules read the field at `path`, so a form
@@ -706,8 +671,8 @@ impl SchemaHandle {
         if own.len() > paths::MAX_PATH_STEPS {
             return Vec::new();
         }
-        let index = self.derive("dependents", BTreeMap::new(), false, |_| {
-            views::dependents_of(self.written().as_ref(), self.store())
+        let index = self.derive("dependents", BTreeMap::new(), false, |now, _| {
+            views::dependents_of(self.written(&now.edition).as_deref(), &now.edition)
         });
         let (read, indexes) = views::canonical_read(&own);
         let mut found: Vec<String> = index
@@ -773,23 +738,26 @@ impl SchemaHandle {
     /// those of them without a value. It describes, and validates nothing. Without an input, the
     /// fields the value itself requires, all missing.
     pub fn progress(&self) -> SchemaProgress {
-        self.derive("progress", SchemaProgress::default(), false, |_| {
-            let store = self.store();
-            let Some(root) = store.node(&self.inner.key) else {
+        self.derive("progress", SchemaProgress::default(), false, |now, _| {
+            let edition = &*now.edition;
+            let Some(root) = edition.node(&self.inner.key) else {
                 return SchemaProgress::default();
             };
             let view = self.inner.view.as_deref();
-            store.read(
+            self.store().read(
                 &self.inner.key,
                 view.map(|view| &view.context),
                 |_, matcher, reader| {
-                    let adjust_view = view.map(|view| self.adjust_once(view, matcher));
-                    let adjust_plain = views::adjuster(store, matcher);
+                    let kept = view.and_then(|_| now.still());
+                    let adjust_view =
+                        view.map(|view| self.adjust_once(view, edition, kept, matcher));
+                    let adjust_plain = views::adjuster(edition, matcher);
                     let adjust: Adjust<'_> = match &adjust_view {
                         Some(adjust) => adjust,
                         None => &adjust_plain,
                     };
-                    let values = view.map(|view| self.values_of(view, &root, adjust));
+                    let values =
+                        view.map(|view| self.values_of(view, edition, kept, &root, adjust));
                     let walk = view.map(|view| Walk {
                         value: values.as_deref(),
                         start: view.start,
@@ -797,7 +765,7 @@ impl SchemaHandle {
                         open: false,
                     });
                     let Some(field) =
-                        store::locate(store, &root, &self.inner.steps, None, walk.as_ref())
+                        store::locate(edition, &root, &self.inner.steps, None, walk.as_ref())
                     else {
                         return SchemaProgress::default();
                     };
@@ -807,7 +775,7 @@ impl SchemaHandle {
                         Value::Object(Map::new())
                     };
                     let value = field.value.unwrap_or(&empty);
-                    views::progress_of(&field.node, value, adjust, store, reader)
+                    views::progress_of(&field.node, value, adjust, edition, reader)
                 },
             )
         })
@@ -815,7 +783,7 @@ impl SchemaHandle {
 
     /// Whether the field does not apply now, itself or with one it sits in: not judged, and not sent.
     pub fn excluded(&self) -> bool {
-        self.derive("excluded", false, true, |described| {
+        self.derive("excluded", false, true, |_, described| {
             described.is_some_and(|described| described.excluded)
         })
     }
@@ -823,7 +791,7 @@ impl SchemaHandle {
     /// In a view, its input as the rules read it: without what is excluded or blank, with text
     /// trimmed where rules say, and for a field its part of that, or none for one that is not there.
     pub fn payload(&self) -> Option<Value> {
-        self.derive("payload", None, true, |described| {
+        self.derive("payload", None, true, |_, described| {
             described.and_then(|described| described.value.as_deref().cloned())
         })
     }
@@ -835,7 +803,7 @@ impl SchemaHandle {
     /// the instance's.
     pub fn starting_values(&self, saved: Option<&Value>, context: Option<&Context>) -> Value {
         // Nothing says which of a record's keys are the schema's before a datafile has it.
-        if self.store().entry(&self.inner.key).is_none() {
+        if !self.store().has(&self.inner.key) {
             return Value::Object(Map::new());
         }
         let saved = saved.filter(|saved| !saved.is_null());
@@ -892,9 +860,9 @@ impl SchemaHandle {
         written: bool,
         optional: bool,
     ) -> Option<Value> {
-        let references = self.derive("references", Vec::new(), true, |described| {
+        let references = self.derive("references", Vec::new(), true, |now, described| {
             described
-                .map(|described| views::references_of(&described.node, self.store()))
+                .map(|described| views::references_of(&described.node, &now.edition))
                 .unwrap_or_default()
         });
         if (written || saved.is_none()) && references.iter().any(|key| above.contains(key)) {
@@ -964,10 +932,10 @@ impl SchemaHandle {
         }
         // Any other key is one the schema allows, or one it would refuse the whole form for.
         if let Some(given) = &given {
-            let open = self.derive("open", false, true, |described| {
+            let open = self.derive("open", false, true, |now, described| {
                 derived::allows_other_keys(
                     described.map(|described| &*described.node),
-                    self.store(),
+                    &now.edition,
                 )
             });
             if open {
@@ -995,17 +963,18 @@ impl SchemaHandle {
         if object.is_empty() {
             return true;
         }
-        let store = self.store();
-        if !store.reads_input(&self.inner.key) {
+        let now = self.store().moment();
+        if !now.edition.shape(&self.inner.key).reads_input {
             return false;
         }
-        let node: Option<Arc<Value>> = self.derive("startNode", None, true, |described| {
-            described.map(|d| Arc::clone(&d.node))
-        });
+        let node: Option<Arc<Value>> =
+            self.derive_at(&now, "startNode", None, true, |_, described| {
+                described.map(|d| Arc::clone(&d.node))
+            });
         let Some(node) = node else {
             return false;
         };
-        let reading = Reading::keeping_excluded(store, &views::unchanged);
+        let reading = Reading::keeping_excluded(&now.edition, &views::unchanged);
         reading
             .read(&node, saved)
             .as_object()
@@ -1040,7 +1009,12 @@ impl SchemaHandle {
         // variant a value chooses says how a field several share reads, so it is read again under a
         // view of what it read, until a reading comes back. Readings that go round stop at the first
         // one seen again.
-        if !self.store().holds_mutations(&self.inner.key) {
+        if !self
+            .store()
+            .edition()
+            .shape(&self.inner.key)
+            .holds_mutations
+        {
             return reading.value;
         }
         let mut seen = vec![reading.value.to_string()];
@@ -1065,40 +1039,43 @@ impl SchemaHandle {
         entries: &[(String, String)],
         rows: Option<form_data::RowPlaces>,
     ) -> form_data::FormReading {
-        let store = self.store();
+        let now = self.store().moment();
+        let edition = &*now.edition;
         let empty = || form_data::FormReading {
             value: Value::Object(Map::new()),
             rows: None,
         };
-        let (Some(view), Some(root)) = (self.inner.view.as_deref(), store.node(&self.inner.key))
+        let (Some(view), Some(root)) = (self.inner.view.as_deref(), edition.node(&self.inner.key))
         else {
             return empty();
         };
-        store.read(
+        self.store().read(
             &self.inner.key,
             Some(&view.context),
             |_, matcher, reader| {
-                let adjust = self.adjust_once(view, matcher);
-                let values = self.values_of(view, &root, &adjust);
+                let kept = now.still();
+                let adjust = self.adjust_once(view, edition, kept, matcher);
+                let values = self.values_of(view, edition, kept, &root, &adjust);
                 let walk = Walk {
                     value: Some(&values),
                     start: view.start,
                     adjust: &adjust,
                     open: false,
                 };
-                let Some(field) = store::locate(store, &root, &self.inner.steps, None, Some(&walk))
+                let Some(field) =
+                    store::locate(edition, &root, &self.inner.steps, None, Some(&walk))
                 else {
                     return empty();
                 };
                 form_data::read_form_data(
                     &field.node,
                     entries,
-                    store,
+                    edition,
                     &form_data::FormWalk {
                         value: field.value.cloned(),
                         adjust: &adjust,
                         rows,
-                        read: store.reads_values(&self.inner.key).then_some(reader),
+                        read: edition.reads_values(&self.inner.key).then_some(reader),
                     },
                 )
             },
@@ -1107,9 +1084,9 @@ impl SchemaHandle {
 
     /// Its annotations, over those of a schema its field references.
     pub fn annotations(&self) -> Map<String, Value> {
-        self.derive("annotations", Map::new(), true, |described| {
+        self.derive("annotations", Map::new(), true, |now, described| {
             let mut own =
-                derived::annotations(described.map(|described| &*described.node), self.store());
+                derived::annotations(described.map(|described| &*described.node), &now.edition);
             // `readOnly` on an object reaches every field inside it, as `excluded` does.
             if described.is_some_and(|described| described.read_only)
                 && own.get("readOnly") != Some(&Value::Bool(true))
@@ -1122,8 +1099,8 @@ impl SchemaHandle {
 
     /// The keys of an object's fields: those its `order` annotation lists, then the rest in key order.
     fn field_keys(&self) -> Vec<String> {
-        self.derive("fieldKeys", Vec::new(), true, |described| {
-            derived::field_keys(described.map(|described| &*described.node), self.store())
+        self.derive("fieldKeys", Vec::new(), true, |now, described| {
+            derived::field_keys(described.map(|described| &*described.node), &now.edition)
         })
     }
 
@@ -1141,11 +1118,11 @@ impl SchemaHandle {
             "constraints",
             FieldConstraints::default(),
             true,
-            |described| {
+            |now, described| {
                 derived::constraints(
                     described.map(|described| &*described.node),
                     described.is_some_and(|described| described.required),
-                    self.store(),
+                    &now.edition,
                 )
             },
         )
@@ -1153,13 +1130,18 @@ impl SchemaHandle {
 
     /// An object's fields' constraints by dot path, such as `address.city`.
     pub fn field_constraints(&self) -> BTreeMap<String, FieldConstraints> {
-        self.derive("fieldConstraints", BTreeMap::new(), true, |described| {
-            derived::field_constraints(
-                described.map(|described| &*described.node),
-                self.own_key(),
-                self.store(),
-            )
-        })
+        self.derive(
+            "fieldConstraints",
+            BTreeMap::new(),
+            true,
+            |now, described| {
+                derived::field_constraints(
+                    described.map(|described| &*described.node),
+                    self.own_key(),
+                    &now.edition,
+                )
+            },
+        )
     }
 
     /// The schema's key for the handle of the schema itself, whose node is its entry.
@@ -1172,18 +1154,18 @@ impl SchemaHandle {
 
     /// The choices the field allows, in the order its rules list them, empty when it lists none.
     pub fn options(&self) -> Vec<SchemaOption> {
-        self.derive("options", Vec::new(), true, |described| {
-            derived::options(described.map(|described| &*described.node), self.store())
+        self.derive("options", Vec::new(), true, |now, described| {
+            derived::options(described.map(|described| &*described.node), &now.edition)
         })
     }
 
     /// An object's fields' choices by dot path, for the fields that list some.
     pub fn field_options(&self) -> BTreeMap<String, Vec<SchemaOption>> {
-        self.derive("fieldOptions", BTreeMap::new(), true, |described| {
+        self.derive("fieldOptions", BTreeMap::new(), true, |now, described| {
             derived::field_options(
                 described.map(|described| &*described.node),
                 self.own_key(),
-                self.store(),
+                &now.edition,
             )
         })
     }
@@ -1197,10 +1179,10 @@ impl SchemaHandle {
 
     /// What the rules say the field renders as, such as `text`, `select` or `date-time`, or None for a oneOf of shapes.
     pub fn render_as(&self) -> Option<&'static str> {
-        let kind: Option<String> = self.derive("render_as", None, true, |described| {
+        let kind: Option<String> = self.derive("render_as", None, true, |now, described| {
             derived::render_as(
                 described.map(|described| &*described.node),
-                self.store(),
+                &now.edition,
                 0,
                 &[],
             )
@@ -1288,18 +1270,23 @@ impl SchemaHandle {
     }
 
     fn check_info(&self, context: Option<&Context>) -> CheckInfo {
-        let store = self.store();
+        let now = self.store().moment();
+        let edition = &*now.edition;
         let view = self.inner.view.as_deref();
-        let root = store.node(&self.inner.key);
+        let root = edition.node(&self.inner.key);
         self.read(context, |sources, matcher, _| {
             // A context of this call's own reads the input for this call alone.
             let input = match (view, &root) {
                 (Some(view), Some(root)) => {
-                    let adjust = views::adjuster(store, matcher);
+                    let adjust = views::adjuster(edition, matcher);
                     if context.is_some() {
-                        self.read_values(view, root, &adjust).as_ref().clone()
+                        self.read_values(view, edition, root, &adjust)
+                            .as_ref()
+                            .clone()
                     } else {
-                        self.values_of(view, root, &adjust).as_ref().clone()
+                        self.values_of(view, edition, now.still(), root, &adjust)
+                            .as_ref()
+                            .clone()
                     }
                 }
                 _ => Value::Null,
@@ -1316,128 +1303,114 @@ impl SchemaHandle {
     fn adjust_once<'a>(
         &'a self,
         view: &'a View,
+        edition: &'a Edition,
+        kept: Option<u64>,
         matcher: Matcher<'a>,
     ) -> impl for<'n> Fn(&'n Value, Option<&Value>) -> views::Adjusted<'n> + 'a {
-        let store = self.store();
-        let version = store.changes();
-        // The whole input is shared, so nothing of it is copied or hashed to match the root's
-        // mutations, which every field of a form walks through.
-        let adjust = views::adjuster_over(store, matcher, Some(Arc::clone(&view.values)));
+        let adjust = views::adjuster(edition, matcher);
         move |node, value| {
-            let whole = value.is_some_and(|value| std::ptr::eq(value, &*view.values));
-            if whole || !crate::mutations::has_mutations(node) {
-                if whole {
-                    return adjust(node, value);
-                }
-                return views::Adjusted {
-                    rules: Followed::Own(node),
-                    id: String::new(),
-                };
+            if !crate::mutations::has_mutations(node) {
+                return views::unchanged(node, None);
             }
-            let key = (values::fingerprint(node), value.map(values::fingerprint));
-            {
-                let mut known = lock(&view.adjusted);
-                if known.version != version {
-                    *known = Adjusted {
-                        version,
-                        found: HashMap::new(),
-                    };
-                }
-                if let Some((rules, id)) = known.found.get(&key) {
-                    return views::Adjusted {
-                        rules: Followed::Shared(Arc::clone(rules)),
-                        id: id.clone(),
-                    };
-                }
-            }
-            let found = adjust(node, value);
-            let mut known = lock(&view.adjusted);
-            // A view that is asked about many values keeps no more than this many answers.
-            if known.found.len() >= ADJUSTED_LIMIT {
-                known.found.clear();
-            }
-            match found.rules {
-                Followed::Shared(rules) => {
-                    known
-                        .found
-                        .insert(key, (Arc::clone(&rules), found.id.clone()));
-                    views::Adjusted {
-                        rules: Followed::Shared(rules),
-                        id: found.id,
+            let value = value.unwrap_or(&Value::Null);
+            // The whole input, as given or as read, is known by where it is, so it is not hashed.
+            let at = if std::ptr::eq(value, &*view.values) {
+                Matched::Given
+            } else if Self::shared_of(view, kept, |shared| {
+                shared
+                    .read
+                    .as_ref()
+                    .is_some_and(|read| std::ptr::eq(value, &**read))
+            }) {
+                Matched::Read
+            } else {
+                Matched::Other(values::fingerprint(value))
+            };
+            let print = edition
+                .kept(node)
+                .map_or_else(|| values::fingerprint(node), |kept| kept.print);
+            let key = (print, at);
+            let known = Self::shared_of(view, kept, |shared| shared.adjusted.get(&key).cloned());
+            let (changed, id) = known.unwrap_or_else(|| {
+                let found = adjust(node, Some(value));
+                let found = (found.rules.changed(), found.id);
+                Self::shared_of(view, kept, |shared| {
+                    // A view that is asked about many values keeps no more than this many answers.
+                    if shared.adjusted.len() >= ADJUSTED_LIMIT {
+                        shared.adjusted.clear();
                     }
-                }
-                own => views::Adjusted {
-                    rules: own,
-                    id: found.id,
-                },
+                    shared.adjusted.insert(key, found.clone());
+                });
+                found
+            });
+            views::Adjusted {
+                rules: changed.map_or(Followed::Own(node), Followed::Shared),
+                id,
             }
         }
     }
 
     /// A view's values read as the rules read them, from the handle `with_input` was called on.
-    fn read_values(&self, view: &View, root: &Value, adjust: Adjust<'_>) -> Arc<Value> {
-        let store = self.store();
-        if !store.reads_input(&self.inner.key) {
+    fn read_values(
+        &self,
+        view: &View,
+        edition: &Edition,
+        root: &Value,
+        adjust: Adjust<'_>,
+    ) -> Arc<Value> {
+        if !edition.shape(&self.inner.key).reads_input {
             return Arc::clone(&view.values);
         }
-        self.read_view(root, &view.values, view, &Reading::new(store, adjust))
+        let reading = Reading::new(edition, adjust);
+        self.read_view(edition, root, &view.values, view, &reading)
     }
 
-    /// Gives what a view's handles share, made again once the datafile or the context has changed.
-    /// `changes` is the store's count, read before what is to be kept was worked out.
-    fn shared_of<T>(
-        view: &View,
-        entry: &Arc<Value>,
-        changes: u64,
-        body: impl FnOnce(&mut ViewShared) -> T,
-    ) -> T {
+    /// Gives what a view's handles share, made again once the datafile or the context has changed,
+    /// for a moment that still is. Otherwise what is given is empty, and nothing of it is kept.
+    fn shared_of<T>(view: &View, kept: Option<u64>, body: impl FnOnce(&mut ViewShared) -> T) -> T {
+        let Some(changes) = kept else {
+            return body(&mut ViewShared::default());
+        };
         let mut held = lock(&view.shared);
-        if !held
-            .as_ref()
-            .is_some_and(|shared| Arc::ptr_eq(&shared.entry, entry) && shared.version == changes)
-        {
-            *held = None;
+        if held.changes != changes {
+            *held = ViewShared {
+                changes,
+                ..ViewShared::default()
+            };
         }
-        body(held.get_or_insert_with(|| ViewShared {
-            entry: Arc::clone(entry),
-            version: changes,
-            read: None,
-            judged: None,
-        }))
+        body(&mut held)
     }
 
     /// A view's values as its rules read them, kept for every handle of the view until the
     /// datafile or the context changes.
-    fn values_of(&self, view: &View, root: &Value, adjust: Adjust<'_>) -> Arc<Value> {
-        let store = self.store();
-        if !store.reads_input(&self.inner.key) {
-            return Arc::clone(&view.values);
-        }
-        let changes = store.changes();
-        let Some(entry) = store.entry(&self.inner.key) else {
-            return Arc::clone(&view.values);
-        };
-        if let Some(read) = Self::shared_of(view, &entry, changes, |shared| shared.read.clone()) {
+    fn values_of(
+        &self,
+        view: &View,
+        edition: &Edition,
+        kept: Option<u64>,
+        root: &Value,
+        adjust: Adjust<'_>,
+    ) -> Arc<Value> {
+        if let Some(read) = Self::shared_of(view, kept, |shared| shared.read.clone()) {
             return read;
         }
         // Read outside the lock, since conditions run the application's modules.
-        let read = self.read_values(view, root, adjust);
-        Self::shared_of(view, &entry, changes, |shared| {
-            shared.read = Some(Arc::clone(&read));
-        });
-        read
+        let read = self.read_values(view, edition, root, adjust);
+        Self::shared_of(view, kept, |shared| {
+            Arc::clone(shared.read.get_or_insert(read))
+        })
     }
 
     /// What a view keeps of its own values for validating, made again when a module gives another
     /// context. Nothing is kept of an evaluation a condition failed.
-    fn judged_of(&self, view: &View, entry: &Arc<Value>, run: &Run<'_>) -> Arc<Judged> {
+    fn judged_of(&self, view: &View, root: &Value, run: &Run<'_>) -> Arc<Judged> {
         let context = run.sources.info.context().clone();
-        let kept = Self::shared_of(view, entry, run.changes, |shared| shared.judged.clone());
+        let kept = Self::shared_of(view, run.kept, |shared| shared.judged.clone());
         if let Some(kept) = kept.filter(|kept| kept.context == context) {
             return kept;
         }
         let values = match run.reading {
-            Some(reading) => self.read_view(entry, &view.values, view, reading),
+            Some(reading) => self.read_view(run.edition, root, &view.values, view, reading),
             None => Arc::clone(&view.values),
         };
         let made = Arc::new(Judged {
@@ -1446,7 +1419,7 @@ impl SchemaHandle {
             entries: OnceLock::new(),
         });
         if !(run.halted)() {
-            Self::shared_of(view, entry, run.changes, |shared| {
+            Self::shared_of(view, run.kept, |shared| {
                 shared.judged = Some(Arc::clone(&made));
             });
         }
@@ -1455,22 +1428,17 @@ impl SchemaHandle {
 
     fn read_view(
         &self,
+        edition: &Edition,
         root: &Value,
         values: &Arc<Value>,
         view: &View,
         reading: &Reading<'_>,
     ) -> Arc<Value> {
         let start = if view.start == 0 {
-            Some(Cow::Borrowed(root))
+            Some(Followed::Own(root))
         } else {
-            store::locate(
-                self.store(),
-                root,
-                &self.inner.steps[..view.start],
-                None,
-                None,
-            )
-            .map(|field| Cow::Owned(field.node))
+            store::locate(edition, root, &self.inner.steps[..view.start], None, None)
+                .map(|field| Followed::Shared(field.node))
         };
         match start.map(|start| match reading.read(&start, values) {
             Cow::Owned(read) => Some(read),
@@ -1500,8 +1468,12 @@ impl SchemaHandle {
 
     /// For a list's item, the title of the nearest list around it that has one, which an item
     /// without a title of its own takes in its issues.
-    fn list_title(&self, root: &Value, walk: Option<&Walk<'_>>) -> Option<String> {
-        let store = self.store();
+    fn list_title(
+        &self,
+        edition: &Edition,
+        root: &Value,
+        walk: Option<&Walk<'_>>,
+    ) -> Option<String> {
         let steps = &self.inner.steps;
         // Looking through every list around a place costs the square of its path, which a request chooses.
         if steps.len() > MAX_PATH_STEPS {
@@ -1510,76 +1482,55 @@ impl SchemaHandle {
         let mut end = steps.len();
         while end > 0 && matches!(steps[end - 1], Step::Index(_) | Step::Items) {
             end -= 1;
-            let list = store::locate(store, root, &steps[..end], None, walk)?;
-            if let Some(title) = engine::title_of(&list.node, store) {
+            let list = store::locate(edition, root, &steps[..end], None, walk)?;
+            if let Some(title) = engine::title_of(&list.node, edition) {
                 return Some(title);
             }
         }
         None
     }
 
-    /// How a handle outside a view walks: with the mutations that always apply, for a schema that has any.
-    fn plain_walk(&self) -> Option<Walk<'static>> {
-        self.store()
-            .always_changes(&self.inner.key)
-            .then_some(Walk {
-                value: None,
-                start: 0,
-                adjust: &views::always,
-                open: true,
-            })
-    }
-
     /// Where this handle's field sits in its schema, or None when the datafile lacks
     /// it. In a view, the fields around it read the view's values, with the value
     /// being validated in the field's place.
-    fn locate_field(
-        &self,
-        value: &Value,
-        run: &Run<'_>,
-        root: &(Arc<Value>, Validator),
-    ) -> Option<Located> {
-        let store = self.store();
-        let (root_node, root_validate) = root;
+    fn locate_field(&self, value: &Value, run: &Run<'_>, ready: &Ready<'_>) -> Option<Located> {
+        let edition = run.edition;
+        let (root_node, root_validate) = (ready.node, ready.validate);
         let reading = run.reading;
         let Some(view) = &self.inner.view else {
-            let current = store.edition();
-            // A field's node is kept until its schema changes, unless mutations that read the
+            // A field's node is kept until a schema changes, unless mutations that read the
             // context alone change it with the context.
-            let context_mutates = store.context_mutates(&self.inner.key);
-            let cached = if context_mutates {
-                None
-            } else {
-                lock(&self.inner.compiled)
-                    .as_ref()
-                    .and_then(|(edition, entry, located)| {
-                        (*edition == current && Arc::ptr_eq(entry, root_node))
-                            .then(|| located.clone())
-                    })
-            };
+            let context_mutates = ready.shape.context_mutates;
+            let cached = lock(&self.inner.compiled)
+                .as_ref()
+                .filter(|(number, _)| !context_mutates && *number == edition.number)
+                .map(|(_, located)| located.clone());
             let matcher = run.matcher;
             let context_only = |conditions: &Value, readers: &featurevisor::ConditionReader| {
                 !views::reads_input_condition(conditions) && matcher(conditions, readers)
             };
-            let contextual = views::adjuster(store, &context_only);
+            // A handle outside a view walks with the mutations that always apply, and those whose
+            // conditions read the context alone, where the schema has any.
+            let matcher: Matcher<'_> = if context_mutates {
+                &context_only
+            } else {
+                &views::matches_always
+            };
+            let adjust = views::adjuster(edition, matcher);
             let mut located = match cached {
                 Some(located) => located,
                 None => {
-                    let walk = if context_mutates {
-                        Some(Walk {
-                            value: None,
-                            start: 0,
-                            adjust: &contextual,
-                            open: true,
-                        })
-                    } else {
-                        self.plain_walk()
-                    };
+                    let walk = (context_mutates || ready.shape.always_changes).then_some(Walk {
+                        value: None,
+                        start: 0,
+                        adjust: &adjust,
+                        open: true,
+                    });
                     let field = if self.inner.steps.is_empty() && walk.is_none() {
                         None
                     } else {
                         Some(store::locate(
-                            store,
+                            edition,
                             root_node,
                             &self.inner.steps,
                             None,
@@ -1600,12 +1551,12 @@ impl SchemaHandle {
                             whole: None,
                         },
                         Some(field) => Located {
-                            validate: engine::compile_node(&field.node, store),
-                            node: Arc::new(field.node),
+                            validate: edition.validator(&field.node),
+                            node: field.node,
                             lookup: engine::lookup(
                                 field.mpath,
                                 field.scopes,
-                                self.list_title(root_node, walk.as_ref()),
+                                self.list_title(edition, root_node, walk.as_ref()),
                                 None,
                             ),
                             required: field.required,
@@ -1618,8 +1569,7 @@ impl SchemaHandle {
                         },
                     };
                     if !context_mutates {
-                        *lock(&self.inner.compiled) =
-                            Some((current, Arc::clone(root_node), located.clone()));
+                        *lock(&self.inner.compiled) = Some((edition.number, located.clone()));
                     }
                     located
                 }
@@ -1637,7 +1587,7 @@ impl SchemaHandle {
         // A row far past the end is judged alone, with nothing placed in the input.
         let far = placed_value.is_none();
         let placed_value = placed_value.unwrap_or_else(|| Arc::clone(&view.values));
-        let holds_entries = store.holds_entries(&self.inner.key);
+        let holds_entries = ready.shape.holds_entries;
         // Reading the input and judging its entries cost as much as the whole form, so the fields
         // that hold the view's values share them.
         let kept = (!far
@@ -1646,17 +1596,19 @@ impl SchemaHandle {
             .then(|| self.judged_of(view, root_node, run));
         let values = match (&kept, reading) {
             (Some(kept), _) => Arc::clone(&kept.values),
-            (None, Some(reading)) => self.read_view(root_node, &placed_value, view, reading),
+            (None, Some(reading)) => {
+                self.read_view(edition, root_node, &placed_value, view, reading)
+            }
             (None, None) => placed_value,
         };
-        let over = views::adjuster_over(store, run.matcher, Some(Arc::clone(&values)));
+        let over = views::adjuster(edition, run.matcher);
         let walk = Walk {
             value: Some(&values),
             start: view.start,
             adjust: &over,
             open: false,
         };
-        let field = store::locate(store, root_node, &self.inner.steps, None, Some(&walk))?;
+        let field = store::locate(edition, root_node, &self.inner.steps, None, Some(&walk))?;
         // A path that names one place in a view has been read there. Any other is read alone.
         let placed = !far
             && inside
@@ -1681,19 +1633,13 @@ impl SchemaHandle {
                     Some((Arc::clone(root_validate), Vec::new(), Vec::new()))
                 } else {
                     store::locate(
-                        store,
+                        edition,
                         root_node,
                         &self.inner.steps[..view.start],
                         None,
                         None,
                     )
-                    .map(|start| {
-                        (
-                            engine::compile_node(&start.node, store),
-                            start.mpath,
-                            start.scopes,
-                        )
-                    })
+                    .map(|start| (edition.validator(&start.node), start.mpath, start.scopes))
                 };
                 start.map(|(validate, mpath, scopes)| Whole {
                     validate,
@@ -1710,7 +1656,7 @@ impl SchemaHandle {
                 })
             })
             .flatten();
-        let list_title = self.list_title(root_node, Some(&walk));
+        let list_title = self.list_title(edition, root_node, Some(&walk));
         let around = field.around.map(|end| {
             (
                 Arc::clone(&values),
@@ -1718,8 +1664,8 @@ impl SchemaHandle {
             )
         });
         Some(Located {
-            validate: engine::compile_node(&field.node, store),
-            node: Arc::new(field.node),
+            validate: edition.validator(&field.node),
+            node: field.node,
             lookup: engine::lookup(field.mpath, field.scopes, list_title, None),
             // An optional object the input does not hold, or that holds no values once read, asks for
             // none of its fields, as validating the whole input does not.
@@ -1749,6 +1695,7 @@ impl SchemaHandle {
                 run.sources,
                 run.translate,
                 run.store,
+                run.edition,
                 run.matcher,
             );
             around.halted = run.halted;
@@ -1797,14 +1744,12 @@ impl SchemaHandle {
         &self,
         value: &Value,
         run: &mut Run<'_>,
-        root: Option<&(Arc<Value>, Validator)>,
-        always_changes: bool,
+        ready: Option<&Ready<'_>>,
     ) -> (Option<Located>, Read) {
         // A schema's own handle outside a view validates the value itself, with nothing to locate or copy.
-        if let (Some((node, validate)), true) = (
-            root,
-            self.inner.steps.is_empty() && self.inner.view.is_none() && !always_changes,
-        ) {
+        let own = self.inner.steps.is_empty() && self.inner.view.is_none();
+        if let Some(ready) = ready.filter(|ready| own && !ready.shape.always_changes) {
+            let (node, validate) = (ready.node, ready.validate);
             let read = run.reading.map(|reading| reading.read(node, value));
             let target: &Value = read.as_deref().unwrap_or(value);
             validate(target, run, &Position::root());
@@ -1851,10 +1796,10 @@ impl SchemaHandle {
                 judged,
             );
         }
-        let located = root.and_then(|root| self.locate_field(value, run, root));
+        let located = ready.and_then(|ready| self.locate_field(value, run, ready));
         let Some(located) = located else {
             // A field the schema lacks is not a schema the datafile lacks.
-            if root.is_none() {
+            if ready.is_none() {
                 self.store().report_missing(&self.inner.key);
             }
             let mut params = Map::new();
@@ -1871,12 +1816,11 @@ impl SchemaHandle {
         } else if located.value.is_none() && !self.inner.steps.is_empty() {
             // A field validated alone, as form libraries' field validators do, is absent, and fails only if required.
             if located.required {
-                let store = self.store();
                 let mut scopes = located.lookup.scopes.clone();
                 engine::own_scopes(
                     Some(&located.node),
                     located.lookup.mpath.len(),
-                    store,
+                    run.edition,
                     &mut scopes,
                     &mut Vec::new(),
                 );
@@ -1885,7 +1829,7 @@ impl SchemaHandle {
                     engine::lookup(
                         located.lookup.mpath.clone(),
                         scopes,
-                        engine::title_of(&located.node, store),
+                        engine::title_of(&located.node, run.edition),
                         None,
                     ),
                     None,
@@ -2017,13 +1961,18 @@ impl SchemaHandle {
         result
     }
 
-    fn root_rule_issues(&self, input: &Value, given: Option<&Context>) -> Vec<SchemaIssue> {
+    fn root_rule_issues(
+        &self,
+        edition: &Edition,
+        input: &Value,
+        given: Option<&Context>,
+    ) -> Vec<SchemaIssue> {
         let store = self.store();
-        let Some((_, validate)) = store.resolve(&self.inner.key) else {
+        let Some((_, validate)) = edition.resolve(&self.inner.key) else {
             return Vec::new();
         };
         self.read(given, |sources, matcher, reader| {
-            let mut run = Run::new(&self.inner.key, sources, None, store, matcher);
+            let mut run = Run::new(&self.inner.key, sources, None, store, edition, matcher);
             run.reader = reader;
             validate(input, &mut run, &Position::root());
             run.issues
@@ -2041,7 +1990,7 @@ impl SchemaHandle {
         given: Option<Map<String, Value>>,
         adjust: Adjust<'_>,
     ) -> Vec<SchemaIssue> {
-        let store = self.store();
+        let edition = reporting.edition;
         let found = &located.lookup;
         let walk = located.value.as_deref().map(|value| Walk {
             value: Some(value),
@@ -2050,7 +1999,7 @@ impl SchemaHandle {
             open: false,
         });
         let field = store::locate(
-            store,
+            edition,
             &located.node,
             &paths::steps_of(&path),
             Some((&found.mpath, &found.scopes)),
@@ -2059,16 +2008,16 @@ impl SchemaHandle {
         let lookup = match field {
             Some(field) => {
                 // An item without a title of its own takes its list's, as the rules' issues do.
-                let title = engine::title_of(&field.node, store).or_else(|| match path.last() {
+                let title = engine::title_of(&field.node, edition).or_else(|| match path.last() {
                     Some(PathPart::Index(_)) => {
                         let list = store::locate(
-                            store,
+                            edition,
                             &located.node,
                             &paths::steps_of(&path[..path.len() - 1]),
                             Some((&found.mpath, &found.scopes)),
                             walk.as_ref(),
                         );
-                        list.and_then(|list| engine::title_of(&list.node, store))
+                        list.and_then(|list| engine::title_of(&list.node, edition))
                             .or_else(|| (path.len() == 1).then(|| found.title.clone()).flatten())
                     }
                     None => found.title.clone(),
@@ -2147,12 +2096,13 @@ impl SchemaHandle {
     }
 
     /// The node this handle describes, in a view with the matching mutations applied at every
-    /// depth, and whether the object it sits in requires it. With `open`, it keeps every
-    /// variant, whichever one the view's values say.
-    fn describe(&self, view: Option<&View>, reads: bool, open: bool) -> Option<Described> {
+    /// depth, and whether the object it sits in requires it.
+    fn describe(&self, now: &Moment<'_>, reads: bool) -> Option<Described> {
         let store = self.store();
-        let root = store.node(&self.inner.key)?;
-        let Some(view) = view else {
+        let edition = &*now.edition;
+        let root = edition.node(&self.inner.key)?;
+        let shape = edition.shape(&self.inner.key);
+        let Some(view) = self.inner.view.as_deref() else {
             let described = |matcher: Option<Matcher<'_>>, read: Option<Reader<'_>>| {
                 // The mutations whose conditions read no input, answered with the instance's context,
                 // or those that always apply where nothing answers.
@@ -2160,43 +2110,41 @@ impl SchemaHandle {
                     !views::reads_input_condition(conditions)
                         && matcher.is_some_and(|matcher| matcher(conditions, readers))
                 };
-                let contextual = views::adjuster(store, &context_only);
-                let walk = if matcher.is_some() && store.context_mutates(&self.inner.key) {
-                    Some(Walk {
-                        value: None,
-                        start: 0,
-                        adjust: &contextual,
-                        open: true,
-                    })
+                let contextual = matcher.is_some() && shape.context_mutates;
+                let matches: Matcher<'_> = if contextual {
+                    &context_only
                 } else {
-                    self.plain_walk()
+                    &views::matches_always
                 };
-                let field = store::locate(store, &root, &self.inner.steps, None, walk.as_ref())?;
-                if !(read.is_some() || walk.is_some()) {
-                    return Some(Described {
-                        node: Arc::new(field.node),
-                        required: field.required,
-                        excluded: field.excluded,
-                        read_only: field.read_only,
-                        value: None,
-                    });
-                }
+                let adjusting = views::adjuster(edition, matches);
+                let walk = (contextual || shape.always_changes).then_some(Walk {
+                    value: None,
+                    start: 0,
+                    adjust: &adjusting,
+                    open: true,
+                });
+                let field = store::locate(edition, &root, &self.inner.steps, None, walk.as_ref())?;
                 let adjust: Adjust<'_> = match &walk {
                     Some(walk) => walk.adjust,
                     None => &views::unchanged,
                 };
+                let resolved = (read.is_some() || walk.is_some())
+                    .then(|| {
+                        views::resolve_tree(
+                            &field.node,
+                            None,
+                            adjust,
+                            edition,
+                            read,
+                            None,
+                            true,
+                            &[],
+                            0,
+                        )
+                    })
+                    .flatten();
                 Some(Described {
-                    node: Arc::new(views::resolve_tree(
-                        &field.node,
-                        None,
-                        adjust,
-                        store,
-                        read,
-                        None,
-                        true,
-                        &[],
-                        0,
-                    )),
+                    node: resolved.unwrap_or(field.node),
                     required: field.required,
                     excluded: field.excluded,
                     read_only: field.read_only,
@@ -2205,7 +2153,7 @@ impl SchemaHandle {
             };
             // What its keywords read, and the mutations that read the context alone, follow the
             // context around it, with no condition that reads the input matched.
-            return if reads || store.context_mutates(&self.inner.key) {
+            return if reads || shape.context_mutates {
                 store.read(&self.inner.key, None, |_, matcher, reader| {
                     described(Some(matcher), reads.then_some(reader))
                 })
@@ -2218,30 +2166,32 @@ impl SchemaHandle {
             &self.inner.key,
             Some(&view.context),
             |_, matcher, reader| {
-                let adjust = self.adjust_once(view, matcher);
-                let values = self.values_of(view, &root, &adjust);
+                let kept = now.still();
+                let adjust = self.adjust_once(view, edition, kept, matcher);
+                let values = self.values_of(view, edition, kept, &root, &adjust);
                 let walk = Walk {
                     value: Some(&values),
                     start: view.start,
                     adjust: &adjust,
                     open: false,
                 };
-                let field = store::locate(store, &root, &self.inner.steps, None, Some(&walk))?;
+                let field = store::locate(edition, &root, &self.inner.steps, None, Some(&walk))?;
                 let around = field
                     .around
                     .and_then(|end| views::value_at(&values, &self.inner.steps[view.start..end]));
+                let resolved = views::resolve_tree(
+                    &field.node,
+                    field.value,
+                    &adjust,
+                    edition,
+                    reads.then_some(reader),
+                    around,
+                    field.open,
+                    &[],
+                    0,
+                );
                 Some(Described {
-                    node: Arc::new(views::resolve_tree(
-                        &field.node,
-                        field.value,
-                        &adjust,
-                        store,
-                        reads.then_some(reader),
-                        around,
-                        open || field.open,
-                        &[],
-                        0,
-                    )),
+                    node: resolved.unwrap_or(field.node),
                     required: field.required,
                     excluded: field.excluded,
                     read_only: field.read_only,
@@ -2266,57 +2216,58 @@ impl SchemaHandle {
         kind: &'static str,
         otherwise: T,
         describes: bool,
-        make: impl FnOnce(Option<&Described>) -> T,
+        make: impl FnOnce(&Moment<'_>, Option<&Described>) -> T,
     ) -> T {
-        let store = self.store();
-        // Read before the schema, so an older one is never kept as a newer count's.
-        let changes = store.changes();
-        let Some(entry) = store.entry(&self.inner.key) else {
+        self.derive_at(&self.store().moment(), kind, otherwise, describes, make)
+    }
+
+    fn derive_at<T: Clone + Send + Sync + 'static>(
+        &self,
+        now: &Moment<'_>,
+        kind: &'static str,
+        otherwise: T,
+        describes: bool,
+        make: impl FnOnce(&Moment<'_>, Option<&Described>) -> T,
+    ) -> T {
+        let edition = &*now.edition;
+        if edition.entry(&self.inner.key).is_none() {
             return otherwise;
-        };
-        let reads = store.reads_values(&self.inner.key);
-        let mut memo = lock(&self.inner.memo);
-        let fresh = memo.as_ref().is_some_and(|memo| {
-            memo.entry
-                .as_ref()
-                .is_some_and(|known| Arc::ptr_eq(known, &entry))
-                && memo.changes == changes
-        });
-        if !fresh {
-            *memo = Some(Memo {
-                entry: Some(Arc::clone(&entry)),
-                changes,
-                ..Memo::default()
-            });
         }
-        if let Some(made) = memo
-            .as_ref()
-            .and_then(|memo| memo.made.get(kind))
-            .and_then(|made| made.downcast_ref::<T>())
-        {
-            return made.clone();
-        }
-        // The memo is not held while the node is worked out, since that runs the application's conditions.
-        let described = if describes {
-            let known = memo.as_ref().and_then(|memo| memo.described.clone());
-            drop(memo);
-            let described = match known {
-                Some(described) => described,
-                None => self.describe(self.inner.view.as_deref(), reads, false),
-            };
-            memo = lock(&self.inner.memo);
-            if let Some(memo) = memo.as_mut().filter(|memo| memo.changes == changes) {
-                memo.described = Some(described.clone());
+        // What is kept, of this count alone.
+        let memo = || {
+            let mut memo = lock(&self.inner.memo);
+            if memo.changes != now.count {
+                *memo = Memo {
+                    changes: now.count,
+                    ..Memo::default()
+                };
             }
-            described
-        } else {
-            None
+            memo
         };
-        drop(memo);
-        let made = make(described.as_ref());
-        let mut memo = lock(&self.inner.memo);
-        if let Some(memo) = memo.as_mut().filter(|memo| memo.changes == changes) {
-            memo.made.insert(kind, Arc::new(made.clone()));
+        let known = {
+            let memo = memo();
+            if let Some(made) = memo.made.get(kind) {
+                if let Some(made) = made.downcast_ref::<T>() {
+                    return made.clone();
+                }
+            }
+            memo.described.clone()
+        };
+        // The memo is not held while the node is worked out, since that runs the application's conditions.
+        let described = match known {
+            _ if !describes => None,
+            Some(described) => described,
+            None => {
+                let described = self.describe(now, edition.reads_values(&self.inner.key));
+                if now.still().is_some() {
+                    memo().described = Some(described.clone());
+                }
+                described
+            }
+        };
+        let made = make(now, described.as_ref());
+        if now.still().is_some() {
+            memo().made.insert(kind, Arc::new(made.clone()));
         }
         made
     }
@@ -2439,8 +2390,10 @@ fn validation_answer(run: &Run<'_>, entry: Option<&Value>) -> PackageAnswer {
 
 #[cfg(test)]
 mod tests {
+    use super::SchemaHandle;
     use crate::Schemas;
-    use featurevisor::{create_featurevisor, DatafileInput, FeaturevisorOptions};
+    use featurevisor::{create_featurevisor, DatafileInput, Featurevisor, FeaturevisorOptions};
+    use serde_json::json;
     use std::sync::Arc;
 
     // A key that starts with a digit but is not an index reads as itself in a path,
@@ -2482,11 +2435,112 @@ mod tests {
         });
         let s = Schemas::new(&f);
         let store = Arc::clone(&s.get("kept").inner.core.store);
-        let first = store.resolve("kept").unwrap().1;
-        let other = store.resolve("other").unwrap().1;
+        let validator = |key: &str| Arc::clone(store.edition().resolve(key).unwrap().1);
+        let first = validator("kept");
+        let other = validator("other");
         // A merged datafile that does not list an entry leaves its object as it was.
         f.set_datafile(file("2", "o2", ""), false);
-        assert!(Arc::ptr_eq(&first, &store.resolve("kept").unwrap().1));
-        assert!(!Arc::ptr_eq(&other, &store.resolve("other").unwrap().1));
+        assert!(Arc::ptr_eq(&first, &validator("kept")));
+        assert!(!Arc::ptr_eq(&other, &validator("other")));
+    }
+
+    /// A form whose payment is one of two objects a constant tells apart, each with a mutation, and
+    /// as many mutations around it as asked for.
+    fn checkout(flags: usize) -> (Featurevisor, SchemaHandle) {
+        let variant = |kind: &str, field: &str| {
+            json!({"type": "object", "properties": {"kind": {"const": kind}, field: {"type": "string"}},
+                "mutations": [{"key": "short",
+                    "conditions": [{"input": field, "operator": "equals", "value": "x"}],
+                    "operations": [{"op": "set", "path": ["properties", field, "minLength"], "value": 4}]}]})
+        };
+        let mut properties = json!({
+            "name": {"type": "string", "trim": true},
+            "pay": {"schema": "pay"},
+            "rows": {"type": "array", "items": {"schema": "pay"}}});
+        let mut mutations = Vec::new();
+        for flag in 0..flags {
+            let name = format!("f{flag}");
+            properties[&name] = json!({"type": "boolean"});
+            mutations.push(json!({"key": name,
+                "conditions": [{"input": name, "operator": "equals", "value": true}],
+                "operations": [{"op": "append", "path": ["required"], "value": format!("{name}Why")}]}));
+        }
+        let schemas = json!({
+            "form": {"hash": "f", "type": "object", "required": [], "properties": properties,
+                "mutations": mutations},
+            "pay": {"hash": "p", "oneOf": [variant("card", "number"), variant("bank", "iban")]}});
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(
+                json!({"schemaVersion": "4", "revision": "1", "segments": {}, "features": {},
+                    "variables": {}, "schemas": schemas})
+                .to_string(),
+            )),
+            ..Default::default()
+        });
+        let form = Schemas::new(&f).get("form");
+        (f, form)
+    }
+
+    /// Asks the form and a view of it about a value with the given flags and a name of its own.
+    fn ask(form: &SchemaHandle, flags: u32, own: usize) {
+        let kind = if own % 2 == 0 { "card" } else { "bank" };
+        let mut value = json!({"name": format!(" {own} "),
+            "pay": {"kind": kind, "number": "x", "iban": format!("{own}")},
+            "rows": [{"kind": kind, "iban": "x"}, {"number": own}]});
+        for flag in 0..u32::BITS {
+            if flags & (1 << flag) != 0 {
+                value[format!("f{flag}")] = json!(true);
+            }
+        }
+        form.validate(&value, None);
+        let view = form.with_input(&value, None);
+        for path in ["name", "pay", "pay.number", "rows[1]"] {
+            let field = view.field(path);
+            field.validate(&json!({"kind": kind, "number": format!("{own}")}), None);
+            field.constraints();
+        }
+    }
+
+    #[test]
+    fn what_is_kept_of_the_schemas_does_not_grow_with_values() {
+        let (_f, form) = checkout(2);
+        let held = || form.inner.core.store.edition().held();
+        (0..8).for_each(|own| ask(&form, own as u32 % 4, own));
+        let before = held();
+        (8..200).for_each(|own| ask(&form, own as u32 % 4, own));
+        assert_eq!(held(), before);
+    }
+
+    // Values choose which mutations match, so what is kept starts again past a number of them.
+    #[test]
+    fn what_is_kept_of_the_schemas_starts_again_past_the_combinations_of_mutations() {
+        let (_f, form) = checkout(10);
+        let mut most = 0;
+        for flags in 0..1024 {
+            ask(&form, flags, flags as usize);
+            most = most.max(form.inner.core.store.edition().held().0);
+        }
+        assert!((256..400).contains(&most), "{most}");
+    }
+
+    #[test]
+    fn a_replaced_datafiles_schemas_are_let_go() {
+        let (f, form) = checkout(1);
+        ask(&form, 1, 0);
+        let store = &form.inner.core.store;
+        let edition = Arc::downgrade(&store.edition());
+        let node = Arc::downgrade(store.edition().entry("pay").unwrap());
+        assert!(edition.upgrade().is_some() && node.upgrade().is_some());
+        let schemas =
+            r#"{"form":{"hash":"n","type":"object","properties":{"name":{"type":"string"}}}}"#;
+        f.set_datafile(
+            DatafileInput::Json(format!(
+                r#"{{"schemaVersion":"4","revision":"2","segments":{{}},"features":{{}},"variables":{{}},"schemas":{schemas}}}"#
+            )),
+            true,
+        );
+        ask(&form, 0, 1);
+        assert!(edition.upgrade().is_none());
+        assert!(node.upgrade().is_none());
     }
 }
