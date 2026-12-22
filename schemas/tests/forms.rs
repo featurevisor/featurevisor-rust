@@ -291,3 +291,21 @@ fn a_record_as_deep_as_validating_allows_starts_on_a_small_stack() {
         .unwrap();
     assert_eq!(found, (127, true));
 }
+
+#[test]
+fn choices_written_as_constants_and_nullable_lists_are_read_by_their_kind() {
+    let s = schemas(json!({
+        "form": {"hash": "f", "type": "object", "properties": {
+            "level": {"oneOf": [{"const": 1}, {"const": 2}]},
+            "extras": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"const": null}]},
+            "loop": {"schema": "loop"}
+        }},
+        "loop": {"hash": "l", "oneOf": [{"schema": "loop"}, {"const": null}]}
+    }));
+    // Numbers as constants are numbers, a nullable list by its name twice fills both, and a schema that comes back to itself ends.
+    assert_eq!(
+        s.get("form")
+            .from_form_body("level=2&extras=a&extras=b&loop=1", None),
+        json!({"level": 2, "extras": ["a", "b"], "loop": "1"})
+    );
+}

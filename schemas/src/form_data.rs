@@ -2,7 +2,7 @@
 
 use crate::derived::nullable_of;
 use crate::derived::{is_object_node, non_null_branch, takes_null};
-use crate::engine::{reference_of, resolve_node, MAX_REFERENCE_DEPTH};
+use crate::engine::{reference_of, resolve_keyed, resolve_node, MAX_REFERENCE_DEPTH};
 use crate::keywords::Reader;
 use crate::paths::{self, Step};
 use crate::store::{locate, Location, Store, Walk};
@@ -45,9 +45,35 @@ fn listed_type(listed: &[Value]) -> Option<&'static str> {
     matches!(first, "number" | "boolean").then_some(first)
 }
 
-/// The rules a field's text is read by: a nullable field's are its other branch's.
+/// The kind several branches' texts are read as: the one kind they all have, or none where they differ.
+fn agreed_kind(kinds: &[Option<String>]) -> Option<String> {
+    if kinds.iter().all(|kind| *kind == kinds[0]) {
+        return kinds[0]
+            .clone()
+            .filter(|kind| kind != "object" && kind != "array");
+    }
+    kinds
+        .iter()
+        .all(|kind| matches!(kind.as_deref(), Some("integer" | "number")))
+        .then(|| "number".to_string())
+}
+
+/// The kind of value a field's text fills. A nullable field's is its other branch's, and that of
+/// a `oneOf` of several, such as choices written as constants, is the kind they all have.
 fn field_type(node: &Value, store: &Store) -> Option<String> {
-    let resolved = resolve_node(node, store, None)?;
+    field_type_on_the_way(node, store, &[])
+}
+
+/// `ancestors` holds the schemas on the way, so a schema that comes back to itself stops.
+fn field_type_on_the_way(node: &Value, store: &Store, ancestors: &[String]) -> Option<String> {
+    let (resolved, schema) = resolve_keyed(node, store)?;
+    let mut on_the_way = ancestors.to_vec();
+    if let Some(schema) = schema {
+        if ancestors.contains(&schema) {
+            return None;
+        }
+        on_the_way.push(schema);
+    }
     if let Some(kind) = values::string(&resolved, "type") {
         return Some(kind.to_string());
     }
@@ -57,11 +83,20 @@ fn field_type(node: &Value, store: &Store) -> Option<String> {
     if let Some(constant) = values::child(&resolved, "const") {
         return listed_type(std::slice::from_ref(constant)).map(str::to_string);
     }
-    if values::list(&resolved, "oneOf").is_some() {
-        let branch = non_null_branch(&resolved, store)?;
-        return values::string(&branch, "type").map(str::to_string);
+    let branches = values::list(&resolved, "oneOf")?;
+    let kinds: Vec<Option<String>> = branches
+        .iter()
+        .filter(|branch| {
+            resolve_node(branch, store, None)
+                .is_some_and(|each| values::child(&each, "const") != Some(&Value::Null))
+        })
+        .map(|branch| field_type_on_the_way(branch, store, &on_the_way))
+        .collect();
+    match kinds.len() {
+        0 => None,
+        1 => kinds.into_iter().next().flatten(),
+        _ => agreed_kind(&kinds),
     }
-    None
 }
 
 /// Text from a form, read by the type it fills.
@@ -491,16 +526,15 @@ pub(crate) fn read_form_data(
             continue;
         }
         // A name given several times, or written `tags[]`, fills a list field.
-        let is_list = resolve_node(&field.node, store, None)
-            .is_some_and(|resolved| values::string(&resolved, "type") == Some("array"));
-        if is_list && !matches!(steps.last(), Some(Step::Items)) {
+        let mut kind = field_type(&field.node, store);
+        if kind.as_deref() == Some("array") && !matches!(steps.last(), Some(Step::Items)) {
             steps.push(Step::Items);
             match find(&steps) {
                 Some(located) => field = located,
                 None => continue,
             }
+            kind = field_type(&field.node, store);
         }
-        let kind = field_type(&field.node, store);
         set_at(&mut result, &steps, read_text(raw, kind.as_deref()), false);
     }
     let rows = places_of(&result);
