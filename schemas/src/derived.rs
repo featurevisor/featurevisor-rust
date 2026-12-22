@@ -117,15 +117,23 @@ impl Serialize for SchemaOption {
 }
 
 pub(crate) fn non_null_branch(node: &Value, store: &Store) -> Option<Value> {
+    non_null_cow(node, store).map(std::borrow::Cow::into_owned)
+}
+
+/// The same, borrowed where the node is not a `oneOf`, which is not copied to be read.
+pub(crate) fn non_null_cow<'a>(
+    node: &'a Value,
+    store: &Store,
+) -> Option<std::borrow::Cow<'a, Value>> {
     let Some(branches) = values::list(node, "oneOf") else {
-        return Some(node.clone());
+        return Some(std::borrow::Cow::Borrowed(node));
     };
     let branches: Vec<_> = branches
         .iter()
         .filter_map(|branch| engine::resolved(branch, store))
         .filter(|branch| values::child(branch, "const") != Some(&Value::Null))
         .collect();
-    (branches.len() == 1).then(|| (*branches[0]).clone())
+    (branches.len() == 1).then(|| std::borrow::Cow::Owned((*branches[0]).clone()))
 }
 
 pub(crate) fn is_object_node(node: &Value) -> bool {
@@ -226,7 +234,7 @@ pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -
     let resolved = node.and_then(|node| engine::resolved(node, store));
     let rules = resolved
         .as_ref()
-        .and_then(|resolved| non_null_branch(resolved, store));
+        .and_then(|resolved| non_null_cow(resolved, store));
     let takes = resolved
         .as_ref()
         .is_some_and(|resolved| takes_null(resolved, store, 0));
@@ -424,9 +432,10 @@ pub(crate) fn field_keys(node: Option<&Value>, store: &Store) -> Vec<String> {
     let Some(node) = node else {
         return Vec::new();
     };
-    let Some(resolved) =
-        engine::resolved(node, store).and_then(|resolved| non_null_branch(&resolved, store))
-    else {
+    let Some(followed) = engine::resolved(node, store) else {
+        return Vec::new();
+    };
+    let Some(resolved) = non_null_cow(&followed, store) else {
         return Vec::new();
     };
     let Some(properties) = values::map(&resolved, "properties") else {
@@ -463,10 +472,10 @@ pub(crate) fn field_keys(node: Option<&Value>, store: &Store) -> Vec<String> {
 
 /// Whether an object takes keys its `properties` do not list: any, for one without `properties`.
 pub(crate) fn allows_other_keys(node: Option<&Value>, store: &Store) -> bool {
-    let Some(rules) = node
-        .and_then(|node| engine::resolved(node, store))
-        .and_then(|resolved| non_null_branch(&resolved, store))
-    else {
+    let Some(followed) = node.and_then(|node| engine::resolved(node, store)) else {
+        return false;
+    };
+    let Some(rules) = non_null_cow(&followed, store) else {
         return false;
     };
     !matches!(

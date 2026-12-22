@@ -581,16 +581,24 @@ pub(crate) fn resolve_node<'a>(
     Some(resolved)
 }
 
-/// What a node says with its references followed and its variants settled without a value, shared.
-pub(crate) fn resolved(node: &Value, store: &Store) -> Option<Arc<Value>> {
+/// What a node says with its references followed and its variants settled without a value,
+/// borrowed where nothing changed it.
+pub(crate) fn resolved<'a>(node: &'a Value, store: &Store) -> Option<Followed<'a>> {
     resolve_keyed(node, store).map(|(node, _)| node)
 }
 
 /// The same, with the key of the schema it is the entry of, none for a node that references
 /// nothing. A walk that describes a schema stops at a key already on its way.
-pub(crate) fn resolve_keyed(node: &Value, store: &Store) -> Option<(Arc<Value>, Option<String>)> {
+pub(crate) fn resolve_keyed<'a>(
+    node: &'a Value,
+    store: &Store,
+) -> Option<(Followed<'a>, Option<String>)> {
     if !node.is_object() {
         return None;
+    }
+    // A node that references nothing is its own, so it is not copied to be read.
+    if values::string(node, "schema").is_none() {
+        return resolve_node(node, store, None).map(|resolved| (resolved, None));
     }
     let mut seen: Vec<String> = Vec::new();
     let mut current = Arc::new(node.clone());
@@ -606,7 +614,7 @@ pub(crate) fn resolve_keyed(node: &Value, store: &Store) -> Option<(Arc<Value>, 
         Followed::Own(_) => current,
         Followed::Shared(shared) => shared,
     };
-    Some((found, seen.last().cloned()))
+    Some((Followed::Shared(found), seen.last().cloned()))
 }
 
 /// A node's annotations, over those of the schema it references, so the reference's own win.

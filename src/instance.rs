@@ -75,6 +75,14 @@ struct ModuleRecord {
     module: Arc<dyn FeaturevisorModule>,
 }
 
+#[derive(Clone)]
+struct Callbacks {
+    report: Arc<dyn Fn(Diagnostic) + Send + Sync>,
+    should_report: Arc<dyn Fn(LogLevel) -> bool + Send + Sync>,
+    live_state: Arc<dyn Fn() -> LiveState + Send + Sync>,
+    segment_source: crate::evaluate::SegmentSource,
+}
+
 struct Inner {
     datafile: Arc<DatafileContent>,
     sections: Arc<Sections>,
@@ -97,6 +105,10 @@ struct Inner {
     emitter: Emitter,
     regex_cache: Arc<RwLock<HashMap<String, regex::Regex>>>,
     condition_cache: Arc<ConditionCache>,
+    /// What evaluations read, shared until the datafile or the caches change.
+    data: Option<Arc<EvaluationData>>,
+    /// The callbacks every evaluation's options carry, made once.
+    callbacks: Option<Callbacks>,
     closed: bool,
     next_module_id: u64,
     state_generation: u64,
@@ -207,6 +219,8 @@ pub fn create_featurevisor(options: FeaturevisorOptions) -> Featurevisor {
             emitter: Emitter::default(),
             regex_cache: Arc::new(RwLock::new(HashMap::new())),
             condition_cache: Arc::new(ConditionCache::default()),
+            data: None,
+            callbacks: None,
             closed: false,
             next_module_id: 1,
             state_generation: 0,
@@ -253,19 +267,79 @@ impl Featurevisor {
     }
 
     pub(crate) fn live_state(&self) -> LiveState {
-        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let data = match &inner.data {
+            Some(data) => Arc::clone(data),
+            None => {
+                let data = Arc::new(EvaluationData {
+                    datafile: Arc::clone(&inner.datafile),
+                    regex_cache: Arc::clone(&inner.regex_cache),
+                    condition_cache: Arc::clone(&inner.condition_cache),
+                });
+                inner.data = Some(Arc::clone(&data));
+                data
+            }
+        };
         LiveState {
             generation: inner.state_generation,
             stored_context: inner.context.clone(),
             sticky_features: Arc::clone(&inner.sticky_features),
             sticky_variables: Arc::clone(&inner.sticky_variables),
-            data: Arc::new(EvaluationData {
-                datafile: Arc::clone(&inner.datafile),
-                regex_cache: Arc::clone(&inner.regex_cache),
-                condition_cache: Arc::clone(&inner.condition_cache),
-            }),
+            data,
             modules: Arc::clone(&inner.module_snapshot),
         }
+    }
+
+    /// The callbacks an evaluation's options carry, made once. They hold the instance weakly, so
+    /// keeping them in it forms no cycle.
+    fn callbacks(&self) -> Callbacks {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(callbacks) = &inner.callbacks {
+            return callbacks.clone();
+        }
+        let weak = self.downgrade();
+        let callbacks = Callbacks {
+            report: Arc::new({
+                let weak = weak.clone();
+                move |diagnostic| {
+                    if let Some(instance) = weak.upgrade() {
+                        instance.report_diagnostic(diagnostic, None)
+                    }
+                }
+            }),
+            should_report: Arc::new({
+                let weak = weak.clone();
+                move |level| {
+                    weak.upgrade()
+                        .is_some_and(|instance| instance.should_report_diagnostic(level))
+                }
+            }),
+            live_state: Arc::new({
+                let weak = weak.clone();
+                move || {
+                    weak.upgrade()
+                        .map(|instance| instance.live_state())
+                        .unwrap_or_else(|| LiveState {
+                            generation: 0,
+                            stored_context: Context::new(),
+                            sticky_features: Arc::default(),
+                            sticky_variables: Arc::default(),
+                            data: Arc::new(EvaluationData {
+                                datafile: Arc::default(),
+                                regex_cache: Arc::default(),
+                                condition_cache: Arc::default(),
+                            }),
+                            modules: Arc::default(),
+                        })
+                }
+            }),
+            segment_source: Arc::new(move |key| {
+                weak.upgrade()
+                    .and_then(|instance| instance.read_segment(key))
+            }),
+        };
+        inner.callbacks = Some(callbacks.clone());
+        callbacks
     }
 
     fn module_api(&self, id: u64, name: Option<String>) -> ModuleApi {
@@ -369,18 +443,35 @@ impl Featurevisor {
         body: &mut dyn FnMut(&PackageEvaluationScope<'_>) -> Option<PackageAnswer>,
         strict: bool,
     ) -> Option<Evaluation> {
-        let mut options =
-            self.evaluate_options(EvaluationType::Entry, "", request.context.as_ref(), None);
-        options.entry = Some(DependencyEntry {
-            kind: request.kind.clone(),
-            key: Some(request.key.clone()),
-        });
-        let failure: RefCell<Option<String>> = RefCell::new(None);
-        // Without modules nothing changes the options or can fail, so they are not copied.
-        let evaluated = if options.modules.is_empty() {
+        // The options of the evaluation, made when something needs them: a module to run, a
+        // condition or a read. Without modules the context is all the callback starts with, so a
+        // validation of a schema with no condition builds none.
+        let made = |this: &Self| {
+            let mut options =
+                this.evaluate_options(EvaluationType::Entry, "", request.context.as_ref(), None);
+            options.entry = Some(DependencyEntry {
+                kind: request.kind.clone(),
+                key: Some(request.key.clone()),
+            });
             options
-        } else {
-            match crate::evaluate::before_modules(options.clone()) {
+        };
+        let failure: RefCell<Option<String>> = RefCell::new(None);
+        let mut modules_at_start = true;
+        let mut context = Context::new();
+        let mut early: Option<EvaluateOptions> = None;
+        {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if inner.module_snapshot.is_empty() {
+                modules_at_start = false;
+                context = inner.context.clone();
+                if let Some(given) = &request.context {
+                    context.extend(given.clone());
+                }
+            }
+        }
+        if modules_at_start {
+            let options = made(self);
+            early = Some(match crate::evaluate::before_modules(options.clone()) {
                 Ok(evaluated) => evaluated,
                 Err(error) => {
                     if strict {
@@ -390,7 +481,16 @@ impl Featurevisor {
                     }
                     options
                 }
-            }
+            });
+        }
+        let mut lazy: std::cell::OnceCell<EvaluateOptions> = std::cell::OnceCell::new();
+        if let Some(options) = early {
+            let _ = lazy.set(options);
+        }
+        let evaluated = || lazy.get_or_init(|| made(self));
+        let scope_context = match lazy.get() {
+            Some(options) if modules_at_start => options.context.clone(),
+            _ => context,
         };
         let matcher = |conditions: &JsonValue, readers: &HashMap<String, ConditionReader>| {
             if failure.borrow().is_some() {
@@ -399,7 +499,7 @@ impl Featurevisor {
             let error = match catch_unwind(AssertUnwindSafe(|| {
                 crate::package_conditions::matches(
                     conditions,
-                    &evaluated,
+                    evaluated(),
                     readers,
                     &request.kind,
                     Some(&request.key),
@@ -423,7 +523,7 @@ impl Featurevisor {
             }
             let error = match catch_unwind(AssertUnwindSafe(|| {
                 // A feature's own conditions and a variable's never see a package's readers.
-                crate::evaluate::read_source(source, &evaluated)
+                crate::evaluate::read_source(source, evaluated())
             })) {
                 Ok(Ok(value)) => return value,
                 Ok(Err(error)) => error.to_string(),
@@ -437,7 +537,7 @@ impl Featurevisor {
             None
         };
         let has_failed = || failure.borrow().is_some();
-        let scope = PackageEvaluationScope::new(&evaluated.context, &matcher, &reader, &has_failed);
+        let scope = PackageEvaluationScope::new(&scope_context, &matcher, &reader, &has_failed);
         if !strict {
             body(&scope);
             return None;
@@ -453,13 +553,9 @@ impl Featurevisor {
                 }
             }
         };
-        let mut evaluated = evaluated;
-        // The membership at the after phase, which observes too.
-        let modules = evaluated
-            .module_source
-            .as_ref()
-            .map(|source| source.modules())
-            .unwrap_or_default();
+        // The membership at the after phase, which observes too. A module added while the
+        // callback ran takes part from here.
+        let modules = self.modules_now();
         // The evaluation is a new value, built once, with the text the options hold.
         let answer = match (failure.into_inner(), answer) {
             (Some(error), _) => Err(error),
@@ -472,8 +568,19 @@ impl Featurevisor {
         let failure = match answer {
             Err(error) => error,
             Ok(answer) => {
+                if modules.is_empty() {
+                    // Nothing sees the options, which were never made unless a condition read them.
+                    return Some(package_evaluation(
+                        request.kind.clone(),
+                        request.key.clone(),
+                        package_reason(answer.reason),
+                        answer.details,
+                        None,
+                    ));
+                }
+                let mut evaluated = lazy.take().unwrap_or_else(|| made(self));
                 // What modules see of the request, before its entry moves into the evaluation.
-                let options = (!modules.is_empty()).then(|| module_options(&evaluated));
+                let options = module_options(&evaluated);
                 // Moved, so the evaluation copies no text.
                 let (package_type, key) = match evaluated.entry.take() {
                     Some(DependencyEntry {
@@ -489,9 +596,6 @@ impl Featurevisor {
                     answer.details,
                     None,
                 );
-                let Some(options) = options else {
-                    return Some(evaluation);
-                };
                 match after_phase(&modules, evaluation, &options, &request.key) {
                     Ok(evaluation) => {
                         observe(&self.observers(&evaluated), &evaluation, &evaluated);
@@ -506,11 +610,22 @@ impl Featurevisor {
         let evaluation = failed(request, error);
         // Read when the observe phase starts, after the report, whose handlers may have
         // added a module, as every phase reads the membership when it starts.
-        let observers = self.observers(&evaluated);
+        let observers = self.modules_now();
         if !observers.is_empty() {
+            let evaluated = lazy.take().unwrap_or_else(|| made(self));
             observe(&observers, &evaluation, &evaluated);
         }
         Some(evaluation)
+    }
+
+    fn modules_now(&self) -> Arc<Vec<Arc<dyn FeaturevisorModule>>> {
+        Arc::clone(
+            &self
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .module_snapshot,
+        )
     }
 
     /// The membership the observe phase uses, read when it starts.
@@ -789,6 +904,7 @@ impl Featurevisor {
             // Old evaluations retain their own cache and immutable snapshot.
             // New definitions cannot repopulate a previous generation's cache.
             inner.condition_cache = Arc::new(cache);
+            inner.data = None;
             if let Ok(mut cache) = inner.regex_cache.write() {
                 cache.clear();
             }
@@ -1270,6 +1386,7 @@ impl Featurevisor {
         options: Option<&OverrideOptions>,
     ) -> EvaluateOptions {
         let live = self.live_state();
+        let callbacks = self.callbacks();
         let mut evaluation_context = live.stored_context.clone();
         if let Some(context) = context {
             evaluation_context.extend(context.clone());
@@ -1295,22 +1412,10 @@ impl Featurevisor {
             data: live.data,
             modules: live.modules,
             module_source: Some(self.downgrade()),
-            report: Arc::new({
-                let instance = self.clone();
-                move |diagnostic| instance.report_diagnostic(diagnostic, None)
-            }),
-            should_report: Arc::new({
-                let instance = self.clone();
-                move |level| instance.should_report_diagnostic(level)
-            }),
-            live_state: Some(Arc::new({
-                let instance = self.clone();
-                move || instance.live_state()
-            })),
-            segment_source: Some(Arc::new({
-                let instance = self.clone();
-                move |key| instance.read_segment(key)
-            })),
+            report: callbacks.report,
+            should_report: callbacks.should_report,
+            live_state: Some(callbacks.live_state),
+            segment_source: Some(callbacks.segment_source),
             seen_generation: live.generation,
             stored_context_snapshot: live.stored_context,
             call_context: context.cloned().unwrap_or_default(),
@@ -1695,6 +1800,7 @@ impl Featurevisor {
             inner.state_generation += 1;
             inner.condition_cache = Arc::new(ConditionCache::default());
             inner.regex_cache = Arc::new(RwLock::new(HashMap::new()));
+            inner.data = None;
             (
                 std::mem::take(&mut inner.modules),
                 std::mem::take(&mut inner.subscriptions),

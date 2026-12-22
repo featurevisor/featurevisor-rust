@@ -213,6 +213,11 @@ impl Store {
         })
     }
 
+    /// How many datafiles the instance has taken, which what a handle keeps is good for.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn reads_values(&self, key: &str) -> bool {
         self.fact("values", key, |entry| views::reads_values(entry, self))
     }

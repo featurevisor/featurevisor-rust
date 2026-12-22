@@ -144,6 +144,24 @@ impl<'a> Reading<'a> {
         if values::string(node, "schema").is_some() {
             return self.follow(node, value, depth, hops);
         }
+        // Text, a number or a boolean under a node with no `oneOf` has no variant to choose and
+        // nothing to walk: it reads as given, or trimmed where the node says so.
+        if hops < MAX_REFERENCE_DEPTH
+            && !matches!(value, Value::Object(_) | Value::Array(_))
+            && !values::has(node, "oneOf")
+        {
+            return match value {
+                Value::String(text) if node.get("trim") == Some(&Value::Bool(true)) => {
+                    let trimmed = values::trim(text);
+                    if trimmed.len() != text.len() {
+                        Cow::Owned(Value::String(trimmed.to_string()))
+                    } else {
+                        Cow::Borrowed(value)
+                    }
+                }
+                _ => Cow::Borrowed(value),
+            };
+        }
         // Steps that go no deeper into the value stop where references do, so no schema can run the stack out.
         if hops >= MAX_REFERENCE_DEPTH {
             return Cow::Borrowed(value);
