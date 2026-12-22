@@ -7,8 +7,16 @@ use crate::store::{locate, Store};
 use crate::values;
 use regex::Regex;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+/// What an `integer` field reads: a sign and digits, so `55.000` or `1e3` stay text its type refuses.
+fn integer_text() -> &'static Regex {
+    static INTEGER: OnceLock<Regex> = OnceLock::new();
+    INTEGER.get_or_init(|| Regex::new(r"^[+-]?[0-9]+$").expect("valid integer pattern"))
+}
+
+/// What a `number` field reads: a decimal with a point and an exponent, as number inputs post them.
 fn number_text() -> &'static Regex {
     static NUMBER: OnceLock<Regex> = OnceLock::new();
     NUMBER.get_or_init(|| {
@@ -18,17 +26,6 @@ fn number_text() -> &'static Regex {
 
 /// The most steps a name can have, past which it names no field.
 const MAX_STEPS: usize = 256;
-
-/// What a list that is not there yet leaves in its place until the gaps are closed.
-fn hole() -> Value {
-    Value::Object(Map::from_iter([("\u{0}hole".to_string(), Value::Null)]))
-}
-
-fn is_hole(value: &Value) -> bool {
-    value
-        .as_object()
-        .is_some_and(|map| map.contains_key("\u{0}hole"))
-}
 
 /// The one kind every listed value has, so `enum: [1, 2]` reads as a number, or none.
 fn listed_type(listed: &[Value]) -> Option<&'static str> {
@@ -67,7 +64,12 @@ fn field_type(node: &Value, store: &Store) -> Option<String> {
 fn read_text(raw: &str, kind: Option<&str>) -> Value {
     if matches!(kind, Some("integer" | "number")) {
         let trimmed = values::trim(raw);
-        if !number_text().is_match(trimmed) {
+        let text = if kind == Some("integer") {
+            integer_text()
+        } else {
+            number_text()
+        };
+        if !text.is_match(trimmed) {
             return Value::from(raw);
         }
         let Ok(number) = trimmed.parse::<f64>() else {
@@ -99,94 +101,104 @@ fn read_text(raw: &str, kind: Option<&str>) -> Value {
     Value::from(raw)
 }
 
-fn is_container(value: &Value) -> bool {
-    matches!(value, Value::Object(_) | Value::Array(_)) && !is_hole(value)
+/// A list as it is read: its rows by index, then those `[]` or a repeated name add, in the order
+/// they were posted. Its rows are numbered from 0 in that order once everything is read, so a form
+/// that removed a row reads the rest.
+#[derive(Default)]
+struct Rows {
+    by_index: BTreeMap<usize, Slot>,
+    added: Vec<Slot>,
 }
 
-/// The value a step names in the object or list it is read from.
-fn at_step<'a>(from: &'a Value, step: &Step) -> Option<&'a Value> {
-    match (from, step) {
-        (Value::Array(list), Step::Index(index)) => list.get(*index),
-        (Value::Object(map), step) if !matches!(step, Step::Items) => map.get(&step.part()),
-        _ => None,
+/// A value as it is being read from a form.
+enum Slot {
+    Value(Value),
+    Object(BTreeMap<String, Slot>),
+    Rows(Rows),
+}
+
+impl Slot {
+    fn is_holder(&self) -> bool {
+        !matches!(self, Self::Value(_))
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            Self::Value(value) => value,
+            Self::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(key, slot)| (key, slot.finish()))
+                    .collect(),
+            ),
+            Self::Rows(rows) => Value::Array(
+                rows.by_index
+                    .into_values()
+                    .chain(rows.added)
+                    .map(Slot::finish)
+                    .collect(),
+            ),
+        }
     }
 }
 
-/// The place a step names in the object or list it is read from, made when it is not there yet.
-fn slot_of<'a>(container: &'a mut Value, step: &Step) -> Option<&'a mut Value> {
-    match (container, step) {
-        (Value::Array(list), Step::Index(at)) => {
-            if list.len() <= *at {
-                list.resize(*at + 1, hole());
-            }
-            list.get_mut(*at)
-        }
-        (Value::Object(map), step) if !matches!(step, Step::Items) => {
-            Some(map.entry(step.part()).or_insert_with(hole))
-        }
-        _ => None,
-    }
-}
+/// Keys that lead to an object's prototype, which no name a form posts may reach.
+const UNSAFE_KEYS: [&str; 3] = ["__proto__", "prototype", "constructor"];
 
 /// Sets a value at a path, making the objects and lists on the way. With `keep`, an existing
-/// value stays. A path that would leave more gaps in the lists on its way than `room` has left
-/// sets nothing, so a few names never fill millions of rows.
-fn set_at(root: &mut Value, steps: &[Step], value: Value, room: &mut usize, keep: bool) {
-    // The gaps the path leaves in the lists it passes and those it makes, before anything is set.
-    let mut gaps = 0usize;
-    let mut at: Option<&Value> = Some(root);
-    for step in steps {
-        let length = at.and_then(Value::as_array).map_or(0, Vec::len);
-        if let Step::Index(index) = step {
-            if *index > length {
-                gaps += index - length;
-            }
-        }
-        at = at.and_then(|at| at_step(at, step));
-    }
-    if gaps > *room {
+/// value stays. A path whose steps do not fit what is there, such as an index into an object,
+/// sets nothing.
+fn set_at(slot: &mut Slot, steps: &[Step], value: Value, keep: bool) {
+    let Some((step, rest)) = steps.split_first() else {
         return;
-    }
-    *room -= gaps;
-    let mut container = root;
-    for (index, step) in steps.iter().enumerate() {
-        let last = index + 1 == steps.len();
-        let child = || {
-            if matches!(steps.get(index + 1), Some(Step::Index(_) | Step::Items)) {
-                Value::Array(Vec::new())
-            } else {
-                Value::Object(Map::new())
-            }
-        };
-        if matches!(step, Step::Items) {
-            let Value::Array(list) = container else {
-                return;
-            };
-            list.push(if last { value.clone() } else { child() });
+    };
+    let last = rest.is_empty();
+    let make = || match rest.first() {
+        Some(Step::Index(_) | Step::Items) => Slot::Rows(Rows::default()),
+        _ => Slot::Object(BTreeMap::new()),
+    };
+    match (slot, step) {
+        (Slot::Rows(rows), Step::Items) => {
             if last {
+                rows.added.push(Slot::Value(value));
+            } else {
+                rows.added.push(make());
+                if let Some(child) = rows.added.last_mut() {
+                    set_at(child, rest, value, keep);
+                }
+            }
+        }
+        (Slot::Rows(rows), Step::Index(index)) => {
+            if last {
+                if !keep || !rows.by_index.contains_key(index) {
+                    rows.by_index.insert(*index, Slot::Value(value));
+                }
                 return;
             }
-            container = list.last_mut().expect("just pushed");
-            continue;
-        }
-        let Some(slot) = slot_of(container, step) else {
-            return;
-        };
-        if last {
-            if !keep || is_hole(slot) {
-                *slot = value.clone();
+            let child = rows.by_index.entry(*index).or_insert_with(make);
+            if !child.is_holder() {
+                *child = make();
             }
-            return;
+            set_at(child, rest, value, keep);
         }
-        if !is_container(slot) {
-            *slot = child();
+        (Slot::Object(map), Step::Key(key)) => {
+            if last {
+                if !keep || !map.contains_key(key) {
+                    map.insert(key.clone(), Slot::Value(value));
+                }
+                return;
+            }
+            let child = map.entry(key.clone()).or_insert_with(make);
+            if !child.is_holder() {
+                *child = make();
+            }
+            set_at(child, rest, value, keep);
         }
-        container = slot;
+        _ => {}
     }
 }
 
-/// Keeps the row an empty input sits in, so the rows after it keep their indices.
-fn keep_row(root: &mut Value, steps: &[Step], node: &Value, store: &Store, room: &mut usize) {
+/// Keeps the row of objects an empty input sits in, so a row whose inputs were all empty is still posted.
+fn keep_row(root: &mut Slot, steps: &[Step], node: &Value, store: &Store) {
     for end in (0..steps.len()).rev() {
         if !matches!(steps[end], Step::Index(_)) {
             continue;
@@ -196,7 +208,7 @@ fn keep_row(root: &mut Value, steps: &[Step], node: &Value, store: &Store, room:
             if resolve_node(&located.node, store, None)
                 .is_some_and(|resolved| is_object_node(&resolved))
             {
-                set_at(root, row, Value::Object(Map::new()), room, true);
+                set_at(root, row, Value::Object(Map::new()), true);
                 return;
             }
         }
@@ -226,20 +238,9 @@ fn settle(
             .as_ref()
             .filter(|rules| values::string(rules, "type") == Some("array"))
             .and_then(|rules| values::child(rules, "items"));
-        let rows = items
-            .and_then(|items| resolve_node(items, store, None))
-            .is_some_and(|resolved| is_object_node(&resolved));
         let settled: Vec<Value> = list
             .into_iter()
-            .filter(|item| rows || !is_hole(item))
-            .map(|item| {
-                let item = if is_hole(&item) {
-                    Value::Object(Map::new())
-                } else {
-                    item
-                };
-                settle(items, item, store, above, false)
-            })
+            .map(|item| settle(items, item, store, above, false))
             .collect();
         return Value::Array(settled);
     }
@@ -321,20 +322,20 @@ fn settle(
 /// Reads names and texts, in the order a browser posts them, by a schema's types: names such as
 /// `address.city` or `items[0].name` nest, a name given several times fills a list field, an empty
 /// text is absent, or `null` for a nullable field, numbers and booleans are read from their text,
-/// and names the schema does not describe are left out. So is a name with an index no smaller than
-/// the number of entries, and one that would leave the lists more gaps than that number, since no
-/// form sends either.
+/// and names the schema does not describe are left out. A list's rows come in index order, numbered from 0, and every row
+/// posted stays: a row whose inputs were all empty is an empty object, and an empty text named by
+/// its index in a list of values is an empty string. No name may reach an object's prototype.
 pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: &Store) -> Value {
-    let mut result = Value::Object(Map::new());
-    let mut room = entries.len();
+    let mut result = Slot::Object(BTreeMap::new());
     for (name, raw) in entries {
         let mut steps = paths::parse(name);
-        // No form is as deep as this, and a name is a request's to make as long as it likes.
+        // No form is as deep as this, and a name is a request's to make as long as it likes. No
+        // name may reach an object's prototype.
         if steps.is_empty()
             || steps.len() > MAX_STEPS
             || steps
                 .iter()
-                .any(|step| matches!(step, Step::Index(index) if *index >= entries.len()))
+                .any(|step| matches!(step, Step::Key(key) if UNSAFE_KEYS.contains(&key.as_str())))
         {
             continue;
         }
@@ -346,9 +347,15 @@ pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: 
             if takes_null(&field.node, store, 0)
                 && field_type(&field.node, store).as_deref() != Some("array")
             {
-                set_at(&mut result, &steps, Value::Null, &mut room, false);
+                set_at(&mut result, &steps, Value::Null, false);
+            } else if matches!(steps.last(), Some(Step::Index(_)))
+                && !resolve_node(&field.node, store, None)
+                    .is_some_and(|resolved| is_object_node(&resolved))
+            {
+                // A list's item is a value, so an empty one keeps its place.
+                set_at(&mut result, &steps, Value::from(""), false);
             } else {
-                keep_row(&mut result, &steps, node, store, &mut room);
+                keep_row(&mut result, &steps, node, store);
             }
             continue;
         }
@@ -363,15 +370,9 @@ pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: 
             }
         }
         let kind = field_type(&field.node, store);
-        set_at(
-            &mut result,
-            &steps,
-            read_text(raw, kind.as_deref()),
-            &mut room,
-            false,
-        );
+        set_at(&mut result, &steps, read_text(raw, kind.as_deref()), false);
     }
-    settle(Some(node), result, store, &[], false)
+    settle(Some(node), result.finish(), store, &[], false)
 }
 
 /// The names and texts of a raw `application/x-www-form-urlencoded` body, in the order posted, as

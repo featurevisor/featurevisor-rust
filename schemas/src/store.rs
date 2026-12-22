@@ -62,6 +62,12 @@ pub(crate) struct Shape {
     pub reads_input: bool,
     /// Whether it has mutations that always apply.
     pub always_changes: bool,
+    /// Whether it has mutations whose conditions read the context alone.
+    pub context_mutates: bool,
+    /// Whether it has mutations, which can change how its form data reads.
+    pub holds_mutations: bool,
+    /// Whether it has `issues` entries, which a view's field judges on the whole input.
+    pub holds_entries: bool,
 }
 
 struct Compiled {
@@ -87,6 +93,8 @@ pub(crate) struct Store {
     datafile_watch: Mutex<Option<Unsubscribe>>,
     /// What was reported for the current datafile, by the count of datafiles taken, dropped for a new one.
     reported: Mutex<(u64, HashSet<String>)>,
+    /// The version each schema last made, by its key: what it was made from and what it made.
+    versions: Mutex<HashMap<String, (String, String)>>,
     /// How often the instance's context or sticky values changed, counted from the first view on.
     context_changes: Arc<AtomicU64>,
     watching: Mutex<Vec<Unsubscribe>>,
@@ -132,6 +140,7 @@ impl Store {
             generation,
             datafile_watch: Mutex::new(Some(datafile_watch)),
             reported: Mutex::new((0, HashSet::new())),
+            versions: Mutex::new(HashMap::new()),
             context_changes: Arc::new(AtomicU64::new(0)),
             watching: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
@@ -228,6 +237,18 @@ impl Store {
     }
 
     /// Whether a schema has mutations that always apply, which a handle outside a view describes it with.
+    pub(crate) fn context_mutates(&self, key: &str) -> bool {
+        self.shape(key).context_mutates
+    }
+
+    pub(crate) fn holds_entries(&self, key: &str) -> bool {
+        self.shape(key).holds_entries
+    }
+
+    pub(crate) fn holds_mutations(&self, key: &str) -> bool {
+        self.shape(key).holds_mutations
+    }
+
     pub(crate) fn always_changes(&self, key: &str) -> bool {
         self.shape(key).always_changes
     }
@@ -254,6 +275,9 @@ impl Store {
         let found = Shape {
             reads_input: views::reads_input(&entry, self),
             always_changes: views::always_changes(&entry, self),
+            context_mutates: views::context_mutates(&entry, self),
+            holds_mutations: views::holds_mutations(&entry, self),
+            holds_entries: views::holds_entries(&entry, self),
         };
         let mut shapes = self
             .shapes
@@ -290,6 +314,68 @@ impl Store {
         }
         mutated.insert(key, (node.clone(), rules.clone()));
         rules
+    }
+
+    /// A schema's hash with a digest of what its rules read answers in the context, merged over
+    /// the instance's, so a change to an attribute nothing reads changes nothing, and no context is
+    /// held in clear. It is worked out again only after a context, sticky or datafile change.
+    pub(crate) fn contextual_version(
+        &self,
+        key: &str,
+        hash: &str,
+        context: Option<&Context>,
+    ) -> String {
+        let mut stamp = format!("{hash} {} {}", self.context_version(), self.generation());
+        if let Some(context) = context {
+            let mut sorted: Vec<(&String, &featurevisor::AttributeValue)> =
+                context.iter().collect();
+            sorted.sort_by(|first, second| first.0.cmp(second.0));
+            for (name, value) in sorted {
+                stamp.push_str(&format!(" {name}={:?}", value));
+            }
+        }
+        if let Some((kept, made)) = self
+            .versions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(key)
+        {
+            if *kept == stamp {
+                return made.clone();
+            }
+        }
+        let Some(entry) = self.entry(key) else {
+            return hash.to_string();
+        };
+        let reads = views::outside_reads_of(&entry, self);
+        let no_input: featurevisor::ConditionReader = Arc::new(|_: &str| None);
+        let answers = self.read(key, context, |_, matcher, reader| {
+            let mut found: Vec<Value> = Vec::new();
+            for conditions in &reads.conditions {
+                found.push(Value::Bool(matcher(conditions, &no_input)));
+            }
+            for source in &reads.sources {
+                found.push(reader(source).unwrap_or(Value::Null));
+            }
+            found
+        });
+        let mut text = String::new();
+        values::text_of(&Value::Array(answers), 0, &mut text);
+        let mut digest: u32 = 0x811c_9dc5;
+        for unit in text.encode_utf16() {
+            digest ^= u32::from(unit);
+            digest = digest.wrapping_mul(0x0100_0193);
+        }
+        let made = format!("{hash} {}", base36(digest));
+        let mut versions = self
+            .versions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if versions.len() >= REPORTED_LIMIT {
+            versions.clear();
+        }
+        versions.insert(key.to_string(), (stamp, made.clone()));
+        made
     }
 
     /// Whether what a schema says or accepts follows the context, through what its rules read.
@@ -530,18 +616,26 @@ impl Store {
                 json!({ "schemaKey": schema, "check": check, "path": path }),
                 Some(error),
             ),
-            Failure::Keyword { keyword, format } => {
-                let what = match &format {
-                    Some(format) => format!("format {}", values::quote(format)),
-                    None => format!("keyword {}", values::quote(&keyword)),
+            Failure::Keyword {
+                keyword,
+                format,
+                construct,
+            } => {
+                let what = match (&format, &construct) {
+                    (_, Some(construct)) => format!("conditions that hold {}", values::quote(construct)),
+                    (Some(format), _) => format!("format {}", values::quote(format)),
+                    (None, None) => format!("keyword {}", values::quote(&keyword)),
                 };
                 let mut details = json!({ "schemaKey": schema, "keyword": keyword });
                 if let Some(format) = &format {
                     details["format"] = json!(format);
                 }
+                if let Some(construct) = &construct {
+                    details["construct"] = json!(construct);
+                }
                 (
                     "schema_keyword_unsupported",
-                    format!("keyword {schema}\u{0}{keyword}\u{0}{}", format.unwrap_or_default()),
+                    format!("keyword {schema}\u{0}{keyword}\u{0}{}\u{0}{}", format.unwrap_or_default(), construct.unwrap_or_default()),
                     format!("Schema {name} uses {what}, which this release of featurevisor-schemas does not read, so the values it applies to fail closed. Upgrade the package, or keep the keyword out of what this application's target delivers."),
                     details,
                     None,
@@ -609,6 +703,8 @@ pub(crate) enum Failure {
     Keyword {
         keyword: String,
         format: Option<String>,
+        /// For `keyword: "conditions"`, the construct the SDK does not know.
+        construct: Option<String>,
     },
     /// A keyword's value that has none, or one the keyword cannot use.
     Read {
@@ -800,7 +896,10 @@ pub(crate) fn locate<'r>(
                         Followed::Own(own) => Followed::Own(property_of(own, name)?),
                         Followed::Shared(_) => child(property),
                     };
-                    excluded = excluded || engine::is_excluded(&node);
+                    // A view that starts at a field has no input for what is around it, so only what is
+                    // inside it can say the field does not apply, and it is judged rather than let through.
+                    excluded =
+                        excluded || (engine::is_excluded(&node) && (walk.is_none() || in_view));
                     mpath.push(name.clone());
                 } else {
                     let additional = values::child(&resolved, "additionalProperties")
@@ -869,4 +968,17 @@ pub(crate) fn locate<'r>(
         excluded,
         open,
     })
+}
+
+/// A number as base 36 digits, as a version writes its digest.
+fn base36(mut number: u32) -> String {
+    if number == 0 {
+        return "0".to_string();
+    }
+    let mut digits = Vec::new();
+    while number > 0 {
+        digits.push(char::from_digit(number % 36, 36).unwrap_or('0'));
+        number /= 36;
+    }
+    digits.iter().rev().collect()
 }

@@ -37,6 +37,12 @@ pub struct FieldConstraints {
     /// Whether the field holds a list.
     #[serde(skip_serializing_if = "is_false")]
     pub multiple: bool,
+    /// The fewest items a list takes, for a counter such as "1 of 3 at least".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<u64>,
+    /// The most items a list takes, so an add button can stop there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -270,6 +276,12 @@ pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -
         kind => FieldConstraints {
             required: is_required,
             multiple: kind == Some("array"),
+            min_items: (kind == Some("array"))
+                .then(|| number("minItems").map(|value| value as u64))
+                .flatten(),
+            max_items: (kind == Some("array"))
+                .then(|| number("maxItems").map(|value| value as u64))
+                .flatten(),
             ..Default::default()
         },
     }

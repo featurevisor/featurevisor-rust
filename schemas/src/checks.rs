@@ -36,8 +36,30 @@ impl CheckInfo {
     }
 }
 
-/// A refinement's check: the value at its path and the [`CheckInfo`] to whether it passes.
-pub type CheckFn = Arc<dyn Fn(&Value, &CheckInfo) -> Result<bool, CheckError> + Send + Sync>;
+/// What a check in code answers: that the value passes, or fails, with params its message fills
+/// in, such as the slug that is taken. `true` and `false` convert into it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CheckAnswer {
+    /// The value passes.
+    Pass,
+    /// The value fails.
+    Fail,
+    /// The value fails, and these params join its issue's, never over `refine` or `title`.
+    FailWith(Map<String, Value>),
+}
+
+impl From<bool> for CheckAnswer {
+    fn from(passes: bool) -> Self {
+        if passes {
+            Self::Pass
+        } else {
+            Self::Fail
+        }
+    }
+}
+
+/// A refinement's check: the value at its path and the [`CheckInfo`] to what it answers.
+pub type CheckFn = Arc<dyn Fn(&Value, &CheckInfo) -> Result<CheckAnswer, CheckError> + Send + Sync>;
 /// An option source's search: a query and the [`CheckInfo`] to suggestions.
 pub type SearchFn =
     Arc<dyn Fn(&str, &CheckInfo) -> Result<Vec<SchemaOption>, CheckError> + Send + Sync>;
@@ -70,7 +92,7 @@ pub struct Refinement {
     pub read_paths: Vec<String>,
     /// Its own message, over every other.
     pub message: Option<String>,
-    /// The check, which passes with true.
+    /// The check, which passes with true, and fails with false or [`CheckAnswer::FailWith`].
     pub check: CheckFn,
 }
 
@@ -80,6 +102,18 @@ impl Refinement {
         key: impl Into<String>,
         path: impl Into<String>,
         check: impl Fn(&Value, &CheckInfo) -> Result<bool, CheckError> + Send + Sync + 'static,
+    ) -> Self {
+        Self::answering(key, path, move |value, info| {
+            check(value, info).map(CheckAnswer::from)
+        })
+    }
+
+    /// A refinement whose check can fail with params for its message, as
+    /// `Ok(CheckAnswer::FailWith(params))`, such as the slug that is taken.
+    pub fn answering(
+        key: impl Into<String>,
+        path: impl Into<String>,
+        check: impl Fn(&Value, &CheckInfo) -> Result<CheckAnswer, CheckError> + Send + Sync + 'static,
     ) -> Self {
         Self {
             key: key.into(),

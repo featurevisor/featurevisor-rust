@@ -52,6 +52,9 @@ pub(crate) struct Run<'a> {
     pub halted: &'a dyn Fn() -> bool,
     // How the value is read, for a schema that does not read every value as given.
     pub reading: Option<&'a Reading<'a>>,
+    // Reports only the issues entries of the objects above this depth, for a field of a view,
+    // which judges the entries around it on the whole input and its own below it.
+    pub entries_above: Option<usize>,
 }
 
 fn never() -> bool {
@@ -82,6 +85,7 @@ impl<'a> Run<'a> {
             reader: &unread,
             halted: &never,
             reading: None,
+            entries_above: None,
             issues: Vec::new(),
             trial: false,
             failed: false,
@@ -135,6 +139,8 @@ pub(crate) struct Position<'a> {
     scopes: Vec<Scope>,
     title: Option<String>,
     own: Option<String>,
+    /// For an item without a title of its own, its list's, which its issues take.
+    list_title: Option<&'a str>,
     depth: usize,
     mlen: usize,
     /// The object the field sits in, whose fields a lookup's key can read.
@@ -152,6 +158,7 @@ impl<'a> Position<'a> {
             scopes: Vec::new(),
             title: None,
             own: None,
+            list_title: None,
             depth: 0,
             mlen: 0,
             around: None,
@@ -174,6 +181,7 @@ impl<'a> Position<'a> {
             scopes: Vec::new(),
             title: None,
             own: None,
+            list_title: None,
             around,
         }
     }
@@ -192,6 +200,7 @@ impl<'a> Position<'a> {
             scopes: Vec::new(),
             title: None,
             own: None,
+            list_title: None,
             depth: self.depth + 1,
             mlen: self.mlen + 1,
             around,
@@ -208,6 +217,7 @@ impl<'a> Position<'a> {
             scopes: scope.into_iter().collect(),
             title,
             own: None,
+            list_title: self.list_title,
             depth: self.depth,
             mlen: self.mlen,
             around: self.around,
@@ -278,6 +288,31 @@ impl<'a> Position<'a> {
         scopes
     }
 
+    /// The place of an item of a list, which takes the list's title where it has none of its own.
+    fn item<'b>(&'b self, index: usize) -> Position<'b> {
+        let mut item = self.child(Part::Index(index), "[]", self.around);
+        item.list_title = self.title_ref().or(self.list_title);
+        item
+    }
+
+    /// The title of the field this place is, borrowed.
+    fn title_ref(&self) -> Option<&str> {
+        let mut at = self;
+        loop {
+            if let Some(title) = &at.title {
+                return Some(title);
+            }
+            if at.part.is_some() {
+                return None;
+            }
+            match (at.parent, &at.detached) {
+                (Some(parent), _) => at = parent,
+                (None, Some(detached)) => return detached.lookup.title.as_deref(),
+                (None, None) => return None,
+            }
+        }
+    }
+
     /// The title of the field this place is, which the place of a node of the same field shares.
     pub(crate) fn title(&self) -> Option<String> {
         let mut at = self;
@@ -335,7 +370,15 @@ impl<'a> Position<'a> {
             }
             scopes.extend(frame.scopes.iter().cloned());
         }
-        (path, lookup(mpath, scopes, self.title(), self.own()))
+        (
+            path,
+            lookup(
+                mpath,
+                scopes,
+                self.title().or_else(|| self.list_title.map(str::to_string)),
+                self.own(),
+            ),
+        )
     }
 }
 
@@ -1307,7 +1350,7 @@ fn compile_array(node: &Value, store: &Store) -> Typed {
             }
         }
         for (index, item) in list.iter().enumerate() {
-            let position = at.child(Part::Index(index), "[]", at.around);
+            let position = at.item(index);
             match &items {
                 Some(items) => items(item, run, &position),
                 // An array without items holds strings only.
@@ -2005,7 +2048,7 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
         run.watching += 1;
         rules(value, run, at);
         run.watching -= 1;
-        if !value.is_object() {
+        if !value.is_object() || run.entries_above.is_some_and(|above| at.depth() >= above) {
             return;
         }
         let shapes_found: Vec<Vec<PathPart>> = run.shapes[before..]
@@ -2174,6 +2217,24 @@ fn unsupported_keyword(node: &Value) -> Option<(String, Option<String>)> {
     })
 }
 
+/// The first construct in a node's mutations' and issue entries' conditions that the SDK does not know.
+fn unsupported_conditions(node: &Value, store: &Store) -> Option<String> {
+    let reader: featurevisor::ConditionReader = Arc::new(|_: &str| None);
+    let readers = HashMap::from([("input".to_string(), reader)]);
+    for keyword in ["mutations", "issues"] {
+        for entry in values::list(node, keyword).into_iter().flatten() {
+            if !entry.is_object() {
+                continue;
+            }
+            let conditions = values::child(entry, "conditions").unwrap_or(&Value::Null);
+            if let Some(construct) = store.api.find_unsupported_condition(conditions, &readers) {
+                return Some(construct);
+            }
+        }
+    }
+    None
+}
+
 /// Compiles a schema node into a validator, with its messages and title in scope.
 pub(crate) fn compile_node(node: &Value, store: &Store) -> Validator {
     if !node.is_object() {
@@ -2187,6 +2248,22 @@ pub(crate) fn compile_node(node: &Value, store: &Store) -> Validator {
                 Failure::Keyword {
                     keyword: keyword.clone(),
                     format: format.clone(),
+                    construct: None,
+                },
+            );
+            report(run, at, "refineError", Map::new(), None);
+        });
+    }
+    // Conditions the SDK cannot read would not match, so a rule that tightens what the node accepts
+    // would let through what it refuses: the node fails closed instead.
+    if let Some(construct) = unsupported_conditions(node, store) {
+        return Arc::new(move |_, run, at| {
+            run.store.fail(
+                run.schema,
+                Failure::Keyword {
+                    keyword: "conditions".to_string(),
+                    format: None,
+                    construct: Some(construct.clone()),
                 },
             );
             report(run, at, "refineError", Map::new(), None);

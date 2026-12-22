@@ -22,6 +22,14 @@ fn is_blank(value: &Value) -> bool {
     }
 }
 
+/// The keys an object requires for a value.
+fn required_of(node: &Value, value: &Value) -> Vec<String> {
+    crate::engine::required_keys(node, value)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
 /// How a schema whose fields can be excluded, blank or trimmed reads a value, before its rules
 /// see it. A node's mutations match the value as it is read, and can change how it is read, so
 /// the two are settled together: each round reads the value given under the mutations that
@@ -115,6 +123,15 @@ impl<'a> Reading<'a> {
                         .as_deref()
                         == Some("absent"));
             let found = (!absent).then(|| self.read_at(field, given, depth, 0));
+            // An optional object left with no values, as a form's untouched group is, is not there.
+            let absent = absent
+                || found.as_ref().is_some_and(|found| {
+                    found.as_object().is_some_and(|map| map.is_empty())
+                        && properties.is_some_and(|properties| properties.contains_key(key))
+                        && crate::views::holds_object(field, self.store)
+                        && !required_of(node, value).contains(key)
+                });
+            let found = if absent { None } else { found };
             if matches!(found, Some(Cow::Borrowed(_))) {
                 continue;
             }

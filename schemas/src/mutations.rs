@@ -147,19 +147,24 @@ fn apply_mutation(mut rules: Value, mutation: &Value) -> Result<Value, String> {
     let operations = values::list(mutation, "operations")
         .cloned()
         .unwrap_or_default();
-    let paths: Vec<&[Value]> = operations
-        .iter()
-        .map(|operation| values::list(operation, "path").map_or(&[][..], Vec::as_slice))
-        .collect();
-    if !paths
-        .iter()
-        .any(|path| past_reference(&rules, path).is_some())
-    {
-        return apply(rules, &operations);
-    }
-    for (operation, path) in operations.iter().zip(paths) {
+    let key = values::string(mutation, "key")
+        .unwrap_or_default()
+        .to_string();
+    for operation in &operations {
+        let path: &[Value] = values::list(operation, "path").map_or(&[][..], Vec::as_slice);
+        let owner = past_reference(&rules, path);
+        // An operation the SDK refuses, or one with no list for a path, says why when the SDK applies it.
+        let checked = values::string(operation, "op").is_some_and(|op| OPERATIONS.contains(&op))
+            && values::list(operation, "path").is_some();
+        if owner.is_none() && checked && !operation_reaches(&rules, operation, path) {
+            return Err(format!(
+                "Mutation \"{key}\" cannot apply {} at {}, which reaches nothing",
+                values::string(operation, "op").unwrap_or_default(),
+                Value::Array(path.to_vec())
+            ));
+        }
         let mut applied = operation.clone();
-        if let Some(owner) = past_reference(&rules, path) {
+        if let Some(owner) = owner {
             let reference = value_at(&rules, &path[..owner])
                 .cloned()
                 .unwrap_or(Value::Null);
@@ -188,6 +193,63 @@ fn apply_mutation(mut rules: Value, mutation: &Value) -> Result<Value, String> {
         rules = apply(rules, std::slice::from_ref(&applied))?;
     }
     Ok(rules)
+}
+
+/// The operations the SDK knows, whose paths must reach what they change.
+const OPERATIONS: [&str; 8] = [
+    "set",
+    "append",
+    "appendUnique",
+    "removeValue",
+    "prepend",
+    "before",
+    "after",
+    "remove",
+];
+
+/// What one part of an operation's path reaches in a node's rules, or none when it reaches nothing.
+fn reached_by<'a>(current: &'a Value, part: &Value) -> Option<&'a Value> {
+    match current {
+        Value::Array(list) => match part {
+            Value::Number(index) => list.get(index.as_u64()? as usize),
+            Value::Object(selector) => {
+                let select = selector.get("select")?.as_object()?;
+                let property = select.get("property")?.as_str()?;
+                let wanted = select.get("values")?.as_array()?;
+                // An item a selector picks, as the SDK picks it.
+                list.iter().find(|item| {
+                    item.get(property)
+                        .is_some_and(|found| wanted.iter().any(|want| want == found))
+                })
+            }
+            _ => None,
+        },
+        Value::Object(map) => map.get(part.as_str()?),
+        _ => None,
+    }
+}
+
+/// Whether an operation's path reaches what it changes, as lint requires: every part must be
+/// there, but for a `set` that adds a key to an object, or an item at a list's end.
+fn operation_reaches(rules: &Value, operation: &Value, path: &[Value]) -> bool {
+    let is_set = values::string(operation, "op") == Some("set");
+    let mut current = rules;
+    for (index, part) in path.iter().enumerate() {
+        match reached_by(current, part) {
+            Some(next) => current = next,
+            None => {
+                if index + 1 != path.len() || !is_set {
+                    return false;
+                }
+                return match current {
+                    Value::Array(list) => part.as_u64() == Some(list.len() as u64),
+                    Value::Object(_) => part.is_string(),
+                    _ => false,
+                };
+            }
+        }
+    }
+    true
 }
 
 /// A node's rules with the mutations an id names applied in order, without `mutations`.
@@ -315,6 +377,9 @@ pub(crate) fn rule_of(
         at.push(Part::Name(
             path.last().map(PathPart::to_string).unwrap_or_default(),
         ));
+    } else if code == "enum" && current.is_object() && engine::is_const_list(current, store) {
+        // A list of consts reports `enum` for itself, so its rule is its `oneOf`, branches and all.
+        at.push(Part::Name("oneOf".into()));
     } else {
         at.push(Part::Name(code.to_string()));
     }

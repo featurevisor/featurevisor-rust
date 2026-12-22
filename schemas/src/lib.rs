@@ -48,7 +48,7 @@ mod values;
 mod variants;
 mod views;
 
-pub use checks::{CheckFn, CheckInfo, LookupFn, OptionSource, Refinement, SearchFn};
+pub use checks::{CheckAnswer, CheckFn, CheckInfo, LookupFn, OptionSource, Refinement, SearchFn};
 pub use derived::{FieldConstraints, SchemaOption};
 pub use handle::SchemaHandle;
 pub use issues::{
