@@ -34,6 +34,8 @@ pub(crate) struct Run<'a> {
     pub failed: bool,
     // The paths of the issues of shape found so far, which hold back the issues entries that read them.
     pub shapes: Vec<Vec<PathPart>>,
+    // How many issue entries are reading shapes around this point, which nothing else records them for.
+    pub watching: usize,
     // How many references the walk follows at this point, which only a value nested as deep can need.
     pub depth: usize,
     // How many variants it passes through at this point, which a schema that leads to itself needs without a value.
@@ -84,6 +86,7 @@ impl<'a> Run<'a> {
             trial: false,
             failed: false,
             shapes: Vec::new(),
+            watching: 0,
             depth: 0,
             variant_depth: 0,
             following: Vec::new(),
@@ -398,7 +401,7 @@ pub(crate) fn report(
     own: Option<&str>,
 ) {
     run.failed = true;
-    if SHAPE_CODES.contains(&code) {
+    if run.watching > 0 && SHAPE_CODES.contains(&code) {
         run.shapes.push(at.path());
     }
     // Nothing words an issue of an evaluation that failed, so no application code runs for it.
@@ -1986,7 +1989,9 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
         .collect();
     Arc::new(move |value, run, at| {
         let before = run.shapes.len();
+        run.watching += 1;
         rules(value, run, at);
+        run.watching -= 1;
         if !value.is_object() {
             return;
         }
