@@ -1,6 +1,7 @@
 //! Values as JSON has them, the way the JavaScript package reads them.
 
 use serde_json::{Map, Number, Value};
+use std::sync::OnceLock;
 
 pub(crate) fn kind_of(value: &Value) -> &'static str {
     match value {
@@ -237,53 +238,73 @@ pub(crate) fn text_of(value: &Value, depth: usize, out: &mut String) {
     }
 }
 
-/// A fingerprint of a value by what it holds, for keeping what was worked out for it. Walks the
-/// value without building text, and no deeper than a schema reads.
-pub(crate) fn fingerprint(value: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    fn walk(value: &Value, depth: usize, state: &mut std::collections::hash_map::DefaultHasher) {
-        if depth > MAX_TEXT_DEPTH {
-            return;
-        }
+/// A fingerprint of a value by what it holds, for keeping what was worked out for it without a
+/// copy of it. Two values that differ never share one: a value's kind comes before what it holds
+/// and a length before parts, whole numbers are read as they are, past what a double tells apart,
+/// and the key is random, so no request can be written to make two meet. The walk takes no stack,
+/// however deep the value.
+pub(crate) fn fingerprint(value: &Value) -> u128 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    let mut state = KEY.get_or_init(RandomState::new).build_hasher();
+    let mut left = vec![value];
+    while let Some(value) = left.pop() {
         match value {
-            Value::Null => 0u8.hash(state),
-            Value::Bool(flag) => (1u8, flag).hash(state),
-            Value::Number(number) => (2u8, number.as_f64().map(f64::to_bits)).hash(state),
-            Value::String(text) => (3u8, text).hash(state),
-            Value::Array(items) => {
-                (4u8, items.len()).hash(state);
-                for item in items {
-                    walk(item, depth + 1, state);
+            Value::Null => state.write_u8(0),
+            Value::Bool(flag) => state.write_u8(1 + u8::from(*flag)),
+            Value::Number(number) => match (number.as_u64(), number.as_i64()) {
+                (Some(whole), _) => {
+                    state.write_u8(3);
+                    state.write_u64(whole);
                 }
+                (None, Some(negative)) => {
+                    state.write_u8(4);
+                    state.write_i64(negative);
+                }
+                (None, None) => {
+                    state.write_u8(5);
+                    number.to_string().hash(&mut state);
+                }
+            },
+            Value::String(text) => {
+                state.write_u8(6);
+                text.hash(&mut state);
+            }
+            Value::Array(items) => {
+                state.write_u8(7);
+                state.write_usize(items.len());
+                left.extend(items);
             }
             Value::Object(entries) => {
-                (5u8, entries.len()).hash(state);
-                // Keys come in name order whatever the map keeps.
-                // Already in name order for the map serde_json uses unless a build keeps insertion
-                // order, so nothing is collected and sorted for the common map.
+                state.write_u8(8);
+                state.write_usize(entries.len());
+                // In name order already for the map serde_json uses, unless a build keeps insertion
+                // order, so nothing is sorted for the common map.
                 let ordered = entries
                     .keys()
                     .zip(entries.keys().skip(1))
                     .all(|(first, second)| first < second);
                 if ordered {
                     for (key, item) in entries {
-                        key.hash(state);
-                        walk(item, depth + 1, state);
+                        key.hash(&mut state);
+                        left.push(item);
                     }
                 } else {
                     let mut sorted: Vec<(&String, &Value)> = entries.iter().collect();
                     sorted.sort_by(|first, second| first.0.cmp(second.0));
                     for (key, item) in sorted {
-                        key.hash(state);
-                        walk(item, depth + 1, state);
+                        key.hash(&mut state);
+                        left.push(item);
                     }
                 }
             }
         }
     }
-    let mut state = std::collections::hash_map::DefaultHasher::new();
-    walk(value, 0, &mut state);
-    state.finish()
+    // Two answers of one keyed hash, the second after one more byte.
+    let first = state.finish();
+    state.write_u8(u8::MAX);
+    u128::from(first) << 64 | u128::from(state.finish())
 }
 
 #[cfg(test)]

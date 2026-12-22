@@ -43,13 +43,14 @@ struct View {
     adjusted: Mutex<Adjusted>,
 }
 
-type Answered = (Value, Option<Value>, Arc<Value>, String);
+/// The rules a node came to, and which of its mutations matched.
+type Answered = (Arc<Value>, String);
 
 #[derive(Default)]
 struct Adjusted {
     version: u64,
-    /// By fingerprints, with the node and value they were made for, which a hit is checked against.
-    found: HashMap<(u64, u64), Answered>,
+    /// By the fingerprints of the node and the value they were made for.
+    found: HashMap<(u128, Option<u128>), Answered>,
 }
 
 struct ViewShared {
@@ -1333,10 +1334,7 @@ impl SchemaHandle {
                     id: String::new(),
                 };
             }
-            let key = (
-                values::fingerprint(node),
-                value.map_or(0, values::fingerprint),
-            );
+            let key = (values::fingerprint(node), value.map(values::fingerprint));
             {
                 let mut known = lock(&view.adjusted);
                 if known.version != version {
@@ -1345,14 +1343,11 @@ impl SchemaHandle {
                         found: HashMap::new(),
                     };
                 }
-                if let Some((own_node, own_value, rules, id)) = known.found.get(&key) {
-                    // A fingerprint can collide, so the answer is served only for the same node and value.
-                    if own_node == node && own_value.as_ref() == value {
-                        return views::Adjusted {
-                            rules: Followed::Shared(Arc::clone(rules)),
-                            id: id.clone(),
-                        };
-                    }
+                if let Some((rules, id)) = known.found.get(&key) {
+                    return views::Adjusted {
+                        rules: Followed::Shared(Arc::clone(rules)),
+                        id: id.clone(),
+                    };
                 }
             }
             let found = adjust(node, value);
@@ -1363,15 +1358,9 @@ impl SchemaHandle {
             }
             match found.rules {
                 Followed::Shared(rules) => {
-                    known.found.insert(
-                        key,
-                        (
-                            node.clone(),
-                            value.cloned(),
-                            Arc::clone(&rules),
-                            found.id.clone(),
-                        ),
-                    );
+                    known
+                        .found
+                        .insert(key, (Arc::clone(&rules), found.id.clone()));
                     views::Adjusted {
                         rules: Followed::Shared(rules),
                         id: found.id,

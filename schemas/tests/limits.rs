@@ -482,3 +482,47 @@ fn a_lists_items_read_what_is_beside_the_list_in_each_branch_around_it() {
         );
     }
 }
+
+#[test]
+fn rows_that_a_double_cannot_tell_apart_come_back_as_they_were_given() {
+    let row = json!({"type": "object", "required": ["name"], "additionalProperties": true,
+        "properties": {"name": {"type": "string", "trim": true}}});
+    let s = schemas(json!({
+        "row": {"hash": "row", "type": "object", "additionalProperties": true,
+            "properties": {"name": {"type": "string", "trim": true}}},
+        "either": {"hash": "either", "oneOf": [row,
+            {"type": "object", "properties": {"other": {"type": "string"}}, "required": ["other"]}]},
+        "rows": {"hash": "rows", "type": "array", "items": {"schema": "row"}},
+        "eithers": {"hash": "eithers", "type": "array", "items": {"schema": "either"}},
+    }));
+    let ids = [
+        json!(9007199254740993u64),
+        json!(9007199254740992u64),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!(4607182418800017408u64),
+        json!(1.0),
+        json!(1),
+        json!(true),
+        json!("1"),
+        json!([1]),
+        json!([[1], 2]),
+        json!([1, [2]]),
+        json!({"a": 1}),
+        json!({"a": "1"}),
+        json!({}),
+        json!([]),
+        json!(null),
+    ];
+    let rows = |name: &str| -> Value {
+        ids.iter()
+            .map(|id| json!({"id": id, "name": name}))
+            .collect()
+    };
+    let (given, want) = (rows(" a "), rows("a"));
+    for key in ["rows", "eithers"] {
+        let result = s.validate(key, &given, None);
+        assert_eq!(result.issues.len(), 0, "{key}");
+        assert_eq!(result.value(&given), Some(&want), "{key}");
+    }
+}

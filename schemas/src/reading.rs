@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Whether a value says nothing was entered: null, or text that is empty or all white space.
 fn is_blank(value: &Value) -> bool {
@@ -30,6 +31,9 @@ fn required_of(node: &Value, value: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The branch of a `oneOf` that took a value, and the value as it read it, where it differs.
+type Taken = (Value, Option<Rc<Value>>);
+
 /// How a schema whose fields can be excluded, blank or trimmed reads a value, before its rules
 /// see it. A node's mutations match the value as it is read, and can change how it is read, so
 /// the two are settled together: each round reads the value given under the mutations that
@@ -39,9 +43,9 @@ pub(crate) struct Reading<'a> {
     adjust: Adjust<'a>,
     /// A value that nests through references is read once for each schema it meets, however many
     /// rounds the nodes around it take. By the value, the schema and what is set over it.
-    known: RefCell<HashMap<(u64, String, u64), Option<Value>>>,
-    /// By the `oneOf` and the value, the branch that took it and how that branch read it.
-    taken: RefCell<HashMap<(u64, u64), (Value, Value)>>,
+    known: RefCell<HashMap<(u128, String, u128), Option<Value>>>,
+    /// By the `oneOf` and the value.
+    taken: RefCell<HashMap<(u128, u128), Taken>>,
     differs: Cell<bool>,
     settling: Cell<bool>,
     /// Whether excluded fields, and those of variants the value is not, stay, so what is left out
@@ -224,9 +228,10 @@ impl<'a> Reading<'a> {
                     .cloned()
             });
             return match took.flatten() {
-                Some((branch, read)) => {
+                Some((branch, Some(read))) => {
                     Cow::Owned(self.read_at(&branch, &read, depth, hops + 1).into_owned())
                 }
+                Some((branch, None)) => self.read_at(&branch, value, depth, hops + 1),
                 None => Cow::Borrowed(value),
             };
         }
@@ -326,20 +331,19 @@ impl<'a> Reading<'a> {
     }
 
     /// Notes the branch that took a value under a `oneOf` its kind could not choose from, and the
-    /// value as that branch read it.
+    /// value as that branch read it, where it differs.
     pub(crate) fn took(
         &self,
         node: &Value,
         value: &Value,
         branch: &Value,
-        read: &Value,
-        changed: bool,
+        read: Option<&Rc<Value>>,
     ) {
         self.taken.borrow_mut().insert(
             (values::fingerprint(node), values::fingerprint(value)),
-            (branch.clone(), read.clone()),
+            (branch.clone(), read.cloned()),
         );
-        if changed {
+        if read.is_some() {
             self.differs.set(true);
         }
     }

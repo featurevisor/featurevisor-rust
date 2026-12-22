@@ -83,10 +83,9 @@ pub(crate) struct TrialKey {
 
 pub(crate) struct Trial {
     /// The value as it was given, for a schema that reads values, since the branches around a
-    /// value can each read it differently.
-    given: Option<Value>,
-    /// What was beside it, where the branch can read it, which those reads can change too.
-    beside: Option<Value>,
+    /// value can each read it differently, and what was beside it, where the branch can read it.
+    /// As fingerprints, since a copy at every level around a value would multiply its size.
+    seen: Option<(u128, Option<u128>)>,
     failed: bool,
     /// The value as the branch read it, where it differs.
     read: Option<Rc<Value>>,
@@ -1116,13 +1115,7 @@ fn compile_one_of(node: &Value, store: &Store) -> Validator {
                 None,
             );
         } else if let (Some(reading), Some((index, read))) = (run.reading, &taken) {
-            reading.took(
-                &node,
-                value,
-                &branch_nodes[*index],
-                read.as_deref().unwrap_or(value),
-                read.is_some(),
-            );
+            reading.took(&node, value, &branch_nodes[*index], read.as_ref());
         }
     })
 }
@@ -1171,13 +1164,13 @@ fn try_branch(
         .filter(|_| reads && key.is_some() && (value.is_array() || looks_beside(node, run.store)));
     // Made before the first trial run, which shares it.
     let memo = Rc::clone(run.trials.get_or_insert_with(Rc::default));
+    let seen = (reads && key.is_some())
+        .then(|| (values::fingerprint(value), beside.map(values::fingerprint)));
     if let Some(key) = &key {
         let trials = memo.borrow();
-        let known = trials.get(key).and_then(|trials| {
-            trials.iter().find(|trial| {
-                !reads || trial.given.as_ref() == Some(value) && trial.beside.as_ref() == beside
-            })
-        });
+        let known = trials
+            .get(key)
+            .and_then(|trials| trials.iter().find(|trial| trial.seen == seen));
         if let Some(trial) = known {
             return (trial.failed, trial.read.clone());
         }
@@ -1191,8 +1184,7 @@ fn try_branch(
     validate(read.as_deref().unwrap_or(value), &mut trial, at);
     if let Some(key) = key {
         memo.borrow_mut().entry(key).or_default().push(Trial {
-            given: reads.then(|| value.clone()),
-            beside: beside.cloned(),
+            seen,
             failed: trial.failed,
             read: read.clone(),
         });
