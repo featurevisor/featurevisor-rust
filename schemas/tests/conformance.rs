@@ -787,3 +787,255 @@ fn a_built_datafile_reads_form_data_under_mutations_as_javascript_does() {
         );
     }
 }
+
+fn sorted_texts(value: &Value) -> Vec<String> {
+    let mut found = texts(value);
+    found.sort();
+    found
+}
+
+#[test]
+fn a_built_datafile_reads_and_describes_by_the_value_as_javascript_does() {
+    let (_, expected) = built();
+    let section = &expected["byValue"];
+    let datafile = section["datafile"].to_string();
+    let mut failures: Vec<String> = Vec::new();
+    for case in section["forms"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &json!({}));
+        let handle = schemas.get(case["schema"].as_str().unwrap());
+        let handle = match case.get("input") {
+            Some(input) => handle.with_input(input, None),
+            None => handle,
+        };
+        let value = handle.from_form_body(case["body"].as_str().unwrap(), None);
+        if canonical(&value) != canonical(&case["value"]) {
+            failures.push(format!(
+                "form {} reads {}, expected {}",
+                case["body"],
+                canonical(&value),
+                canonical(&case["value"])
+            ));
+            continue;
+        }
+        let mut found: Vec<String> = schemas
+            .get(case["schema"].as_str().unwrap())
+            .validate(&value, None)
+            .issues
+            .iter()
+            .map(|issue| portable(issue, true))
+            .collect();
+        found.sort();
+        let mut wanted: Vec<String> = case["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(canonical)
+            .collect();
+        wanted.sort();
+        if found != wanted {
+            failures.push(format!(
+                "form {} has issues {found:?}, expected {wanted:?}",
+                case["body"]
+            ));
+        }
+    }
+    for case in section["fields"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &case["context"]);
+        let handle = schemas.get(case["schema"].as_str().unwrap());
+        let handle = match case.get("input") {
+            Some(input) => handle.with_input(input, None),
+            None => handle,
+        };
+        let field = case["field"].as_str().unwrap();
+        let handle = if field.is_empty() {
+            handle
+        } else {
+            handle.field(field)
+        };
+        let name = format!("{} {}", case["schema"], case["field"]);
+        let mut check = |what: &str, found: String, wanted: String| {
+            if found != wanted {
+                failures.push(format!("{name} {what}: {found}, expected {wanted}"));
+            }
+        };
+        check(
+            "path",
+            handle.path().to_string(),
+            case["path"].as_str().unwrap().to_string(),
+        );
+        check(
+            "renderAs",
+            format!("{:?}", handle.render_as()),
+            format!("{:?}", case["renderAs"].as_str()),
+        );
+        let constraints = if handle.render_as() == Some("object") {
+            Value::Object(
+                handle
+                    .field_constraints()
+                    .iter()
+                    .map(|(path, value)| (path.clone(), constraints_json(value)))
+                    .collect(),
+            )
+        } else {
+            constraints_json(&handle.constraints())
+        };
+        check(
+            "constraints",
+            canonical(&constraints),
+            canonical(&case["constraints"]),
+        );
+        check(
+            "annotations",
+            canonical(&Value::Object(handle.annotations())),
+            canonical(&case["annotations"]),
+        );
+        let mut reads = handle.reads();
+        reads.sort();
+        check(
+            "reads",
+            format!("{reads:?}"),
+            format!("{:?}", sorted_texts(&case["reads"])),
+        );
+        let mut dependents = Map::new();
+        for read in handle.reads() {
+            let mut found = handle.dependents(&read);
+            found.sort();
+            dependents.insert(read, json!(found));
+        }
+        let mut wanted = Map::new();
+        for (read, list) in case["dependents"].as_object().unwrap() {
+            wanted.insert(read.clone(), json!(sorted_texts(list)));
+        }
+        check(
+            "dependents",
+            canonical(&Value::Object(dependents)),
+            canonical(&Value::Object(wanted)),
+        );
+        let progress = handle.progress();
+        check(
+            "progress",
+            format!("{:?} {:?}", progress.required, progress.missing),
+            format!(
+                "{:?} {:?}",
+                texts(&case["progress"]["required"]),
+                texts(&case["progress"]["missing"])
+            ),
+        );
+        if let Some(value) = case.get("value") {
+            let mut found: Vec<String> = handle
+                .validate(value, None)
+                .issues
+                .iter()
+                .map(|issue| portable(issue, true))
+                .collect();
+            found.sort();
+            let mut wanted: Vec<String> = case["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(canonical)
+                .collect();
+            wanted.sort();
+            check("issues", format!("{found:?}"), format!("{wanted:?}"));
+        }
+    }
+    for case in section["starts"].as_array().unwrap() {
+        let schemas = schemas_for(
+            &datafile,
+            &case.get("context").cloned().unwrap_or(json!({})),
+        );
+        let found = schemas
+            .get(case["schema"].as_str().unwrap())
+            .starting_values(case.get("saved"), None);
+        if canonical(&found) != canonical(&case["startingValues"]) {
+            failures.push(format!(
+                "{} starts with {}, expected {}",
+                case["schema"],
+                canonical(&found),
+                canonical(&case["startingValues"])
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_built_datafile_names_paths_and_follows_a_kept_revision_as_javascript_does() {
+    let (datafile, expected) = built();
+    for case in expected["paths"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &json!({}));
+        let handle = schemas
+            .get(case["schema"].as_str().unwrap())
+            .field(case["field"].as_str().unwrap());
+        assert_eq!(
+            handle.path(),
+            case["path"].as_str().unwrap(),
+            "{}",
+            case["field"]
+        );
+        assert_eq!(
+            handle.name(),
+            case["name"].as_str().unwrap(),
+            "{}",
+            case["field"]
+        );
+    }
+    for case in std::slice::from_ref(&expected["keptRevision"]) {
+        let steps = case["steps"].as_array().unwrap();
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(steps[0]["datafile"].to_string())),
+            context: Some(context_of(&case["context"])),
+            log_level: Some(featurevisor::LogLevel::Fatal),
+            ..Default::default()
+        });
+        let schemas = Schemas::new(&f);
+        let handle = schemas.get(case["schema"].as_str().unwrap());
+        let mut before = handle.version();
+        for (index, step) in steps.iter().enumerate() {
+            if index > 0 {
+                f.set_datafile(DatafileInput::Json(step["datafile"].to_string()), true);
+            }
+            let version = handle.version();
+            assert_eq!(
+                version != before,
+                step["versionChanged"].as_bool().unwrap(),
+                "step {index}"
+            );
+            before = version;
+            let issues: Vec<Value> = {
+                let mut found: Vec<String> = handle
+                    .validate(&case["value"], None)
+                    .issues
+                    .iter()
+                    .map(|issue| portable(issue, true))
+                    .collect();
+                found.sort();
+                found.into_iter().map(Value::from).collect()
+            };
+            let mut wanted: Vec<String> = step["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(canonical)
+                .collect();
+            wanted.sort();
+            assert_eq!(
+                issues,
+                wanted.into_iter().map(Value::from).collect::<Vec<_>>(),
+                "step {index}"
+            );
+            let constraints = Value::Object(
+                handle
+                    .field_constraints()
+                    .iter()
+                    .map(|(path, value)| (path.clone(), constraints_json(value)))
+                    .collect(),
+            );
+            assert_eq!(
+                canonical(&constraints),
+                canonical(&step["constraints"]),
+                "step {index}"
+            );
+        }
+    }
+}

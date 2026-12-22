@@ -1151,3 +1151,100 @@ fn a_checks_issue_on_a_field_only_a_mutation_adds_has_its_title() {
     let result = handle.validate(&json!({ "name": "Ada", "nick": "ada" }), None);
     assert_eq!(result.issues[0].message, "Nickname is taken");
 }
+
+#[test]
+fn a_check_that_reads_its_own_field_across_rows_lists_the_other_rows_as_dependents() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"team":{"hash":"t1","type":"object","properties":{"invites":{"type":"array","items":{"type":"object","properties":{"email":{"type":"string"}}}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let handle = Schemas::new(&f).get_with(
+        "team",
+        HandleOptions::new().refine(
+            Refinement::new("unique", "invites[].email", |_, _| Ok(true))
+                .reads(["invites[].email"]),
+        ),
+    );
+    assert_eq!(handle.dependents("invites.1.email"), ["invites[].email"]);
+}
+
+#[test]
+fn a_check_does_not_run_in_a_variant_the_context_does_not_offer() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"pay":{"hash":"p1","type":"object","properties":{"method":{"type":"string"},"vat":{"type":"string"}},"required":[],
+              "mutations":[{"key":"business","conditions":[{"attribute":"plan","operator":"equals","value":"business"}],
+                "operations":[{"op":"set","path":["properties","company"],"value":{"type":"string"}}]}]}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let asked = Arc::new(Mutex::new(0));
+    let seen = Arc::clone(&asked);
+    let handle = Schemas::new(&f).get_with(
+        "pay",
+        HandleOptions::new().refine(Refinement::new("registered", "company", move |_, _| {
+            *seen.lock().unwrap() += 1;
+            Ok(false)
+        })),
+    );
+    let value = json!({ "company": "Acme" });
+    handle.validate(&value, None);
+    assert_eq!(*asked.lock().unwrap(), 0);
+    let business = context! { "plan" => "business" };
+    assert_eq!(handle.validate(&value, Some(&business)).issues.len(), 1);
+    assert_eq!(*asked.lock().unwrap(), 1);
+}
+
+#[test]
+fn a_subscription_hears_a_context_the_rules_read_and_not_one_they_do_not() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"order":{"hash":"o1","type":"object","properties":{"deposit":{"type":"integer","maximum":{"attribute":"limit","ifMissing":{"value":100}}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let heard = Arc::new(Mutex::new(0));
+    let counter = Arc::clone(&heard);
+    let _stop = Schemas::new(&f)
+        .get("order")
+        .subscribe(move || *counter.lock().unwrap() += 1);
+    f.set_context(context! { "language" => "nl" }, false);
+    assert_eq!(*heard.lock().unwrap(), 0);
+    f.set_context(context! { "limit" => 500 }, false);
+    assert_eq!(*heard.lock().unwrap(), 1);
+}
+
+#[test]
+fn a_key_a_path_would_read_otherwise_is_written_quoted() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"club":{"hash":"c1","type":"object","properties":{"labels":{"type":"object","additionalProperties":{"type":"string","minLength":3}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    let result = schemas.validate("club", &json!({ "labels": { "member.joined": "x" } }), None);
+    assert_eq!(result.issues[0].field(), r#"labels["member.joined"]"#);
+    assert_eq!(result.issues[0].params["key"], "member.joined");
+    assert!(result
+        .flattened()
+        .field_errors
+        .contains_key(r#"labels["member.joined"]"#));
+    assert_eq!(
+        schemas
+            .get("club")
+            .field(r#"labels["member.joined"]"#)
+            .name(),
+        "member.joined"
+    );
+}
