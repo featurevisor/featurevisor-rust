@@ -103,6 +103,31 @@ pub fn flatten_issues(issues: &[Issue]) -> FlattenedIssues {
 pub struct IssueCode;
 
 impl IssueCode {
+    /// Every code validating reports.
+    pub const ALL: [&'static str; 21] = [
+        Self::TYPE,
+        Self::CONST,
+        Self::ENUM,
+        Self::MINIMUM,
+        Self::MAXIMUM,
+        Self::EXCLUSIVE_MINIMUM,
+        Self::EXCLUSIVE_MAXIMUM,
+        Self::MULTIPLE_OF,
+        Self::MIN_LENGTH,
+        Self::MAX_LENGTH,
+        Self::PATTERN,
+        Self::FORMAT,
+        Self::MIN_ITEMS,
+        Self::MAX_ITEMS,
+        Self::UNIQUE_ITEMS,
+        Self::REQUIRED,
+        Self::ADDITIONAL_PROPERTIES,
+        Self::ONE_OF,
+        Self::REFINE,
+        Self::REFINE_ERROR,
+        Self::SCHEMA_NOT_FOUND,
+    ];
+
     /// The value's type is not the one the schema says.
     pub const TYPE: &'static str = "type";
     /// The value is not the schema's `const`.
@@ -151,6 +176,20 @@ impl IssueCode {
 pub struct RenderAs;
 
 impl RenderAs {
+    /// Every kind a field renders as.
+    pub const ALL: [&'static str; 10] = [
+        Self::TEXT,
+        Self::DATE,
+        Self::DATE_TIME,
+        Self::VERSION,
+        Self::NUMBER,
+        Self::BOOLEAN,
+        Self::SELECT,
+        Self::MULTISELECT,
+        Self::OBJECT,
+        Self::LIST,
+    ];
+
     /// A text input.
     pub const TEXT: &'static str = "text";
     /// A date input.

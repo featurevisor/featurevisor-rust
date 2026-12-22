@@ -137,6 +137,42 @@ impl HandleOptions {
         self
     }
 
+    /// The form's messages written as a schema's own `messages` are: a key that holds text is an
+    /// issue code, and a key that holds a map is a field, with `[]` for the items of a list and
+    /// `*` for the values of an open object. `{"address": {"city": {"minLength": "Too short"}}}`
+    /// words the same field as `message("address.city", "minLength", "Too short")` does. Anything
+    /// else in the map is left out.
+    pub fn messages(mut self, nested: &Value) -> Self {
+        fn walk(
+            at: &str,
+            map: &serde_json::Map<String, Value>,
+            into: &mut HashMap<String, HashMap<String, Message>>,
+        ) {
+            for (key, value) in map {
+                match value {
+                    Value::String(text) => {
+                        into.entry(at.to_string())
+                            .or_default()
+                            .insert(key.clone(), Message::Text(text.clone()));
+                    }
+                    Value::Object(inner) => {
+                        let path = match (at.is_empty(), key.as_str()) {
+                            (_, "[]") => format!("{at}[]"),
+                            (true, _) => key.clone(),
+                            (false, _) => format!("{at}.{key}"),
+                        };
+                        walk(&path, inner, into);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(map) = nested.as_object() {
+            walk("", map, &mut self.messages);
+        }
+        self
+    }
+
     /// A check in code, run in order after the rules.
     pub fn refine(mut self, refinement: Refinement) -> Self {
         self.refine.push(refinement);
@@ -363,13 +399,16 @@ impl Schemas {
         self.get(key).parse(value, context)
     }
 
-    /// The keys of the schemas the datafile carries, sorted.
+    /// The keys of the schemas the datafile carries, in name order by code point, whatever order the datafile has.
     pub fn keys(&self) -> Vec<String> {
-        self.core.store.keys()
+        let mut keys = self.core.store.keys();
+        // UTF-8 bytes sort as code points do, and the map the datafile is read into keeps no order of its own.
+        keys.sort_unstable();
+        keys
     }
 
     /// Whether the datafile carries a schema.
-    pub fn contains(&self, key: &str) -> bool {
+    pub fn has(&self, key: &str) -> bool {
         self.core.store.entry(key).is_some()
     }
 

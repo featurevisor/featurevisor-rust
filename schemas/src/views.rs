@@ -465,10 +465,10 @@ pub(crate) fn reads_input(node: &Value, store: &Store) -> bool {
 }
 
 /// A copy of values with a value at a path, so the fields around it read as they will. `[]` and
-/// `*` name no one place.
-pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Value {
+/// `*` name no one place. None for a row too far past the end of its list, where nothing is placed.
+pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Option<Value> {
     let Some((step, rest)) = steps.split_first() else {
-        return value;
+        return Some(value);
     };
     match step {
         Step::Key(key) => {
@@ -476,9 +476,9 @@ pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Val
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            let placed = place(copy.get(key), rest, value);
+            let placed = place(copy.get(key), rest, value)?;
             copy.insert(key.clone(), placed);
-            Value::Object(copy)
+            Some(Value::Object(copy))
         }
         Step::Index(index) => {
             let mut list = values
@@ -488,16 +488,16 @@ pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Val
             // A row far past the end is a request's to name, so nothing is placed there and its
             // value is judged on its own, rather than growing a list as long as the index.
             if *index > list.len() + MAX_PLACE_GAP {
-                return Value::Array(list);
+                return None;
             }
             if list.len() <= *index {
                 list.resize(*index + 1, Value::Null);
             }
-            let placed = place(Some(&list[*index]), rest, value);
+            let placed = place(Some(&list[*index]), rest, value)?;
             list[*index] = placed;
-            Value::Array(list)
+            Some(Value::Array(list))
         }
-        _ => values.cloned().unwrap_or(Value::Null),
+        _ => Some(values.cloned().unwrap_or(Value::Null)),
     }
 }
 

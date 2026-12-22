@@ -363,8 +363,7 @@ impl SchemaHandle {
                     ran = Some((Vec::new(), None, sources, Read::Absent));
                     return PackageAnswer::new("invalid");
                 }
-                // Last, once mutations have named their issues.
-                engine::translate(&mut run, 0);
+                // `apply_rules` has translated, last, once mutations named their issues.
                 let answer = match &root {
                     // A valid answer is the same every time, so it is shared.
                     Some((node, _)) if !run.failed => {
@@ -779,6 +778,12 @@ impl SchemaHandle {
         } else {
             None
         }
+    }
+
+    /// Reads a raw `application/x-www-form-urlencoded` body, such as a server's request body
+    /// as text, as [`from_form_data`](Self::from_form_data) reads its pairs, in the order posted.
+    pub fn from_form_body(&self, body: &str) -> Value {
+        self.from_form_data(form_data::parse_body(body))
     }
 
     /// Reads what a browser posts, the names and texts of a form in the order it posted them,
@@ -1229,6 +1234,9 @@ impl SchemaHandle {
         };
         let inside = &self.inner.steps[view.start..];
         let placed_value = views::place(Some(&view.values), inside, value.clone());
+        // A row far past the end is judged alone, with nothing placed in the input.
+        let far = placed_value.is_none();
+        let placed_value = placed_value.unwrap_or_else(|| view.values.clone());
         let values = match reading {
             Some(reading) => self.read_view(root_node, &placed_value, view, reading),
             None => placed_value,
@@ -1241,9 +1249,10 @@ impl SchemaHandle {
         };
         let field = store::locate(store, root_node, &self.inner.steps, None, Some(&walk))?;
         // A path that names one place in a view has been read there. Any other is read alone.
-        let placed = inside
-            .iter()
-            .all(|step| matches!(step, Step::Key(_) | Step::Index(_)));
+        let placed = !far
+            && inside
+                .iter()
+                .all(|step| matches!(step, Step::Key(_) | Step::Index(_)));
         let read = match reading {
             None => Some(value.clone()),
             Some(_) if placed => field.value.clone(),

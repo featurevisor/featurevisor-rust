@@ -230,6 +230,21 @@ fn a_built_datafile_validates_as_javascript_does() {
         actual.sort();
         wanted.sort();
         assert_eq!(actual, wanted, "{} {}", case["schema"], case["value"]);
+        // The issues are also the JSON an issue writes, and flattening them is too.
+        let mut written: Vec<String> = result
+            .issues
+            .iter()
+            .map(|issue| canonical(&serde_json::to_value(issue).unwrap()))
+            .collect();
+        written.sort();
+        assert_eq!(written, wanted, "{} {}", case["schema"], case["value"]);
+        assert_eq!(
+            canonical(&serde_json::to_value(result.flatten()).unwrap()),
+            canonical(&case["flattened"]),
+            "{} {}",
+            case["schema"],
+            case["value"]
+        );
     }
 }
 
@@ -518,6 +533,18 @@ fn a_built_datafile_starts_and_reads_forms_as_javascript_does() {
         let found = schemas
             .get(case["schema"].as_str().unwrap())
             .from_form_data(data.clone());
+        let from_body = schemas
+            .get(case["schema"].as_str().unwrap())
+            .from_form_body(case["body"].as_str().unwrap());
+        if canonical(&from_body) != canonical(&case["value"]) {
+            failures.push(format!(
+                "{} {:?} reads {}, expected {}",
+                case["schema"],
+                case["body"],
+                canonical(&from_body),
+                canonical(&case["value"])
+            ));
+        }
         if canonical(&found) != canonical(&case["value"]) {
             failures.push(format!(
                 "{} {:?} reads {}, expected {}",
@@ -529,4 +556,137 @@ fn a_built_datafile_starts_and_reads_forms_as_javascript_does() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn path_of(value: &Value) -> Vec<featurevisor_schemas::PathPart> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| match part {
+            Value::Number(index) => {
+                featurevisor_schemas::PathPart::Index(index.as_u64().unwrap() as usize)
+            }
+            other => featurevisor_schemas::PathPart::Key(other.as_str().unwrap().to_string()),
+        })
+        .collect()
+}
+
+#[test]
+fn a_built_datafile_merges_orders_and_translates_as_javascript_does() {
+    use featurevisor_schemas::{flatten_issues, order_issues};
+    let (datafile, expected) = built();
+    for case in expected["merged"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &json!({}));
+        let handle = schemas.get(case["schema"].as_str().unwrap());
+        let mut issues = Vec::new();
+        for extra in case["extra"].as_array().unwrap() {
+            issues.push(Issue::new(
+                path_of(&extra["path"]),
+                extra["code"].as_str().unwrap(),
+                extra["message"].as_str().unwrap(),
+            ));
+        }
+        // Your own come first, as a server adds them, and the order is the form's.
+        issues.extend(handle.validate(&case["value"], None).issues);
+        let ordered = order_issues(&issues, &handle);
+        let pairs: Vec<Value> = ordered
+            .iter()
+            .map(|issue| json!([serde_json::to_value(&issue.path).unwrap(), issue.code]))
+            .collect();
+        assert_eq!(Value::Array(pairs), case["ordered"], "{}", case["value"]);
+        assert_eq!(
+            canonical(&serde_json::to_value(flatten_issues(&ordered)).unwrap()),
+            canonical(&case["flattened"])
+        );
+    }
+    for case in expected["translations"].as_array().unwrap() {
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(datafile.clone())),
+            log_level: Some(featurevisor::LogLevel::Fatal),
+            ..Default::default()
+        });
+        let schemas = Schemas::with_options(
+            &f,
+            featurevisor_schemas::SchemasOptions::new().translate(|issue, _| {
+                (issue.code != "required").then(|| format!("{}|{}", issue.code, issue.message))
+            }),
+        );
+        let messages: Vec<String> = schemas
+            .validate(case["schema"].as_str().unwrap(), &case["value"], None)
+            .issues
+            .iter()
+            .map(|issue| issue.message.clone())
+            .collect();
+        let wanted: Vec<String> = serde_json::from_value(case["messages"].clone()).unwrap();
+        assert_eq!(messages, wanted, "{}", case["value"]);
+    }
+}
+
+#[test]
+fn a_built_datafile_judges_far_rows_and_datafile_updates_as_javascript_does() {
+    let (datafile, expected) = built();
+    for case in expected["farIndexes"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &json!({}));
+        let view = schemas
+            .get(case["schema"].as_str().unwrap())
+            .with_input(&case["input"], None);
+        let started = std::time::Instant::now();
+        let issues = view
+            .field(case["field"].as_str().unwrap())
+            .validate(&case["value"], None)
+            .issues;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let mut actual: Vec<String> = issues.iter().map(|issue| portable(issue, true)).collect();
+        let mut wanted: Vec<String> = case["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(canonical)
+            .collect();
+        actual.sort();
+        wanted.sort();
+        assert_eq!(actual, wanted, "{} {}", case["field"], case["value"]);
+    }
+    let f = create_featurevisor(FeaturevisorOptions {
+        log_level: Some(featurevisor::LogLevel::Fatal),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    let handle = schemas.get("named");
+    for case in expected["updates"].as_array().unwrap() {
+        f.set_datafile(DatafileInput::Json(case["datafile"].to_string()), true);
+        let mut actual: Vec<String> = handle
+            .validate(&case["value"], None)
+            .issues
+            .iter()
+            .map(|issue| portable(issue, true))
+            .collect();
+        let mut wanted: Vec<String> = case["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(canonical)
+            .collect();
+        actual.sort();
+        wanted.sort();
+        assert_eq!(actual, wanted, "{}", case["datafile"]);
+    }
+}
+
+#[test]
+fn the_constants_name_every_code_and_kind_the_fixture_lists() {
+    use featurevisor_schemas::{IssueCode, RenderAs};
+    let (_, expected) = built();
+    let list = |value: &Value| -> Vec<String> {
+        let mut found: Vec<String> = serde_json::from_value(value.clone()).unwrap();
+        found.sort();
+        found
+    };
+    let mut codes: Vec<String> = IssueCode::ALL.iter().map(|code| code.to_string()).collect();
+    codes.sort();
+    assert_eq!(codes, list(&expected["codes"]["issues"]));
+    let mut kinds: Vec<String> = RenderAs::ALL.iter().map(|kind| kind.to_string()).collect();
+    kinds.sort();
+    assert_eq!(kinds, list(&expected["codes"]["renderAs"]));
 }

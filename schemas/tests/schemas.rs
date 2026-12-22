@@ -451,8 +451,8 @@ fn reports_a_missing_schema_or_field_as_an_issue_once() {
         schemas.keys(),
         ["braces", "broken", "dots", "hexless", "signUp", "spaced"]
     );
-    assert!(schemas.contains("signUp"));
-    assert!(!schemas.contains("nothing"));
+    assert!(schemas.has("signUp"));
+    assert!(!schemas.has("nothing"));
 }
 
 #[test]
@@ -781,7 +781,7 @@ fn asking_for_a_key_the_datafile_lacks_keeps_no_handle() {
     let (f, _) = full_diagnostics(SCHEMAS);
     let schemas = Schemas::new(&f);
     schemas.get("absent");
-    assert!(!schemas.contains("absent"));
+    assert!(!schemas.has("absent"));
     assert_eq!(format!("{:?}", schemas), format!("{:?}", Schemas::new(&f)));
 }
 
@@ -978,4 +978,65 @@ fn a_row_index_far_past_the_list_costs_nothing() {
     assert!(!field.is_valid(&json!("a"), None));
     let _ = (field.constraints(), field.payload(), view.progress());
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn takes_a_forms_messages_nested_or_written_out() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"order":{"type":"object","properties":{"address":{"type":"object","properties":{"city":{"type":"string","minLength":3}}},"items":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","minLength":3}}}}}}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    let value = json!({ "address": { "city": "a" }, "items": [{ "name": "b" }] });
+    let flat = schemas.get_with(
+        "order",
+        HandleOptions::new()
+            .message("address.city", "minLength", "City")
+            .message("items[].name", "minLength", "Name"),
+    );
+    let nested = schemas.get_with(
+        "order",
+        HandleOptions::new().messages(&json!({
+            "address": { "city": { "minLength": "City" } },
+            "items": { "[]": { "name": { "minLength": "Name" } } }
+        })),
+    );
+    let words = |handle: &featurevisor_schemas::SchemaHandle| -> Vec<String> {
+        handle
+            .validate(&value, None)
+            .issues
+            .iter()
+            .map(|issue| issue.message.clone())
+            .collect()
+    };
+    assert_eq!(words(&flat), vec!["City".to_string(), "Name".to_string()]);
+    assert_eq!(words(&nested), words(&flat));
+}
+
+#[test]
+fn lists_keys_by_code_point_and_reads_a_raw_form_body() {
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(datafile(
+            "1",
+            r#"{"b":{"type":"string"},"B":{"type":"string"},"a":{"type":"object","properties":{"n":{"type":"integer"},"s":{"type":"string"}}},"é":{"type":"string"}}"#,
+        )),
+        log_level: Some(LogLevel::Fatal),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    assert_eq!(schemas.keys(), vec!["B", "a", "b", "é"]);
+    assert_eq!(
+        schemas
+            .get("a")
+            .from_form_body("n=1%2B2&s=a+b%20c&&s=%FF%zz&n=7"),
+        json!({ "n": 7, "s": "\u{fffd}%zz" })
+    );
+    assert_eq!(
+        schemas.get("a").from_form_body("s=a+b%20c"),
+        json!({ "s": "a b c" })
+    );
 }

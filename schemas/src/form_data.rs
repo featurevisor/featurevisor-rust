@@ -373,3 +373,42 @@ pub(crate) fn read_form_data(node: &Value, entries: &[(String, String)], store: 
     }
     settle(Some(node), result, store, &[], false)
 }
+
+/// The names and texts of a raw `application/x-www-form-urlencoded` body, in the order posted, as
+/// `URLSearchParams` reads it: a plus is a space, a bad escape stays as written, bytes that are not
+/// UTF-8 read as U+FFFD, and an empty pair names no field.
+pub(crate) fn parse_body(body: &str) -> Vec<(String, String)> {
+    fn decode(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'+' => out.push(b' '),
+                b'%' => {
+                    let pair = bytes.get(at + 1..at + 3).and_then(|pair| {
+                        let high = (pair[0] as char).to_digit(16)?;
+                        let low = (pair[1] as char).to_digit(16)?;
+                        Some((high * 16 + low) as u8)
+                    });
+                    if let Some(byte) = pair {
+                        out.push(byte);
+                        at += 3;
+                        continue;
+                    }
+                    out.push(b'%');
+                }
+                byte => out.push(byte),
+            }
+            at += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    body.split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((name, text)) => (decode(name), decode(text)),
+            None => (decode(pair), String::new()),
+        })
+        .collect()
+}
