@@ -47,13 +47,15 @@ The Featurevisor Rust SDK evaluates flags, variations and variables in Rust appl
   - [Leave out what does not apply](#leave-out-what-does-not-apply)
   - [Show what is left](#show-what-is-left)
   - [Validate again at the right time](#validate-again-at-the-right-time)
-  - [Read form data](#read-form-data)
   - [Choose the messages](#choose-the-messages)
   - [Check in code](#check-in-code)
   - [Options from your application](#options-from-your-application)
+  - [Read form data](#read-form-data)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
+  - [Values in other shapes](#values-in-other-shapes)
   - [Patterns](#patterns)
+  - [When validation fails closed](#when-validation-fails-closed)
 - [Close](#close)
 - [OpenFeature](#openfeature)
 - [CLI usage](#cli-usage)
@@ -683,11 +685,13 @@ Feature and variable leaves reach modules as dependencies, whose `dependency_of`
 
 Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
 
-Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+Schemas are experimental, so their API may change in a minor release, as in JavaScript. [What stays the same](https://featurevisor.com/docs/schemas/#what-stays-the-same) lists what only a major release changes.
+
+The examples validate `signUp` as [Test the rules](https://featurevisor.com/docs/schemas/mutations/#test-the-rules) shows it whole. It words a few issues itself and gives no field a title. Where an example reads annotations or choices, it adds those of [Schema annotations](https://featurevisor.com/docs/schemas/annotations/), and says so. The conveniences `result.flatten()`, `Issue::field()`, `Constraints::attributes()`, `SchemaOption::title()` and the `read` of a check are this SDK's own, which JavaScript lacks.
 
 ### Create a schemas instance
 
-They are a separate crate, released with the same version as the SDK:
+The schemas package is a separate crate, released with the same version as the SDK:
 
 ```toml
 [dependencies]
@@ -703,15 +707,17 @@ use featurevisor_schemas::Schemas;
 let s = Schemas::new(&f);
 ```
 
-It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. `Schemas` and its handles are cheap to clone, safe to share between threads, and close when the last of them is dropped, or with `close()`.
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Validate once `f` has its datafile, as you would evaluate flags. Compiled schemas are kept until a datafile changes them, and nothing is built from text. `Schemas` and its handles are cheap to clone, safe to share between threads, and close when the last of them is dropped, or with `close()`.
 
 ### Validate a value
 
 ```rust
 let value = serde_json::json!({
     "email": "user-1@example.com",
+    "confirmEmail": "user-1@example.com",
     "displayName": "A",
     "country": "nl",
+    "accountType": "personal",
 });
 
 let result = s.validate("signUp", &value, None);
@@ -725,47 +731,57 @@ if !result.is_valid() {
 - The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `result.value(&value)` is the value as they read it, without what the schema [leaves out](https://featurevisor.com/docs/schemas/#send-what-was-checked) and with text trimmed. With nothing to leave out or trim, it is the one you gave, which is not copied and never changes. A value the rules change comes back as the maps and lists the package works with.
 - `s.is_valid(key, &value, context)` returns a boolean.
 - `s.parse::<T>(key, &value, context)` validates and then deserializes that same `value` into your own type, or returns `ParseError::Invalid` with the issues.
-- `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
+- `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/mutations/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `EvaluateOptions::entry()` naming the schema, and context the module adds reaches every condition, as it does for flags. `after_evaluation` and `observe_evaluation` see it too, with reason `valid`, `invalid` or `schema_not_found`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`. Checks in code run after the evaluation.
-- `s.keys()` lists the schemas the datafile has, and `s.contains(key)` says whether it has one.
+- `s.keys()` lists the schemas the datafile has, in name order by code point, and `s.has(key)` says whether it has one.
 
-A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `Warn`, once per key.
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `Warn`, once per key until the next datafile. A target that forgot to deliver a schema is noticed rather than letting everything through.
 
 ### Read the issues
 
-Every issue has a `message`, a `path` of object keys and array indices, the `code` of the rule that failed, its `params`, and the `schema` validated. It serializes to JSON for an error response.
+Every issue has a `message`, a `path` of object keys and array indices, the `code` of the rule that failed, its `params` and the `schema` validated. It serializes to JSON for an error response:
 
-Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
+```json
+{
+  "message": "Use at least 2 characters",
+  "path": ["displayName"],
+  "code": "minLength",
+  "params": { "minLength": 2, "length": 1 },
+  "schema": "signUp"
+}
+```
 
-| Code                                   | Raised when                                                                                |
-| -------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `type`                                 | The value has another type                                                                 |
-| `const`, `enum`                        | The value is not one allowed                                                               |
-| `minimum`, `maximum`                   | A number is out of range                                                                   |
-| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                         |
-| `multipleOf`                           | A number is not a whole multiple                                                           |
-| `minLength`, `maxLength`               | A string is too short or too long                                                          |
-| `pattern`, `format`                    | A string has the wrong shape                                                               |
-| `minItems`, `maxItems`                 | An array has too few or too many items                                                     |
-| `uniqueItems`                          | An array repeats an item                                                                   |
-| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                                        |
-| `oneOf`                                | No branch matches, or more than one does                                                   |
-| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                      |
-| `refineError`                          | A check in code fails with an error, a limit has no value, or the schema cannot be applied |
-| `schemaNotFound`                       | The datafile has no such schema or field                                                   |
+Validation reports every issue it finds, so a form can mark every field at once. This message is the schema's own, from its [messages](https://featurevisor.com/docs/schemas/#word-the-issues). An issue the schema does not word has a default message in English, such as `Value at "displayName" must be at most 40 characters long (got 41).`, or `Display name must be at most 40 characters long.` where the field has a title. An issue about a field with a [title](https://featurevisor.com/docs/schemas/annotations/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/mutations/) set names it in `mutation`.
 
-A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about. `required` carries `dependentOn` in its params when another key [brings it](https://featurevisor.com/docs/schemas/#require-keys-together).
+| Code                                   | Raised when                                                                                | Params                                                                                                      |
+| -------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `type`                                 | The value has another type                                                                 | `type`, `received`                                                                                          |
+| `const`, `enum`                        | The value is not one allowed                                                               | `const`, or `options` and `titles`, or `optionSource`                                                       |
+| `minimum`, `maximum`                   | A number is out of range                                                                   | The limit and `value`                                                                                       |
+| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                         | The limit and `value`                                                                                       |
+| `multipleOf`                           | An integer is not a whole multiple                                                         | `multipleOf` and `value`                                                                                    |
+| `minLength`, `maxLength`               | A string is too short or too long                                                          | The limit and `length`                                                                                      |
+| `pattern`, `format`                    | A string has the wrong shape                                                               | `pattern` or `format`                                                                                       |
+| `minItems`, `maxItems`                 | An array has too few or too many items                                                     | The limit and `count`                                                                                       |
+| `uniqueItems`                          | An array repeats an item                                                                   | `index` of the first repeat                                                                                 |
+| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                                        | `key`, and `dependentOn`, the key that [brings it](https://featurevisor.com/docs/schemas/#require-keys-together) |
+| `oneOf`                                | No branch matches, or more than one does                                                   | `matches`                                                                                                   |
+| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                      | `refine`, the entry's key, and the entry's own `params`                                                     |
+| `refineError`                          | A check in code fails with an error, a limit has no value, or the schema cannot be applied | `refine`, for a check in code                                                                               |
+| `schemaNotFound`                       | The datafile has no such schema or field                                                   | `schema`, and `field`                                                                                       |
+
+A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about.
 
 `result.flatten()` groups the messages by field, in the shape of Zod's `flattenError`:
 
 ```rust
 if !result.is_valid() {
-    // { "formErrors": [], "fieldErrors": { "displayName": ["..."] } }
+    // { "formErrors": [], "fieldErrors": { "displayName": ["Use at least 2 characters"] } }
     return (StatusCode::UNPROCESSABLE_ENTITY, Json(result.flatten()));
 }
 ```
 
-Issues, flattened issues, constraints, options and progress serialise to JSON as JavaScript's do: an issue is `{ "message", "path", "code", "params", "schema", "mutation"? }` with `mutation` left out when no mutation set the rule, and constraints use `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, leaving out what is unset.
+Issues, flattened issues, constraints, options and progress serialize to JSON as JavaScript's do: an issue is `{ "message", "path", "code", "params", "schema", "mutation"? }` with `mutation` left out when no mutation set the rule, and constraints use `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, leaving out what is unset.
 
 Your own issues, such as `That email is registered` from a unique index, go through the same functions. `Issue::new(path, code, message)` builds one with an empty schema and params, and `flatten_issues` groups any list of them:
 
@@ -777,7 +793,7 @@ issues.push(Issue::new(["email"], "taken", "That email is registered"));
 let body = flatten_issues(&order_issues(&issues, &s.get("signUp")));
 ```
 
-Codes and render kinds have constants, `IssueCode::REQUIRED` and `RenderAs::SELECT`, so a typo fails to compile. They are `&'static str`, so `issue.code == IssueCode::REQUIRED` compares as text, and a code of your own works as before.
+Codes and render kinds have constants, `IssueCode::REQUIRED` and `RenderAs::SELECT`, with `IssueCode::ALL` and `RenderAs::ALL` listing them, so a typo fails to compile. They are `&'static str`, so `issue.code == IssueCode::REQUIRED` compares as text, and a code of your own works as before.
 
 Validation promises no order. `order_issues` sorts issues as people read the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one:
 
@@ -795,7 +811,7 @@ let ordered = order_issues(&result.issues, &s.get("signUp").with_input(&value, N
 let sign_up = s.get("signUp");
 ```
 
-A handle is one schema as an object your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. It is stable, and reads the current datafile whenever it is used, so keep one for the life of the service.
+A handle is one schema as an object your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. It is stable, and reads the current datafile whenever it is used, so keep one for the life of the application. A handle per call works too, and costs a lookup.
 
 | Member                                          | What it is                                                                                                                 |
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -808,7 +824,7 @@ A handle is one schema as an object your code holds: it validates, and describes
 | `annotations()`                                 | Its [annotations](#read-annotations)                                                                                       |
 | `with_input(&input, context)`                   | The same handle with an [input](#follow-the-values-typed-so-far)                                                           |
 | `starting_values(saved, context)`               | The values [a form starts with](#start-a-form)                                                                             |
-| `from_form_data(data)`                          | A value read from [form data](#read-form-data)                                                                             |
+| `from_form_data(data)`, `from_form_body(body)`  | A value read from [form data](#read-form-data)                                                                             |
 | `excluded()`                                    | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                     |
 | `payload()`                                     | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                           |
 | `progress()`                                    | The fields required now, and those [without a value](#show-what-is-left)                                                   |
@@ -820,6 +836,8 @@ A handle is one schema as an object your code holds: it validates, and describes
 
 `field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
 
+A field's handle reads a blank value as a missing field, so `sign_up.field("taxId").validate(&Value::Null, None)` passes and `sign_up.field("displayName").validate(&Value::Null, None)` reports `required`, since `signUp` requires a display name. Before the datafile has arrived, or when its target does not deliver the schema, `hash()` is `None`, so a form can wait for it.
+
 ### Read constraints and choices
 
 `constraints()` are named after HTML attributes:
@@ -828,6 +846,8 @@ A handle is one schema as an object your code holds: it validates, and describes
 let constraints = sign_up.field("displayName").constraints();
 // required: true, min_length: Some(2), max_length: Some(40)
 
+sign_up.field_constraints()["password"].min_length; // Some(8)
+
 constraints.attributes();
 // [("required", ""), ("minlength", "2"), ("maxlength", "40")], for a template
 ```
@@ -835,12 +855,12 @@ constraints.attributes();
 - `required`, when the key is required, so an input left empty fails
 - `min_length` and `max_length`, from the same rules on a string
 - `min` and `max`, from a number's limits, so an `integer` with `exclusiveMinimum: 0` has `min: 1`
-- `step`, an `f64` like `min` and `max`, for an `integer`: its `multipleOf`, such as `0.5`, or 1. A `number` has none
+- `step`, an `f64` like `min` and `max`, for an `integer`: its `multipleOf`, or 1. A `number` has none
 - `multiple`, for an array, such as a multiple select
 
 An input left empty fails only some fields. A nullable field reads it as `null`, an unchecked box as `false` and a list with nothing chosen as `[]`, so those leave `required` out. `pattern` is left out too, since browsers compile patterns their own way, and validation still checks it.
 
-`options()` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(value)` finds one, for showing a value saved earlier:
+`options()` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/annotations/#label-the-choices) say, and `option(value)` finds one, for showing a value saved earlier:
 
 ```rust
 let country = sign_up.field("country");
@@ -850,20 +870,34 @@ country.option(&"nl".into()).and_then(|o| o.title().map(String::from)); // Some(
 country.option(&"fr".into());                               // None
 ```
 
-A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `render_as()` answers the switch every generic form writes, from the field's rules alone: `text`, `date`, `date-time`, `version`, `number`, `boolean`, `select`, `multiselect`, `object` or `list`. Your own annotation, such as `input: select`, still wins over it.
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `render_as()` answers the switch every generic form writes, from the field's rules alone:
+
+| `render_as()`                        | From                                              |
+| ------------------------------------ | ------------------------------------------------- |
+| `RenderAs::TEXT`                     | `type: string`, or a nullable one                 |
+| `RenderAs::DATE`, `RenderAs::DATE_TIME` | A string with that `format`                    |
+| `RenderAs::VERSION`                  | A string with `format: semver`                    |
+| `RenderAs::NUMBER`                   | `type: integer` or `type: number`                 |
+| `RenderAs::BOOLEAN`                  | `type: boolean`, or `const: true`                 |
+| `RenderAs::SELECT`                   | Any other `enum`, `const` or `oneOf` of constants |
+| `RenderAs::MULTISELECT`              | An array whose items are choices                  |
+| `RenderAs::OBJECT`, `RenderAs::LIST` | An object, or any other array                     |
+
+Any other `oneOf` has no `render_as()`, and the handle answers `None`. Your own annotation, such as `input: select`, still wins over it.
 
 ### Read annotations
 
 A handle's `annotations()` are its node's own, and `fields()` gives an object's fields in its `order`:
 
 ```rust
+// With the annotations of Schema annotations:
 sign_up.annotations().get("title"); // Some("Create your account")
 
 sign_up.fields().iter().map(|field| field.path()).collect::<Vec<_>>();
-// ["displayName", "email", "country"]
+// ["displayName", "email", "country", "accountType", "address", ...]
 ```
 
-`default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+`default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/annotations/#start-a-field-with-a-value). The fields `order` lists come first, and the rest follow in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Schema annotations](https://featurevisor.com/docs/schemas/annotations/) writes them.
 
 ### Start a form
 
@@ -888,7 +922,7 @@ It checks nothing and changes nothing you give it. Before the datafile has arriv
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, with the mutations that always apply. `with_input(&input, context)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+A handle's constraints and choices describe the schema's own rules, with the mutations that always apply. `with_input(&input, context)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied, so a tax ID shows as required once a business account is chosen:
 
 ```rust
 let values = serde_json::json!({
@@ -910,7 +944,7 @@ A field the schema [excludes](https://featurevisor.com/docs/schemas/#leave-out-w
 let view = sign_up.with_input(
     &serde_json::json!({
         "email": "user-1@example.com",
-        "displayName": " Ada ",
+        "displayName": "Ada",
         "accountType": "personal",
         "taxId": "NL123456789B01",
     }),
@@ -931,10 +965,12 @@ To send or store a value, use `result.value(&value)` of what `validate` returns,
 `progress()` lists every field required now, and those of them without a value, for "2 of 6 filled" or a list of what is missing. It follows the values, inside the objects and rows they hold, and validates nothing:
 
 ```rust
-let progress = sign_up.with_input(&serde_json::json!({ "accountType": "business" }), None).progress();
+let progress = sign_up
+    .with_input(&serde_json::json!({ "accountType": "business", "displayName": "Ada" }), None)
+    .progress();
 
-progress.required; // ["accountType", "displayName", "taxId"]
-progress.missing;  // ["displayName", "taxId"]
+progress.required; // ["email", "confirmEmail", "displayName", "country", "accountType", "taxId"]
+progress.missing;  // ["email", "confirmEmail", "country", "taxId"]
 ```
 
 Fields come in the order the rules list them, then those other keys bring, and then those the fields hold, by name and rows by index.
@@ -945,6 +981,7 @@ One field's change can make another wrong. `dependents` gives the fields whose r
 
 ```rust
 sign_up.dependents("accountType"); // ["taxId"]
+sign_up.dependents("email"); // ["confirmEmail", "displayName"]
 sign_up.dependents("invites.2.admin"); // ["invites.2.name"]
 ```
 
@@ -958,31 +995,6 @@ f.set_context(context! { "depositLimit" => 500 }, false);
 order.version() != before; // true
 ```
 
-### Read form data
-
-A form posted to a server arrives as names and texts, both text. Validation never coerces, so read them by the schema's types first. `from_form_data` takes anything that iterates `(name, text)` pairs, in the order a browser posted them, such as what a form decoder gives:
-
-```rust
-let value = sign_up.from_form_data(posted); // Vec<(String, String)>
-let result = sign_up.validate(&value, None);
-```
-
-| Form data                                      | Value                                    |
-| ---------------------------------------------- | ---------------------------------------- |
-| Names such as `address.city` or `items.0.name` | Nested objects and arrays                |
-| A name given several times, or `tags[]`        | An array, for an array field             |
-| An empty string                                | Missing, or `null` for a nullable field  |
-| An `integer` or `number` field                 | The number its text spells, or the text  |
-| A number too large to hold, such as an ID      | The text, which the field's type refuses |
-| `on` or `true` in a `boolean` field            | `true`                                   |
-| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing     |
-| A name the schema does not describe            | Left out, such as a submit button's      |
-| A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
-| A row of objects with every input empty        | `{}`, so later rows keep their indices   |
-| An index not below the number of entries       | Left out                                 |
-
-Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds, so one field cannot build a list of thousands.
-
 ### Choose the messages
 
 `SchemasOptions` words every schema's issues, per code, as a template or a function with `Message::function`:
@@ -993,14 +1005,16 @@ use featurevisor_schemas::SchemasOptions;
 let s = Schemas::with_options(&f, SchemasOptions::new().message("required", "This field is required"));
 ```
 
-`SchemasOptions` and `HandleOptions` are built with `new()` and their methods, since they may gain fields. `HandleOptions::new().message("password", "minLength", "...")` with `s.get_with` words one form, by field and code. For each issue, the first of these that words it wins:
+`SchemasOptions` and `HandleOptions` are built with `new()` and their methods, since they may gain fields. `HandleOptions::new().message("password", "minLength", "...")` with `s.get_with` words one form, by field and code. A form's messages can be written the way a schema's [messages](https://featurevisor.com/docs/schemas/#word-the-issues) are too, with `HandleOptions::new().messages(&json)`: a key that holds a map is a field's path, as `field` reads one, and a key that holds text is an issue code. So `message("address.city", "required", "Which city?")` words the same field as `messages(&json!({ "address": { "city": { "required": "Which city?" } } }))`, and an item is `[]` at any index. For each issue, the first of these that words it wins:
 
 1. A check in code's own message, then the form's.
 2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
 3. The application's, from `SchemasOptions`.
 4. The default, in English.
 
-`translate` on `SchemasOptions` gets each issue, with the message chosen, and returns what the issue says, or `None` to keep it. With translations, schemas and messages hold keys, such as `errors.required`, and `translate` turns each into text.
+`translate` on `SchemasOptions` gets each issue, with the message chosen and the context, and returns what the issue says, or `None` to keep it.
+
+With translations, a project writes every message as text or every one as a key, such as `errors.required`, and `translate` turns each key into text. A key reaches `translate` as written, since the package fills a message's `{placeholders}` and changes nothing else, and `translate` is the last step, so it hands a key on unchanged. Titles and choices' titles can be keys too, which your components translate as they render them. An issue's `params["title"]` and `params["titles"]` hold them as written, so translate those keys before a message names them.
 
 ### Check in code
 
@@ -1055,6 +1069,32 @@ let suggestions = city.search("am", None)?;
 - `lookup` returns what the source says about a value, `Some` with its fields when found, or `None` when there is none. A handle's `lookup(&value, None)` returns the schema's own choice first, then the source's.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
 
+### Read form data
+
+A form posted to a server arrives as names and texts, both text. Validation never coerces, so read them by the schema's types first. `from_form_data` takes anything that iterates `(name, text)` pairs, in the order a browser posted them, such as what a form decoder gives, and `from_form_body` takes the raw `application/x-www-form-urlencoded` body as text. It reads it as `URLSearchParams` does: a plus is a space, a bad escape stays as written, bytes that are not UTF-8 read as U+FFFD, and an empty pair names no field:
+
+```rust
+let value = sign_up.from_form_data(posted); // Vec<(String, String)>
+let value = sign_up.from_form_body("displayName=Ada&country=nl");
+let result = sign_up.validate(&value, None);
+```
+
+| Form data                                      | Value                                    |
+| ---------------------------------------------- | ---------------------------------------- |
+| Names such as `address.city` or `items.0.name` | Nested objects and arrays                |
+| A name given several times, or `tags[]`        | An array, for an array field             |
+| An empty string                                | Missing, or `null` for a nullable field  |
+| An `integer` or `number` field                 | The number its text spells, or the text  |
+| A number too large to hold, such as an ID      | The text, which the field's type refuses |
+| `on` or `true` in a `boolean` field            | `true`                                   |
+| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing     |
+| A name the schema does not describe            | Left out, such as a submit button's      |
+| A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
+| A row of objects with every input empty        | `{}`, so later rows keep their indices   |
+| An index not below the number of entries       | Left out                                 |
+
+Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds, so one field cannot build a list of thousands.
+
 ### Validate on the server
 
 `parse` validates a request and deserializes it into your own type, with the issues when it fails:
@@ -1077,7 +1117,14 @@ async fn sign_up(Json(body): Json<serde_json::Value>) -> Response {
 }
 ```
 
-A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree.
+A schema whose conditions read who is asking, such as `longerNames` reading `plan`, needs the request's context: pass it as the third argument of `parse`, built from the request. A router that has none validates without it, so validate in the handler.
+
+```rust
+let context = context! { "plan" => plan_of(&request) };
+let value = s.parse::<SignUp>("signUp", &body, Some(&context))?;
+```
+
+A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree. JavaScript also has `formAction`, which answers a form posted to a server action, and generated types per schema. Neither has a counterpart in this SDK.
 
 ### Listen for changes
 
@@ -1089,19 +1136,35 @@ let stop = s.get("signUp").field("country").subscribe(|| render_choices());
 
 A datafile whose schema is unchanged calls nothing. `s.close()` stops every listener the instance started and removes its module from the Featurevisor instance.
 
+### Values in other shapes
+
+A value is a `serde_json::Value`, so what is not JSON becomes JSON before it gets here. A struct or a record goes through `serde_json::to_value`, a decimal as whatever its `Serialize` writes, and a symbol or any other key as the text serde writes for it. Two keys that serialize to the same text are the caller's to keep apart, since `serde_json` keeps the later one. An integer too large for a double is read as the double it is, so two that a double cannot tell apart are the same and one beyond what a double holds fails `type`.
+
+A key `required` lists is required whether or not the object has `properties`, so an object with `additionalProperties` only reports each missing key as `required`, and an unknown `type` fails every value with a `type` issue. Rust has no "no value" for a field's handle, since `validate` takes a JSON value and `null` is one.
+
 ### Patterns
 
 Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, or that the `regex` crate cannot compile, such as one with lookbehind, fails every value with one `schema_pattern_unsupported` diagnostic. Patterns that use Unicode property escapes, such as `\p{L}`, fail closed in the same way, since lint keeps them out of the schemas a target delivers and the `regex` crate reads them by its own tables. A pattern never takes more than linear time.
 
-#### Schemas that cannot be applied
+### When validation fails closed
 
-A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a check that returns an error or panics, with `schema_check_error`. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed with `refineError` and one `schema_reference_depth` diagnostic. Each of these diagnostics is reported once per datafile set.
+A schema that cannot be applied fails the value instead of letting it through, with the issue [Read the issues](#read-the-issues) lists for it, and reports through the same [diagnostics](#diagnostics), so it shows up where flags' errors do:
 
-#### Values and keys
+| Code                         | Reported when                                                                                                                                              |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_not_found`           | A key the datafile does not have is validated, at `warn`                                                                                                   |
+| `schema_pattern_unsupported` | A pattern does not compile                                                                                                                                 |
+| `schema_mutation_error`      | A mutation cannot be applied, with the error in `originalError`                                                                                            |
+| `schema_reference_depth`     | A value nests a schema's references to itself more than 128 deep                                                                                           |
+| `schema_check_error`         | A [check in code](#check-in-code) or a lookup fails, with its error                                                                                        |
+| `schema_read_missing`        | A [limit read from elsewhere](https://featurevisor.com/docs/schemas/mutations/#read-limits-from-elsewhere) has no value, and no `ifMissing`                |
+| `schema_read_invalid`        | A limit reads a value it cannot use, such as text for a `maximum`                                                                                          |
+| `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know                                                                              |
+| `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                           |
 
-A value is a `serde_json::Value`, so what is not JSON becomes JSON before it gets here. A struct or a record goes through `serde_json::to_value`, a decimal as whatever its `Serialize` writes, and a symbol or any other key as the text serde writes for it. Two keys that serialize to the same text are the caller's to keep apart, since `serde_json` keeps the later one. An integer too large for a double is read as the double it is, so two that a double cannot tell apart are the same and one beyond what a double holds fails `type`.
+Each but the last fails the value closed. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit.
 
-A key `required` lists is required whether or not the object has `properties`, so an object with `additionalProperties` only reports each missing key as `required`, and an unknown `type` fails every value with a `type` issue. Rust has no "no value" for a field's handle, since `validate` takes a JSON value and `null` is one. A field's handle reads a blank one as absent when its schema says `blank: absent`, as a form's handle does.
+What a request can make validation do is bounded. A form name has at most 256 steps, and a row is placed at most 1,024 past the end of its list, where a field further out is judged alone. References nest at most 128 deep, so a tree whose nodes each reference the tree's schema can be 128 levels deep, and the 129th fails closed. A handle keeps at most 1,024 field handles, and a schema reports at most 1,024 missing keys, then starts again.
 
 ## Close
 
