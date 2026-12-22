@@ -80,13 +80,41 @@ impl FlattenedIssues {
 pub struct ValidationResult {
     /// The issues found, in the order the rules and checks reported them.
     pub issues: Vec<Issue>,
-    /// The value as the rules read it, without what is excluded or blank and with text trimmed
-    /// where they say so, when it has no issues. It is the value given where the rules change
-    /// nothing. None when the value has issues, or for a field that is not there.
-    pub value: Option<serde_json::Value>,
+    read: Read,
+}
+
+/// What judging a value made of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Read {
+    /// The value as it was given, which the rules changed nothing in.
+    #[default]
+    Given,
+    /// The value as the rules read it, which is not the one given.
+    Changed(serde_json::Value),
+    /// A field that is not there.
+    Absent,
 }
 
 impl ValidationResult {
+    pub(crate) fn new(issues: Vec<Issue>, read: Read) -> Self {
+        Self { issues, read }
+    }
+
+    /// The value as the rules read it, when it has no issues: without what is excluded or blank,
+    /// with text trimmed where they say so, and as the variant it says it is. Give it the value
+    /// that was validated, which it answers with, never copied, where the rules change nothing.
+    /// None when the value has issues, or for a field that is not there.
+    pub fn value<'a>(&'a self, given: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+        if !self.is_valid() {
+            return None;
+        }
+        match &self.read {
+            Read::Given => Some(given),
+            Read::Changed(read) => Some(read),
+            Read::Absent => None,
+        }
+    }
+
     /// Whether the value passed.
     pub fn is_valid(&self) -> bool {
         self.issues.is_empty()
@@ -95,18 +123,6 @@ impl ValidationResult {
     /// The issues by field, for showing them next to inputs or in an error response.
     pub fn flatten(&self) -> FlattenedIssues {
         FlattenedIssues::of(&self.issues)
-    }
-
-    /// Ok when the value passed, or the issues as a [`ValidationError`].
-    pub(crate) fn into_result(self, schema: &str) -> Result<(), ValidationError> {
-        if self.is_valid() {
-            Ok(())
-        } else {
-            Err(ValidationError {
-                schema: schema.to_string(),
-                issues: self.issues,
-            })
-        }
     }
 }
 

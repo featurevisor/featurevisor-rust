@@ -43,8 +43,8 @@ impl FeaturevisorModule for SchemasModule {
     }
 }
 
-/// A datafile revision's facts about schemas, by what they are and the schema's key.
-type Facts = (String, HashMap<(&'static str, String), bool>);
+/// A datafile's facts about schemas, by what they are and the schema's key, and which datafile it was.
+type Facts = (u64, HashMap<&'static str, HashMap<String, bool>>);
 
 struct Compiled {
     entry: Arc<Value>,
@@ -60,8 +60,9 @@ pub(crate) struct Store {
     compiled: Mutex<HashMap<String, Compiled>>,
     /// What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
     facts: Mutex<Facts>,
-    /// Reads every value as it is written from now on, for lint.
-    as_written: AtomicBool,
+    /// How many datafiles the instance has taken, which the facts about schemas are kept for.
+    generation: Arc<AtomicU64>,
+    datafile_watch: Mutex<Option<Unsubscribe>>,
     /// What was reported for the datafile of a revision, dropped for a new one.
     reported: Mutex<(String, HashSet<String>)>,
     /// How often the instance's context or sticky values changed, counted from the first view on.
@@ -90,13 +91,22 @@ impl Store {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()?;
+        let generation = Arc::new(AtomicU64::new(1));
+        let counted = Arc::clone(&generation);
+        let datafile_watch = f.on(
+            EventName::DatafileSet,
+            Arc::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
         Some(Self {
             f: f.clone(),
             api,
             remove: Mutex::new(Some(remove)),
             compiled: Mutex::new(HashMap::new()),
-            facts: Mutex::new((String::new(), HashMap::new())),
-            as_written: AtomicBool::new(false),
+            facts: Mutex::new((0, HashMap::new())),
+            generation,
+            datafile_watch: Mutex::new(Some(datafile_watch)),
             reported: Mutex::new((String::new(), HashSet::new())),
             context_changes: Arc::new(AtomicU64::new(0)),
             watching: Mutex::new(Vec::new()),
@@ -113,6 +123,14 @@ impl Store {
             .drain(..)
             .collect();
         for stop in watching {
+            stop();
+        }
+        if let Some(stop) = self
+            .datafile_watch
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
             stop();
         }
         if let Some(remove) = self
@@ -176,8 +194,7 @@ impl Store {
 
     /// Whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
     pub(crate) fn reads_input(&self, key: &str) -> bool {
-        !self.as_written.load(Ordering::Relaxed)
-            && self.fact("input", key, |entry| views::reads_input(entry, self))
+        self.fact("input", key, |entry| views::reads_input(entry, self))
     }
 
     /// Whether a schema has mutations that always apply, which a handle outside a view describes it with.
@@ -308,22 +325,25 @@ impl Store {
         key: &str,
         work: impl FnOnce(&Value) -> bool,
     ) -> bool {
-        let revision = self.api.get_revision();
+        let generation = self.generation.load(Ordering::SeqCst);
         {
             let mut facts = self.facts.lock().unwrap_or_else(|error| error.into_inner());
-            if facts.0 != revision {
-                *facts = (revision, HashMap::new());
+            if facts.0 != generation {
+                *facts = (generation, HashMap::new());
             }
-            if let Some(found) = facts.1.get(&(name, key.to_string())) {
+            if let Some(found) = facts.1.get(name).and_then(|by_key| by_key.get(key)) {
                 return *found;
             }
         }
         let found = self.entry(key).is_some_and(|entry| work(&entry));
-        self.facts
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .1
-            .insert((name, key.to_string()), found);
+        let mut facts = self.facts.lock().unwrap_or_else(|error| error.into_inner());
+        if facts.0 == generation {
+            facts
+                .1
+                .entry(name)
+                .or_default()
+                .insert(key.to_string(), found);
+        }
         found
     }
 

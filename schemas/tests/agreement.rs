@@ -123,7 +123,10 @@ fn check(case: &Value) -> Result<(), String> {
             ));
         }
         if result.issues.is_empty() {
-            let found = result.value.clone().unwrap_or(Value::Null);
+            let found = result
+                .value(&expected["value"])
+                .cloned()
+                .unwrap_or(Value::Null);
             if canonical(&found) != canonical(&expected["validated"]) {
                 return Err(fail(
                     "validated",

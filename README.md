@@ -721,8 +721,8 @@ if !result.is_valid() {
 }
 ```
 
-- `s.validate(key, &value, context)` returns a `ValidationResult` with its `issues`, and its `value` when there are none. It never coerces or fills defaults.
-- The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `value` is the value as they read it, without what the schema [leaves out](https://featurevisor.com/docs/schemas/#send-what-was-checked) and with text trimmed. With nothing to leave out or trim, it is the one you gave, which never changes. A value the rules change comes back as the maps and lists the package works with.
+- `s.validate(key, &value, context)` returns a `ValidationResult` with its `issues`, and `result.value(&value)` when there are none. It never coerces or fills defaults.
+- The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `result.value(&value)` is the value as they read it, without what the schema [leaves out](https://featurevisor.com/docs/schemas/#send-what-was-checked) and with text trimmed. With nothing to leave out or trim, it is the one you gave, which is not copied and never changes. A value the rules change comes back as the maps and lists the package works with.
 - `s.is_valid(key, &value, context)` returns a boolean.
 - `s.parse::<T>(key, &value, context)` validates and then deserializes that same `value` into your own type, or returns `ParseError::Invalid` with the issues.
 - `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
@@ -910,7 +910,7 @@ view.payload();
 
 `payload()` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft.
 
-To send or store a value, use the `value` of what `validate` returns, which leaves out the same and passed every rule. Nothing checks an excluded field, and a request can hold anything in one, so never store the body itself.
+To send or store a value, use `result.value(&value)` of what `validate` returns, which leaves out the same and passed every rule. Nothing checks an excluded field, and a request can hold anything in one, so never store the body itself.
 
 ### Show what is left
 

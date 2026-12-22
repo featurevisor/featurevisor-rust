@@ -4,7 +4,7 @@ use crate::checks::{CheckFn, CheckInfo, LookupFn, OptionSource};
 use crate::derived::{self, Constraints, SchemaOption};
 use crate::engine::{self, Matcher, Position, Run, Validator};
 use crate::form_data;
-use crate::issues::{Issue, ParseError, ValidationResult};
+use crate::issues::{Issue, ParseError, Read, ValidationError, ValidationResult};
 use crate::keywords::Reader;
 use crate::messages::{self, Lookup, MessageInfo, Sources};
 use crate::paths::{self, PathPart, Step};
@@ -95,16 +95,6 @@ struct Described {
     excluded: bool,
     /// The field's value in a view, as the rules read it.
     value: Option<Value>,
-}
-
-/// What judging a value made of it.
-enum Judged {
-    /// The value as it was given.
-    Given,
-    /// The value as the rules read it, which is not the one given.
-    Read(Value),
-    /// A field that is not there.
-    Absent,
 }
 
 type FieldCache = Option<(Arc<Value>, Validator, Located)>;
@@ -199,8 +189,8 @@ impl SchemaHandle {
     }
 
     /// Validates a value. Checks in code run in order, after the rules.
-    /// A context given is merged over the instance's. A value without issues comes back as the
-    /// rules read it, which is the value given where they change nothing.
+    /// A context given is merged over the instance's. `value` on the result gives the
+    /// value as the rules read it.
     pub fn validate(&self, value: &Value, context: Option<&Context>) -> ValidationResult {
         // The rules answer in the schema's evaluation, which modules see through every
         // phase, and checks in code run after it.
@@ -211,18 +201,8 @@ impl SchemaHandle {
             Vec::new()
         };
         // The value as the rules read it, which is only built for one that passes.
-        let read = |judged: Judged, valid: bool| match judged {
-            _ if !valid => None,
-            Judged::Given => Some(value.clone()),
-            Judged::Read(read) => Some(read),
-            Judged::Absent => None,
-        };
         let Some(located) = located.filter(|_| !checks.is_empty()) else {
-            let valid = rule_issues.is_empty();
-            return ValidationResult {
-                issues: rule_issues,
-                value: read(judged, valid),
-            };
+            return ValidationResult::new(rule_issues, judged);
         };
         let store = self.store();
         let sources = &sources;
@@ -308,11 +288,7 @@ impl SchemaHandle {
                 }
             }
         }
-        let valid = issues.is_empty();
-        ValidationResult {
-            issues,
-            value: read(judged, valid),
-        }
+        ValidationResult::new(issues, judged)
     }
 
     /// Validates the value against the schema's rules in the schema's evaluation, as an
@@ -326,7 +302,7 @@ impl SchemaHandle {
         &self,
         value: &Value,
         given: Option<&Context>,
-    ) -> (Vec<Issue>, Option<Located>, Sources, Judged) {
+    ) -> (Vec<Issue>, Option<Located>, Sources, Read) {
         let store = self.store();
         let merged = self.context_for(given);
         let mut ran = None;
@@ -353,7 +329,7 @@ impl SchemaHandle {
                 run.reading = reading.as_ref();
                 let (located, judged) = self.apply_rules(value, &mut run, root.as_ref(), &adjust);
                 if failed() {
-                    ran = Some((Vec::new(), None, sources, Judged::Absent));
+                    ran = Some((Vec::new(), None, sources, Read::Absent));
                     return PackageAnswer::new("invalid");
                 }
                 // Last, once mutations have named their issues.
@@ -374,12 +350,12 @@ impl SchemaHandle {
             },
         );
         let (mut issues, mut located, sources, mut judged) =
-            ran.unwrap_or_else(|| (Vec::new(), None, self.sources(&merged), Judged::Absent));
+            ran.unwrap_or_else(|| (Vec::new(), None, self.sources(&merged), Read::Absent));
         match &evaluation.reason {
             EvaluationReason::Package(reason) if reason == "valid" => issues.clear(),
             reason if *reason == EvaluationReason::Error || issues.is_empty() => {
                 located = None;
-                judged = Judged::Absent;
+                judged = Read::Absent;
                 let mut run = Run::new(
                     &self.inner.key,
                     &sources,
@@ -430,10 +406,14 @@ impl SchemaHandle {
         context: Option<&Context>,
     ) -> Result<T, ParseError> {
         let result = self.validate(value, context);
-        let read = result.value.clone();
-        result.into_result(&self.inner.key)?;
-        let read = read.unwrap_or(Value::Null);
-        T::deserialize(&read).map_err(ParseError::Deserialize)
+        if result.is_valid() {
+            return T::deserialize(result.value(value).unwrap_or(&Value::Null))
+                .map_err(ParseError::Deserialize);
+        }
+        Err(ParseError::from(ValidationError {
+            schema: self.inner.key.clone(),
+            issues: result.issues,
+        }))
     }
 
     /// The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`.
@@ -1208,7 +1188,7 @@ impl SchemaHandle {
         run: &mut Run<'_>,
         root: Option<&(Arc<Value>, Validator)>,
         adjust: Adjust<'_>,
-    ) -> (Option<Located>, Judged) {
+    ) -> (Option<Located>, Read) {
         // A schema's own handle outside a view validates the value itself, with nothing to locate or copy.
         if let (Some((node, validate)), true) = (
             root,
@@ -1221,13 +1201,13 @@ impl SchemaHandle {
             engine::translate(run, 0);
             let judged = match (run.reading, &read) {
                 (Some(reading), Some(first)) => match reading.settled(node, first) {
-                    Cow::Owned(settled) => Judged::Read(settled),
+                    Cow::Owned(settled) => Read::Changed(settled),
                     Cow::Borrowed(_) => match first {
-                        Cow::Owned(first) => Judged::Read(first.clone()),
-                        Cow::Borrowed(_) => Judged::Given,
+                        Cow::Owned(first) => Read::Changed(first.clone()),
+                        Cow::Borrowed(_) => Read::Given,
                     },
                 },
-                _ => Judged::Given,
+                _ => Read::Given,
             };
             let located = (!self.checks().is_empty()).then(|| Located {
                 validate: Arc::clone(validate),
@@ -1271,7 +1251,7 @@ impl SchemaHandle {
             }
             engine::report(run, &Position::root(), "schemaNotFound", params, None);
             engine::translate(run, 0);
-            return (None, Judged::Absent);
+            return (None, Read::Absent);
         };
         if located.excluded {
             // Whatever it holds, what does not apply is not judged.
@@ -1320,11 +1300,11 @@ impl SchemaHandle {
         // Last, once mutations have named their issues.
         engine::translate(run, 0);
         let judged = match (&located.value, run.reading) {
-            (None, _) => Judged::Absent,
+            (None, _) => Read::Absent,
             (Some(read), Some(reading)) => {
-                Judged::Read(reading.settled(&located.node, read).into_owned())
+                Read::Changed(reading.settled(&located.node, read).into_owned())
             }
-            (Some(read), None) => Judged::Read(read.clone()),
+            (Some(read), None) => Read::Changed(read.clone()),
         };
         (Some(located), judged)
     }

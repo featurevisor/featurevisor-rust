@@ -173,10 +173,7 @@ fn validates_json_values_and_parses_into_a_type() {
     match schemas.parse::<SignUp>("signUp", &json!({ "password": "x" }), None) {
         Err(ParseError::Invalid(error)) => {
             assert_eq!(error.schema, "signUp");
-            assert_eq!(
-                error.to_string(),
-                "signUp: 2 issues. Username is required."
-            );
+            assert_eq!(error.to_string(), "signUp: 2 issues. Username is required.");
             assert_eq!(
                 error.flatten().field_errors["password"],
                 [r#"Value at "password" must be at least 8 characters long (got 1)."#]

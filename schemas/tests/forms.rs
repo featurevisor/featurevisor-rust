@@ -66,15 +66,19 @@ fn what_validating_answers_with_is_the_value_as_the_rules_read_it() {
     let result = account.validate(&given, None);
     assert!(result.is_valid());
     assert_eq!(
-        result.value,
-        Some(json!({"name": "Ada", "age": 20, "since": "2026-12-24"}))
+        result.value(&given),
+        Some(&json!({"name": "Ada", "age": 20, "since": "2026-12-24"}))
     );
+    // What the rules change nothing in is the value given, which is not copied.
+    let plain = json!({"name": "Ada", "age": 20});
+    let unchanged = account.validate(&plain, None);
+    assert!(std::ptr::eq(unchanged.value(&plain).unwrap(), &plain));
     // What was given is never changed.
     assert_eq!(given["name"], json!("  Ada  "));
     let blank = account.validate(&json!({"name": "   ", "age": 20}), None);
     assert_eq!(blank.issues.len(), 1);
     assert_eq!(blank.issues[0].code, "required");
-    assert_eq!(blank.value, None);
+    assert_eq!(blank.value(&json!({"name": "   ", "age": 20})), None);
     assert_eq!(
         account
             .validate(&json!({"age": 20, "since": "2026-02-30"}), None)
@@ -157,8 +161,35 @@ fn no_schema_or_value_runs_a_walk_out_of_stack() {
             "properties": {"kind": {"const": "x"}},
             "oneOf": [{"schema": "variant"}, {"type": "object", "properties": {"kind": {"const": "y"}}}]
         },
-        "list": {"hash": "h3", "type": "array", "uniqueItems": true}
+        "list": {"hash": "h3", "type": "array", "uniqueItems": true},
+        "a": {
+            "hash": "ha", "type": "object", "properties": {"kind": {"const": "x"}},
+            "oneOf": [{"schema": "b"}, {"type": "object", "properties": {"kind": {"const": "y"}}}]
+        },
+        "b": {
+            "hash": "hb", "type": "object", "properties": {"kind": {"const": "z"}},
+            "oneOf": [{"schema": "a"}, {"type": "object", "properties": {"kind": {"const": "w"}}}]
+        }
     }));
+    // Variants that lead to one another, which lint refuses, judge a value as JavaScript does.
+    let mutual = hostile.get("a").validate(&json!({"kind": "x"}), None);
+    assert_eq!(
+        mutual
+            .issues
+            .iter()
+            .map(|issue| issue.code.as_str())
+            .collect::<Vec<_>>(),
+        ["enum"]
+    );
+    for key in ["a", "b"] {
+        let view = hostile.get(key).with_input(&json!({"kind": "x"}), None);
+        let _ = (
+            view.payload(),
+            view.progress(),
+            view.fields(),
+            view.starting_values(None, None),
+        );
+    }
     for key in ["self", "variant"] {
         let handle = hostile.get(key);
         assert!(!handle.is_valid(&json!({"kind": "x"}), None), "{key}");
@@ -188,4 +219,36 @@ fn no_schema_or_value_runs_a_walk_out_of_stack() {
     let repeated = hostile.get("list").validate(&long, None);
     assert_eq!(repeated.issues.len(), 1);
     assert_eq!(repeated.issues[0].params["index"], json!(50_000));
+}
+
+#[test]
+fn handles_and_views_are_used_from_many_threads_at_once() {
+    let account = account().get("account");
+    let value = json!({"name": " Ada ", "age": 20});
+    let wanted = (
+        account.validate(&value, None).issues.len(),
+        account.with_input(&value, None).payload(),
+        account.with_input(&value, None).progress(),
+        account.starting_values(None, None),
+    );
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    let view = account.with_input(&value, None);
+                    let found = (
+                        account.validate(&value, None).issues.len(),
+                        view.payload(),
+                        view.progress(),
+                        account.starting_values(None, None),
+                    );
+                    assert_eq!(found, wanted);
+                    assert_eq!(
+                        account.from_form_data([("name", "Ada")])["name"],
+                        json!("Ada")
+                    );
+                }
+            });
+        }
+    });
 }

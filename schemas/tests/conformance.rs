@@ -148,9 +148,12 @@ fn validation_case(case: &Value) -> Result<(), String> {
             return Err(format!("issues {actual:?}, expected {expected:?}"));
         }
         if expected.is_empty()
-            && canonical(result.value.as_ref().unwrap_or(&Value::Null)) != canonical(wanted)
+            && canonical(result.value(&case["value"]).unwrap_or(&Value::Null)) != canonical(wanted)
         {
-            return Err(format!("validated {:?}, expected {wanted}", result.value));
+            return Err(format!(
+                "validated {:?}, expected {wanted}",
+                result.value(&case["value"])
+            ));
         }
     }
     if let Some(payload) = case.get("payload") {
