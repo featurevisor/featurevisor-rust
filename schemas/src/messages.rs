@@ -167,11 +167,7 @@ fn subject(path: &[PathPart]) -> String {
     if path.is_empty() {
         return "Value".to_string();
     }
-    let field = path
-        .iter()
-        .map(PathPart::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
+    let field = crate::paths::format_parts(path);
     format!("Value at {}", values::quote(&field))
 }
 
@@ -194,12 +190,131 @@ fn is_one(value: Option<&Value>) -> bool {
     value.and_then(Value::as_f64) == Some(1.0)
 }
 
-/// The default wording of each issue, in lint's English.
+/// What a value of each type is to someone filling in a form.
+fn kind_name(kind: Option<&Value>) -> Option<&'static str> {
+    match kind.and_then(Value::as_str)? {
+        "string" => Some("text"),
+        "integer" => Some("a whole number"),
+        "number" => Some("a number"),
+        "boolean" => Some("yes or no"),
+        _ => None,
+    }
+}
+
+fn characters(count: Option<&Value>) -> &'static str {
+    if is_one(count) {
+        "character"
+    } else {
+        "characters"
+    }
+}
+
+fn items(count: Option<&Value>) -> &'static str {
+    if is_one(count) {
+        "item"
+    } else {
+        "items"
+    }
+}
+
+/// What a `format` is, in words.
+fn format_name(format: Option<&Value>) -> String {
+    match format.and_then(Value::as_str) {
+        Some("date") => "a date such as 2026-01-31".to_string(),
+        Some("date-time") => "a timestamp such as 2026-01-31T09:00:00Z".to_string(),
+        Some("semver") => "a version such as 1.2.3".to_string(),
+        _ => "undefined".to_string(),
+    }
+}
+
+/// The choices an `enum` names, or none for none, as for an option source or a list read from a
+/// table with no entry: their titles when every one has one, since those are what a person picks from.
+fn choices(params: &Map<String, Value>) -> Option<String> {
+    let listed = params
+        .get("titles")
+        .or_else(|| params.get("options"))
+        .and_then(Value::as_array)
+        .filter(|listed| !listed.is_empty())?;
+    Some(
+        listed
+            .iter()
+            .map(|option| {
+                option
+                    .as_str()
+                    .map_or_else(|| values::stringify(option), str::to_string)
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// The default wording for a field that has a title: what is wrong, in the words of the form it
+/// is in. What was found stays in the issue's params, since whoever typed it can see it.
+fn titled_message(title: &str, code: &str, params: &Map<String, Value>) -> Option<String> {
+    let text = |name: &str| param(params, name);
+    Some(match code {
+        "type" => match kind_name(params.get("type")) {
+            Some(kind) => format!("{title} must be {kind}."),
+            None => format!("{title} is not valid."),
+        },
+        // A box that has to be ticked.
+        "const" if params.get("const") == Some(&Value::Bool(true)) => {
+            format!("{title} is required.")
+        }
+        "const" => format!("{title} must be {}.", param(params, "const")),
+        "enum" => match choices(params) {
+            Some(listed) => format!("{title} must be one of {listed}."),
+            None => format!("{title} is not one of its choices."),
+        },
+        "minimum" => format!("{title} must be at least {}.", text("minimum")),
+        "maximum" => format!("{title} must be at most {}.", text("maximum")),
+        "exclusiveMinimum" => format!("{title} must be more than {}.", text("exclusiveMinimum")),
+        "exclusiveMaximum" => format!("{title} must be less than {}.", text("exclusiveMaximum")),
+        "multipleOf" => format!("{title} must be a multiple of {}.", text("multipleOf")),
+        "minLength" => format!(
+            "{title} must be at least {} {} long.",
+            text("minLength"),
+            characters(params.get("minLength"))
+        ),
+        "maxLength" => format!(
+            "{title} must be at most {} {} long.",
+            text("maxLength"),
+            characters(params.get("maxLength"))
+        ),
+        "pattern" => format!("{title} is not in the expected format."),
+        "format" => format!("{title} must be {}.", format_name(params.get("format"))),
+        "minItems" => format!(
+            "{title} must have at least {} {}.",
+            text("minItems"),
+            items(params.get("minItems"))
+        ),
+        "maxItems" => format!(
+            "{title} must have at most {} {}.",
+            text("maxItems"),
+            items(params.get("maxItems"))
+        ),
+        "uniqueItems" => format!("{title} must not have the same item twice."),
+        "required" => format!("{title} is required."),
+        "oneOf" | "refine" => format!("{title} is not valid."),
+        "refineError" => format!("{title} could not be checked."),
+        _ => return None,
+    })
+}
+
+/// The default wording of each issue: a titled field's own, or else lint's English, which names
+/// the path and what was found for whoever wrote the code.
 pub(crate) fn default_message(
     code: &str,
     params: &Map<String, Value>,
     path: &[PathPart],
+    mpath_length: usize,
 ) -> String {
+    // A schema's own title names the whole form, not a field in it.
+    if let (true, Some(Value::String(title))) = (mpath_length > 0, params.get("title")) {
+        if let Some(titled) = titled_message(title, code, params) {
+            return titled;
+        }
+    }
     let at = subject(path);
     let stringify = |name: &str| values::stringify(params.get(name).unwrap_or(&Value::Null));
     match code {
@@ -209,22 +324,10 @@ pub(crate) fn default_message(
             param(params, "received")
         ),
         "const" => format!("{at} must equal {}.", stringify("const")),
-        "enum" => {
-            let listed = params.get("titles").or_else(|| params.get("options"));
-            // An option source's lookup knows no list to name.
-            let Some(Value::Array(listed)) = listed else {
-                return format!("{at} is not one of its choices.");
-            };
-            let listed: Vec<String> = listed
-                .iter()
-                .map(|option| {
-                    option
-                        .as_str()
-                        .map_or_else(|| values::stringify(option), str::to_string)
-                })
-                .collect();
-            format!("{at} must be one of {}.", listed.join(", "))
-        }
+        "enum" => match choices(params) {
+            Some(listed) => format!("{at} must be one of {listed}."),
+            None => format!("{at} is not one of its choices."),
+        },
         "minimum" => format!(
             "{at} must be at least {} (got {}).",
             param(params, "minimum"),
@@ -235,42 +338,45 @@ pub(crate) fn default_message(
             param(params, "maximum"),
             param(params, "value")
         ),
+        "exclusiveMinimum" => format!(
+            "{at} must be more than {} (got {}).",
+            param(params, "exclusiveMinimum"),
+            param(params, "value")
+        ),
+        "exclusiveMaximum" => format!(
+            "{at} must be less than {} (got {}).",
+            param(params, "exclusiveMaximum"),
+            param(params, "value")
+        ),
+        "multipleOf" => format!(
+            "{at} must be a multiple of {} (got {}).",
+            param(params, "multipleOf"),
+            param(params, "value")
+        ),
         "minLength" => format!(
-            "{at} must be at least {} characters long (got {}).",
+            "{at} must be at least {} {} long (got {}).",
             param(params, "minLength"),
+            characters(params.get("minLength")),
             param(params, "length")
         ),
         "maxLength" => format!(
-            "{at} must be at most {} characters long (got {}).",
+            "{at} must be at most {} {} long (got {}).",
             param(params, "maxLength"),
+            characters(params.get("maxLength")),
             param(params, "length")
         ),
         "pattern" => format!("{at} does not match the expected pattern."),
-        "format" => {
-            if params.get("format").and_then(Value::as_str) == Some("date-time") {
-                format!("{at} must be a timestamp such as 2026-01-31T09:00:00Z.")
-            } else {
-                format!("{at} must be a version such as 1.2.3.")
-            }
-        }
+        "format" => format!("{at} must be {}.", format_name(params.get("format"))),
         "minItems" => format!(
             "{at} must have at least {} {} (got {}).",
             param(params, "minItems"),
-            if is_one(params.get("minItems")) {
-                "item"
-            } else {
-                "items"
-            },
+            items(params.get("minItems")),
             param(params, "count")
         ),
         "maxItems" => format!(
             "{at} must have at most {} {} (got {}).",
             param(params, "maxItems"),
-            if is_one(params.get("maxItems")) {
-                "item"
-            } else {
-                "items"
-            },
+            items(params.get("maxItems")),
             param(params, "count")
         ),
         "uniqueItems" => format!(
@@ -340,10 +446,19 @@ pub(crate) fn choose(
     // An option source's enum names no list, so a wording that fills one in is passed over.
     let listless =
         code == "enum" && !params.contains_key("options") && !params.contains_key("titles");
-    let key = lookup.mpath.join(&SEPARATOR.to_string());
-    if let Some(form) = sources.form.get(&key).and_then(|codes| codes.get(code)) {
-        if fits(form, listless) {
-            return apply(form, params, &sources.info);
+    // The form's messages are looked up by the path as text, which is only built when it has any.
+    if !sources.form.is_empty() {
+        let mut key = String::new();
+        for (index, step) in lookup.mpath.iter().enumerate() {
+            if index > 0 {
+                key.push(SEPARATOR);
+            }
+            key.push_str(step);
+        }
+        if let Some(form) = sources.form.get(&key).and_then(|codes| codes.get(code)) {
+            if fits(form, listless) {
+                return apply(form, params, &sources.info);
+            }
         }
     }
     for scope in &lookup.scopes {
@@ -363,5 +478,5 @@ pub(crate) fn choose(
     if let Some(app) = sources.app.get(code).filter(|app| fits(app, listless)) {
         return apply(app, params, &sources.info);
     }
-    default_message(code, params, path)
+    default_message(code, params, path, lookup.mpath.len())
 }

@@ -1497,6 +1497,13 @@ fn schema_assertion(
         fail(message, json!("datafile"), None);
         return errors;
     };
+    let expected_constraints = assertion
+        .get("expectedConstraints")
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut found: Vec<JsonValue> = Vec::new();
+    let mut excluded_found: Vec<JsonValue> = Vec::new();
     if !datafile
         .sections
         .get("schemas")
@@ -1504,36 +1511,172 @@ fn schema_assertion(
         .is_some_and(|schemas| schemas.contains_key(schema))
     {
         fail(
-            format!(
-                "Target \"{}\" does not deliver schema \"{schema}\". Tag the schema for it, or list it in its includeSchemas.",
-                target.unwrap_or("undefined")
-            ),
+            undelivered_schema_message(schema, environment, target, datafile),
             json!(schema),
             None,
         );
-        return errors;
-    }
-    let Some(validate) = super::schema_validator() else {
+    } else if let Some(validate) = super::schema_validator() {
+        let f = crate::create_featurevisor(FeaturevisorOptions {
+            datafile: Some(input(datafile.clone())),
+            context: Some(context_from_json(assertion.get("context"))),
+            sticky_features: assertion
+                .get("stickyFeatures")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
+            sticky_variables: assertion
+                .get("stickyVariables")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
+            log_level: Some(LogLevel::Fatal),
+            ..Default::default()
+        });
+        let paths: Vec<JsonValue> = expected_constraints
+            .iter()
+            .map(|expected| expected.get("path").cloned().unwrap_or(JsonValue::Null))
+            .collect();
+        let checked = validate(
+            &f,
+            schema,
+            assertion.get("value").unwrap_or(&JsonValue::Null),
+            &paths,
+        );
+        f.close();
+        found = checked.constraints;
+        excluded_found = checked.excluded;
+        check_issues(assertion, &checked.issues, &mut fail);
+    } else {
         fail(
             "Schema specs need featurevisor-schemas. Run the CLI from it, with cargo run -p featurevisor-schemas --features cli --bin featurevisor.".into(),
             json!("featurevisor-schemas"),
             None,
         );
         return errors;
-    };
-    let f = crate::create_featurevisor(FeaturevisorOptions {
-        datafile: Some(input(datafile.clone())),
-        context: Some(context_from_json(assertion.get("context"))),
-        log_level: Some(LogLevel::Fatal),
-        ..Default::default()
-    });
-    let issues = validate(
-        &f,
-        schema,
-        assertion.get("value").unwrap_or(&JsonValue::Null),
-    );
-    f.close();
+    }
+    if let Some(expected) = assertion.get("expectedExcluded") {
+        // Every field listed, and no other, in any order.
+        let expected = expected.as_array().cloned().unwrap_or_default();
+        let text = |path: &JsonValue| path.to_string();
+        let found_text: Vec<String> = excluded_found.iter().map(text).collect();
+        let expected_text: Vec<String> = expected.iter().map(text).collect();
+        let mut lines: Vec<String> = expected_text
+            .iter()
+            .filter(|path| !found_text.contains(path))
+            .map(|path| format!("       missing: {path}"))
+            .collect();
+        lines.extend(
+            found_text
+                .iter()
+                .filter(|path| !expected_text.contains(path))
+                .map(|path| format!("       unexpected: {path}")),
+        );
+        if !lines.is_empty() {
+            fail(
+                format!(
+                    "The excluded fields differ from expectedExcluded:\n{}",
+                    lines.join("\n")
+                ),
+                JsonValue::Array(expected),
+                Some(JsonValue::Array(excluded_found.clone())),
+            );
+        }
+    }
+    if !expected_constraints.is_empty() {
+        let lines = constraint_lines(&expected_constraints, &found);
+        if !lines.is_empty() {
+            fail(
+                format!(
+                    "The constraints differ from expectedConstraints:\n{}",
+                    lines.join("\n")
+                ),
+                JsonValue::Array(expected_constraints),
+                Some(JsonValue::Array(found)),
+            );
+        }
+    }
+    errors
+}
 
+/// Why an assertion's datafile lacks the schema it tests, for each way it can.
+fn undelivered_schema_message(
+    schema: &str,
+    environment: Option<&str>,
+    target: Option<&str>,
+    datafile: &crate::DatafileContent,
+) -> String {
+    if let Some(target) = target {
+        if datafile.schema_version == "2" {
+            return format!("Target \"{target}\" builds datafiles with schema \"2\", which carry no schemas. Test schema \"{schema}\" without a target, or with one that builds schema \"4\".");
+        }
+        return format!("Target \"{target}\" does not deliver schema \"{schema}\". Tag the schema for it, or list it in its includeSchemas.");
+    }
+    // A datafile without a target carries every schema, so this one could not be read.
+    let environment = environment
+        .map(|environment| format!(" for environment \"{environment}\""))
+        .unwrap_or_default();
+    format!("The datafile{environment} lacks schema \"{schema}\", since its file could not be read. Run lint to see why.")
+}
+
+/// The constraints a spec can expect, in the order the contract lists them.
+const CONSTRAINT_MEMBERS: [&str; 9] = [
+    "required",
+    "minLength",
+    "maxLength",
+    "min",
+    "max",
+    "step",
+    "multiple",
+    "minItems",
+    "maxItems",
+];
+
+/// How each constraint a spec expects differs from what a form reads, with `undefined` for one
+/// the field does not have, one line each, indented as the issues' lines are.
+fn constraint_lines(expected: &[JsonValue], found: &[JsonValue]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (index, entry) in expected.iter().enumerate() {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        if found.get(index).is_some_and(JsonValue::is_null) {
+            lines.push(format!(
+                "       {} names no field",
+                entry.get("path").unwrap_or(&JsonValue::Null)
+            ));
+            continue;
+        }
+        let actual = found.get(index).and_then(JsonValue::as_object);
+        let mut members: Vec<&str> = CONSTRAINT_MEMBERS.to_vec();
+        members.extend(
+            entry
+                .keys()
+                .map(String::as_str)
+                .filter(|member| *member != "path" && !CONSTRAINT_MEMBERS.contains(member)),
+        );
+        for member in members {
+            let Some(want) = entry.get(member) else {
+                continue;
+            };
+            let mut got = actual.and_then(|actual| actual.get(member));
+            if member == "required" && got.is_none() {
+                got = Some(&JsonValue::Bool(false));
+            }
+            if got.is_some_and(|got| issue_value_equal(got, want)) {
+                continue;
+            }
+            lines.push(format!(
+                "       {} {member}: expected {want}, found {}",
+                entry.get("path").unwrap_or(&JsonValue::Null),
+                got.map_or_else(|| "undefined".to_string(), JsonValue::to_string)
+            ));
+        }
+    }
+    lines
+}
+
+/// Compares what the schemas package found with what an assertion expects of its validity and its issues.
+fn check_issues(
+    assertion: &JsonValue,
+    issues: &[JsonValue],
+    fail: &mut dyn FnMut(String, JsonValue, Option<JsonValue>),
+) {
     let valid = issues.is_empty();
     if let Some(expected) = assertion
         .get("expectedToBeValid")
@@ -1565,7 +1708,7 @@ fn schema_assertion(
         .and_then(JsonValue::as_array)
     {
         // Each expected issue pairs with one issue found, and every issue found must be expected.
-        let mut left = issues.clone();
+        let mut left = issues.to_vec();
         let mut missing = Vec::new();
         for expected in expected_issues {
             match left
@@ -1593,11 +1736,10 @@ fn schema_assertion(
                     lines.join("\n")
                 ),
                 JsonValue::Array(expected_issues.clone()),
-                Some(JsonValue::Array(issues)),
+                Some(JsonValue::Array(issues.to_vec())),
             );
         }
     }
-    errors
 }
 
 /// Whether an issue has every field an expected issue gives, params by JSON equality.
@@ -1780,7 +1922,85 @@ fn execute(options: &TestOptions) -> Result<TestReport, String> {
             .and_then(JsonValue::as_array)
             .ok_or_else(|| format!("Test {key:?} needs an assertions array"))?;
 
+        // A spec lint refuses fails every case without building, reading or evaluating anything for
+        // it, with the refusals of the case's own `_case.refusal`, or the spec's where it has none.
+        let spec_refusal = test.get("_test").and_then(|meta| meta.get("refusal"));
+        let spec_refused = spec_refusal
+            .and_then(JsonValue::as_array)
+            .is_some_and(|entries| !entries.is_empty());
+        let refusals = |list: Option<&JsonValue>| -> Vec<(Vec<JsonValue>, String)> {
+            list.and_then(JsonValue::as_array)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            let path: Vec<JsonValue> = entry
+                                .get("path")
+                                .and_then(JsonValue::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let message = entry
+                                .get("message")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or_default();
+                            let place = path
+                                .iter()
+                                .map(|part| {
+                                    part.as_str()
+                                        .map_or_else(|| part.to_string(), str::to_string)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(".");
+                            let text = if place.is_empty() {
+                                format!("{source}: {message}")
+                            } else {
+                                format!("{source}, {place}: {message}")
+                            };
+                            (path, text)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let refusal = refusals(spec_refusal);
+        let refused = |path: Vec<JsonValue>, message: String| ReportError {
+            message,
+            error_type: Some("spec".into()),
+            path: Some(path),
+            expected: None,
+            actual: None,
+            details: Some(json!({ "code": "invalid_test_spec" })),
+        };
+
         for assertion in assertions {
+            if spec_refused {
+                let (id, matrix_values, _) = case_metadata(assertion)?;
+                let own = refusals(assertion.get("_case").and_then(|case| case.get("refusal")));
+                let own = if own.is_empty() { refusal.clone() } else { own };
+                cases.push(CaseResult {
+                    id: id.clone(),
+                    description: assertion
+                        .get("description")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string),
+                    environment: None,
+                    target: None,
+                    context: JsonValue::Object(Map::new()),
+                    matrix_values,
+                    passed: false,
+                    errors: own
+                        .iter()
+                        .map(|(path, text)| refused(path.clone(), text.clone()))
+                        .collect(),
+                    rerun: rerun(
+                        &id,
+                        options.common.project_directory_path.as_deref(),
+                        set.as_deref(),
+                        &unique_targets(options.common.target.clone()),
+                    ),
+                });
+                continue;
+            }
             if assertion
                 .get("target")
                 .and_then(JsonValue::as_str)
@@ -1837,6 +2057,28 @@ fn execute(options: &TestOptions) -> Result<TestReport, String> {
                 errors,
                 rerun: rerun(
                     &id,
+                    options.common.project_directory_path.as_deref(),
+                    set.as_deref(),
+                    &unique_targets(options.common.target.clone()),
+                ),
+            });
+        }
+        if cases.is_empty() && spec_refused {
+            // A spec without an expanded assertion fails as one case.
+            cases.push(CaseResult {
+                id: String::new(),
+                description: None,
+                environment: None,
+                target: None,
+                context: JsonValue::Object(Map::new()),
+                matrix_values: JsonValue::Object(Map::new()),
+                passed: false,
+                errors: refusal
+                    .iter()
+                    .map(|(path, text)| refused(path.clone(), text.clone()))
+                    .collect(),
+                rerun: rerun(
+                    "",
                     options.common.project_directory_path.as_deref(),
                     set.as_deref(),
                     &unique_targets(options.common.target.clone()),
@@ -2227,6 +2469,16 @@ pub fn run(options: TestOptions) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_constraint_path_that_names_no_field_fails() {
+        let expected = [json!({"path":["nmae"]})];
+        assert_eq!(
+            super::constraint_lines(&expected, &[serde_json::Value::Null]),
+            [r#"       ["nmae"] names no field"#]
+        );
+        assert!(super::constraint_lines(&expected, &[json!({})]).is_empty());
+    }
+
     use super::{
         authored_check_base, authored_test_key, check_report_errors, compile_pattern,
         format_case_label, format_coverage_selection, format_human_path, humanise_child_message,
@@ -2682,6 +2934,28 @@ mod tests {
         assert_eq!(
             scenario_errors[0].details.as_ref().unwrap()["checkKey"],
             json!("named checks[1]")
+        );
+    }
+
+    #[test]
+    fn constraints_that_differ_are_told_by_member_with_undefined_for_what_a_field_lacks() {
+        let expected = vec![
+            json!({"path": ["taxId"], "required": true, "maxLength": 10}),
+            json!({"path": ["name"], "required": false, "min": 1.0}),
+        ];
+        let found = vec![json!({"maxLength": 10.0}), json!({"min": 1})];
+        assert_eq!(
+            super::constraint_lines(&expected, &found),
+            ["       [\"taxId\"] required: expected true, found false"]
+        );
+        let missing = super::constraint_lines(&expected, &[]);
+        assert_eq!(
+            missing,
+            [
+                "       [\"taxId\"] required: expected true, found false",
+                "       [\"taxId\"] maxLength: expected 10, found undefined",
+                "       [\"name\"] min: expected 1.0, found undefined",
+            ]
         );
     }
 }

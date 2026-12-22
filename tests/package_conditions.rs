@@ -2,7 +2,7 @@
 
 use featurevisor::{
     create_featurevisor, AttributeValue, ConditionReader, Context, DatafileInput, Diagnostic,
-    EvaluateOptions, FeaturevisorModule, FeaturevisorOptions, LogLevel, ModuleApi,
+    EvaluateOptions, FeaturevisorModule, FeaturevisorOptions, LogLevel, ModuleApi, PackageAnswer,
     PackageEvaluationRequest,
 };
 use serde_json::{json, Value};
@@ -223,7 +223,7 @@ fn package_conditions_conformance() {
     .unwrap();
     assert_eq!(fixture["kind"], "featurevisor.sdk-package-conditions");
     assert_eq!(
-        fixture["schemaVersion"], 2,
+        fixture["schemaVersion"], 3,
         "a fixture version this runner knows"
     );
     let cases = fixture["cases"].as_array().unwrap();
@@ -246,4 +246,105 @@ fn package_conditions_conformance() {
         }
     }
     assert!(as_text > 0 && calls > 0);
+}
+
+/// An instance with the fixture's datafile and context, a module holding the
+/// package's API, and the codes of every diagnostic reported.
+fn reading_instance(
+    fixture: &Value,
+    added: Option<&Value>,
+) -> (
+    featurevisor::Featurevisor,
+    ModuleApi,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let reported = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&reported);
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(fixture["datafile"].to_string())),
+        context: Some(context_of(&fixture["context"])),
+        log_level: Some(LogLevel::Error),
+        on_diagnostic: Some(Arc::new(move |diagnostic: &Diagnostic| {
+            seen.lock().unwrap().push(diagnostic.code.clone());
+        })),
+        ..Default::default()
+    });
+    if let Some(added) = added {
+        let _ = f.add_module(Arc::new(AddsContext(context_of(&added["context"]))));
+    }
+    let api = Arc::new(Mutex::new(None));
+    let _ = f.add_module(Arc::new(Capture(Arc::clone(&api))));
+    let api = api.lock().unwrap().clone().unwrap();
+    (f, api, reported)
+}
+
+#[test]
+fn package_reads_conformance() {
+    let fixture: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/conformance/sdk-package-conditions.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let cases = fixture["reads"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let (_f, api, reported) = reading_instance(&fixture, case.get("module"));
+        let mut request = PackageEvaluationRequest::new("schema", "subject");
+        if let Some(context) = case.get("context") {
+            request = request.with_context(context_of(context));
+        }
+        // Twice, so a cached answer is the answer.
+        for attempt in 1..=2 {
+            let read = api.read(&request, |scope| scope.read(&case["source"]));
+            if case.get("missing") == Some(&json!(true)) {
+                assert_eq!(read, None, "{name} attempt {attempt}");
+            } else {
+                assert_eq!(
+                    read,
+                    Some(case["expected"].clone()),
+                    "{name} attempt {attempt}"
+                );
+            }
+        }
+        let expected: Vec<&str> = case
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|code| code.as_str().unwrap())
+            .collect();
+        let reported = reported.lock().unwrap();
+        assert!(
+            reported
+                .iter()
+                .all(|code| expected.contains(&code.as_str())),
+            "{name}: unexpected diagnostics {reported:?}"
+        );
+    }
+}
+
+#[test]
+fn a_read_that_fails_fails_the_whole_of_evaluate() {
+    let fixture: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/conformance/sdk-package-conditions.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let (_f, api, _reported) = reading_instance(&fixture, None);
+    let request = PackageEvaluationRequest::new("schema", "subject");
+    let evaluation = api.evaluate(&request, |scope| {
+        assert_eq!(scope.read(&json!({"variable": "loop"})), None);
+        assert!(scope.failed());
+        // Nothing after the failure answers, whatever the callback does with it.
+        assert_eq!(scope.read(&json!({"attribute": "country"})), None);
+        PackageAnswer::new("valid")
+    });
+    assert_eq!(serde_json::to_value(&evaluation.reason).unwrap(), "error");
 }

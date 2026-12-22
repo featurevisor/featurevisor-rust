@@ -75,7 +75,7 @@ fn condition_feature(condition: Value) -> featurevisor::DatafileContent {
 #[test]
 fn fixture_version_and_every_section_are_present() {
     let fixture: Value = serde_json::from_str(include_str!("../conformance/sdk-v3.json")).unwrap();
-    assert_eq!(fixture["version"], 16);
+    assert_eq!(fixture["version"], 17);
     for section in [
         "bucketing",
         "regularExpressions",

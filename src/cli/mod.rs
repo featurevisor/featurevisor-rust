@@ -13,11 +13,43 @@ pub use options::{
 
 use std::sync::OnceLock;
 
-/// Validates a value with a schema of an instance's datafile, for schema specs:
-/// the issues found, each an object of `path`, `code`, `mutation` when a mutation
-/// set the rule, `message` and `params`, in the order validation found them.
+/// What a schemas package found for a value, for schema specs.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct SchemaChecked {
+    /// The issues found, each an object of `path`, `code`, `mutation` when a mutation
+    /// set the rule, `message` and `params`, in the order validation found them.
+    pub issues: Vec<serde_json::Value>,
+    /// The constraints a form reads at each field a spec expects some for, as an object with
+    /// the names a spec uses: `required`, `minLength`, `maxLength`, `min`, `max`, `step`, `multiple`,
+    /// `minItems` and `maxItems`, or null for a path that names no field.
+    pub constraints: Vec<serde_json::Value>,
+    /// The fields the view of the value leaves out, each a path of keys and row indexes.
+    pub excluded: Vec<serde_json::Value>,
+}
+
+impl SchemaChecked {
+    /// What was found: the issues, and the constraints at each path asked for.
+    pub fn new(issues: Vec<serde_json::Value>, constraints: Vec<serde_json::Value>) -> Self {
+        Self {
+            issues,
+            constraints,
+            excluded: Vec::new(),
+        }
+    }
+
+    /// The same with the fields the view of the value leaves out.
+    pub fn with_excluded(mut self, excluded: Vec<serde_json::Value>) -> Self {
+        self.excluded = excluded;
+        self
+    }
+}
+
+/// Validates a value with a schema of an instance's datafile, for schema specs. The last
+/// argument lists the fields a spec expects constraints for, each a path of keys and row
+/// indexes, and is empty when it expects none.
 pub type SchemaValidator =
-    fn(&crate::Featurevisor, &str, &serde_json::Value) -> Vec<serde_json::Value>;
+    fn(&crate::Featurevisor, &str, &serde_json::Value, &[serde_json::Value]) -> SchemaChecked;
 
 static SCHEMA_VALIDATOR: OnceLock<SchemaValidator> = OnceLock::new();
 

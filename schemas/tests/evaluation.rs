@@ -378,7 +378,7 @@ impl FeaturevisorModule for Copies {
 fn a_module_that_returns_a_copy_of_a_validation_changes_nothing() {
     let valid = json!({ "email": "a@b.c" });
     let invalid = json!({ "email": "a", "country": "US" });
-    let issues = |result: &featurevisor_schemas::ValidationResult| {
+    let issues = |result: &featurevisor_schemas::SchemaResult| {
         let mut issues: Vec<(String, String)> = result
             .issues
             .iter()

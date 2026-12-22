@@ -31,23 +31,35 @@
 //! ```
 
 mod checks;
+mod dependents;
 mod derived;
 mod engine;
+mod form_data;
+mod formats;
 mod handle;
 mod issues;
+mod keywords;
 mod messages;
+mod mutations;
+mod nodes;
 mod paths;
 mod patterns;
+mod reading;
 mod store;
 mod values;
+mod variants;
 mod views;
 
-pub use checks::{CheckFn, CheckInfo, LookupFn, OptionSource, Refinement, SearchFn};
-pub use derived::{Constraints, SchemaOption};
+pub use checks::{CheckAnswer, CheckFn, CheckInfo, LookupFn, OptionSource, Refinement, SearchFn};
+pub use derived::{FieldConstraints, SchemaOption};
 pub use handle::SchemaHandle;
-pub use issues::{FlattenedIssues, Issue, ParseError, ValidationError, ValidationResult};
+pub use issues::{
+    flatten_issues, FlattenedIssues, IssueCode, ParseError, RenderAs, SchemaError, SchemaIssue,
+    SchemaResult,
+};
 pub use messages::{Message, MessageFn, MessageInfo};
 pub use paths::PathPart;
+pub use views::SchemaProgress;
 
 use featurevisor::{Context, EventName, Featurevisor, Unsubscribe};
 use serde::de::DeserializeOwned;
@@ -58,7 +70,7 @@ use std::sync::{Arc, Mutex};
 use store::Store;
 
 /// Words an issue, or returns None to keep the chosen message.
-pub type Translator = Arc<dyn Fn(&Issue, &MessageInfo) -> Option<String> + Send + Sync>;
+pub type Translator = Arc<dyn Fn(&SchemaIssue, &MessageInfo) -> Option<String> + Send + Sync>;
 
 /// What a check in code, a search or a lookup returns when it cannot answer, which reports `refineError`.
 pub type CheckError = Box<dyn std::error::Error + Send + Sync>;
@@ -88,7 +100,7 @@ impl SchemasOptions {
     /// Words every issue, such as through the application's translations.
     pub fn translate(
         mut self,
-        translate: impl Fn(&Issue, &MessageInfo) -> Option<String> + Send + Sync + 'static,
+        translate: impl Fn(&SchemaIssue, &MessageInfo) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.translate = Some(Arc::new(translate));
         self
@@ -127,6 +139,42 @@ impl HandleOptions {
         self
     }
 
+    /// The form's messages written as a schema's own `messages` are: a key that holds text is an
+    /// issue code, and a key that holds a map is a field, with `[]` for the items of a list and
+    /// `*` for the values of an open object. `{"address": {"city": {"minLength": "Too short"}}}`
+    /// words the same field as `message("address.city", "minLength", "Too short")` does. Anything
+    /// else in the map is left out.
+    pub fn messages(mut self, nested: &Value) -> Self {
+        fn walk(
+            at: &str,
+            map: &serde_json::Map<String, Value>,
+            into: &mut HashMap<String, HashMap<String, Message>>,
+        ) {
+            for (key, value) in map {
+                match value {
+                    Value::String(text) => {
+                        into.entry(at.to_string())
+                            .or_default()
+                            .insert(key.clone(), Message::Text(text.clone()));
+                    }
+                    Value::Object(inner) => {
+                        let path = match (at.is_empty(), key.as_str()) {
+                            (_, "[]") => format!("{at}[]"),
+                            (true, _) => key.clone(),
+                            (false, _) => format!("{at}.{key}"),
+                        };
+                        walk(&path, inner, into);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(map) = nested.as_object() {
+            walk("", map, &mut self.messages);
+        }
+        self
+    }
+
     /// A check in code, run in order after the rules.
     pub fn refine(mut self, refinement: Refinement) -> Self {
         self.refine.push(refinement);
@@ -150,10 +198,33 @@ pub(crate) struct Core {
 
 impl Core {
     pub(crate) fn listen(self: &Arc<Self>, callback: Box<dyn Fn() + Send + Sync>) -> Unsubscribe {
-        let stop = self
-            .store
-            .f
-            .on(EventName::DatafileSet, Arc::new(move |_| callback()));
+        // A new datafile, and a change of the context or the sticky values a handle's version follows.
+        let callback: Arc<dyn Fn() + Send + Sync> = Arc::from(callback);
+        let stops: Vec<Unsubscribe> = [
+            EventName::DatafileSet,
+            EventName::ContextSet,
+            EventName::StickyFeaturesSet,
+            EventName::StickyVariablesSet,
+        ]
+        .into_iter()
+        .map(|event| {
+            let callback = Arc::clone(&callback);
+            let store = Arc::clone(&self.store);
+            self.store.f.on(
+                event,
+                Arc::new(move |_| {
+                    // Handlers run in no set order, so the counts a version reads are moved first.
+                    store.touch(&event);
+                    callback()
+                }),
+            )
+        })
+        .collect();
+        let stop: Unsubscribe = Box::new(move || {
+            for stop in stops {
+                stop();
+            }
+        });
         let id = self.next_listener.fetch_add(1, Ordering::Relaxed);
         self.listeners
             .lock()
@@ -192,6 +263,68 @@ impl Drop for Core {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Issues in the order a person reads the form, for an error summary or for focusing the first
+/// field with an issue: issues about the whole value first, then by the handle's fields in their
+/// order, depth first, rows by index, with a key the schema does not describe after those it does.
+/// Give it the handle `with_input` makes for the value, when mutations or a choice bring some of
+/// the fields. Issues at one place keep the order they came in. Validation itself promises no
+/// order, since each platform walks a value in its own.
+pub fn order_issues(issues: &[SchemaIssue], handle: &SchemaHandle) -> Vec<SchemaIssue> {
+    // The fields of each place, listed once however many issues are about it.
+    let mut listed: HashMap<Vec<PathPart>, Vec<SchemaHandle>> = HashMap::new();
+    let mut ranked: Vec<(Vec<usize>, usize)> = issues
+        .iter()
+        .enumerate()
+        .map(|(index, issue)| {
+            let mut rank = Vec::with_capacity(issue.path.len());
+            let mut at = Some(handle.clone());
+            for (depth, step) in issue.path.iter().enumerate() {
+                match step {
+                    PathPart::Index(row) => {
+                        rank.push(*row);
+                        at = at.map(|at| at.field(&row.to_string()));
+                    }
+                    PathPart::Key(key) => {
+                        let fields = at.as_ref().map(|at| {
+                            listed
+                                .entry(issue.path[..depth].to_vec())
+                                .or_insert_with(|| at.fields())
+                        });
+                        let found = fields.and_then(|fields| {
+                            let position = fields.iter().position(|field| field.name() == *key)?;
+                            Some((position, fields[position].clone()))
+                        });
+                        match found {
+                            Some((position, field)) => {
+                                rank.push(position);
+                                at = Some(field);
+                            }
+                            None => {
+                                // Past every field the schema describes, and nothing below it is ordered.
+                                rank.push(usize::MAX);
+                                at = None;
+                            }
+                        }
+                    }
+                }
+            }
+            (rank, index)
+        })
+        .collect();
+    ranked.sort_by(|(first, first_index), (second, second_index)| {
+        let shared = first.len().min(second.len());
+        first[..shared]
+            .cmp(&second[..shared])
+            // A place before the places inside it, and otherwise the order they came in.
+            .then(first.len().cmp(&second.len()))
+            .then(first_index.cmp(second_index))
+    });
+    ranked
+        .into_iter()
+        .map(|(_, index)| issues[index].clone())
+        .collect()
 }
 
 /// Validates against the schemas of a Featurevisor instance's datafile. It
@@ -255,7 +388,7 @@ impl Schemas {
             Arc::new(HandleOptions::default()),
         );
         // Only for a key the datafile has, so asking for keys it lacks keeps nothing.
-        if self.core.store.entry(key).is_some() {
+        if self.core.store.has(key) {
             handles.insert(key.to_string(), handle.clone());
         }
         handle
@@ -267,12 +400,7 @@ impl Schemas {
     }
 
     /// Validates a value against a schema. A context given is merged over the instance's.
-    pub fn validate(
-        &self,
-        key: &str,
-        value: &Value,
-        context: Option<&Context>,
-    ) -> ValidationResult {
+    pub fn validate(&self, key: &str, value: &Value, context: Option<&Context>) -> SchemaResult {
         self.get(key).validate(value, context)
     }
 
@@ -291,14 +419,17 @@ impl Schemas {
         self.get(key).parse(value, context)
     }
 
-    /// The keys of the schemas the datafile carries, sorted.
+    /// The keys of the schemas the datafile carries, in name order by code point, whatever order the datafile has.
     pub fn keys(&self) -> Vec<String> {
-        self.core.store.keys()
+        let mut keys = self.core.store.keys();
+        // UTF-8 bytes sort as code points do, and the map the datafile is read into keeps no order of its own.
+        keys.sort_unstable();
+        keys
     }
 
     /// Whether the datafile carries a schema.
-    pub fn contains(&self, key: &str) -> bool {
-        self.core.store.entry(key).is_some()
+    pub fn has(&self, key: &str) -> bool {
+        self.core.store.has(key)
     }
 
     /// Stops every subscription and removes the module from the Featurevisor instance, for every clone.

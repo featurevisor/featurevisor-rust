@@ -3,6 +3,18 @@ use crate::types::{AttributeValue, Context};
 use serde_json::Value as JsonValue;
 use std::any::Any;
 
+/// Whether text is JSON a datafile carries a condition or segment list as, which starts with an
+/// object, a list or a quote after any white space JavaScript's `\s` reads. A bare segment key
+/// stays a key.
+pub(crate) fn is_json_text(text: &str) -> bool {
+    text.trim_start_matches(|character: char| {
+        matches!(character,
+            '\u{9}'..='\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+    })
+    .starts_with(['{', '[', '"'])
+}
+
 pub fn format_js_number(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();

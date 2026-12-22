@@ -62,6 +62,7 @@ impl PackageEvaluationRequest {
 pub struct PackageEvaluationScope<'a> {
     context: &'a Context,
     matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
+    reader: &'a dyn Fn(&JsonValue) -> Option<JsonValue>,
     failed: &'a dyn Fn() -> bool,
 }
 
@@ -69,11 +70,13 @@ impl<'a> PackageEvaluationScope<'a> {
     pub(crate) fn new(
         context: &'a Context,
         matcher: &'a dyn Fn(&JsonValue, &HashMap<String, ConditionReader>) -> bool,
+        reader: &'a dyn Fn(&JsonValue) -> Option<JsonValue>,
         failed: &'a dyn Fn() -> bool,
     ) -> Self {
         Self {
             context,
             matcher,
+            reader,
             failed,
         }
     }
@@ -104,6 +107,19 @@ impl<'a> PackageEvaluationScope<'a> {
         readers: &HashMap<String, ConditionReader>,
     ) -> bool {
         (self.matcher)(conditions, readers)
+    }
+
+    /// Reads what a condition's `valueFrom` reads, in the evaluation's one
+    /// dependency session, with the entry as what asked for it: an attribute of
+    /// the scope's context (`{"attribute": "country"}`), or a global variable
+    /// (`{"variable": "limit"}`) or a feature's (`{"feature": "checkout",
+    /// "variable": "limits"}`), each with an optional `path` list. `None` is no
+    /// value, which differs from a null one. A read that fails, such as a
+    /// variable that reads itself, fails the whole of [`ModuleApi::evaluate`] and
+    /// every read and condition after it, and only itself in [`ModuleApi::read`],
+    /// with an `evaluation_error`.
+    pub fn read(&self, source: &JsonValue) -> Option<JsonValue> {
+        (self.reader)(source)
     }
 }
 
@@ -289,6 +305,7 @@ pub trait FeaturevisorModule: Send + Sync {
 /// API exposed to a module during setup. A module may keep a clone for its own use.
 #[derive(Clone)]
 pub struct ModuleApi {
+    pub(crate) get_generation: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) get_revision: Arc<dyn Fn() -> String + Send + Sync>,
     pub(crate) on_diagnostic: Arc<dyn Fn(DiagnosticHandler, LogLevel) -> Unsubscribe + Send + Sync>,
     pub(crate) report_diagnostic: Arc<dyn Fn(Diagnostic) + Send + Sync>,
@@ -299,6 +316,35 @@ pub struct ModuleApi {
 }
 
 impl ModuleApi {
+    /// The first construct in conditions this SDK does not know, such as an operator from a newer
+    /// release, in words, or `None` when it knows them all, with the leaves `readers` name known
+    /// too. Conditions given as text are parsed. It reports nothing. `match_conditions` answers
+    /// such conditions as not matching, so a package whose conditions tighten what it accepts
+    /// asks this first, to fail closed instead.
+    pub fn find_unsupported_condition(
+        &self,
+        conditions: &JsonValue,
+        readers: &HashMap<String, ConditionReader>,
+    ) -> Option<String> {
+        let parsed;
+        let conditions = match conditions {
+            JsonValue::String(text) if crate::helpers::is_json_text(text) => {
+                parsed = serde_json::from_str::<JsonValue>(text).ok()?;
+                &parsed
+            }
+            other => other,
+        };
+        crate::supported::find_unsupported(conditions, Some(readers))
+    }
+
+    /// A count that moves on every change to what evaluations read: the datafile, the context,
+    /// sticky values and modules. It moves before any listener hears of the change, so what a
+    /// package keeps under it is never older than what a listener sees. Read it before working
+    /// out what is kept, never after.
+    pub fn get_generation(&self) -> u64 {
+        (self.get_generation)()
+    }
+
     /// Returns the current datafile revision.
     pub fn get_revision(&self) -> String {
         (self.get_revision)()
