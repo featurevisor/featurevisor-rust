@@ -143,6 +143,95 @@ pub(crate) fn map<'a>(node: &'a Value, key: &str) -> Option<&'a Map<String, Valu
     child(node, key)?.as_object()
 }
 
+/// Whether a character is white space as JavaScript's `\s` and `trim` read it.
+pub(crate) fn is_space(character: char) -> bool {
+    matches!(character,
+        '\u{9}'..='\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+        | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+}
+
+/// Text without the white space around it, as the contract names it.
+pub(crate) fn trim(text: &str) -> &str {
+    text.trim_matches(is_space)
+}
+
+/// How deep `text_of` reads a value, past which two values are the same to it.
+const MAX_TEXT_DEPTH: usize = 1024;
+
+/// A value as text that two values share when `same` calls them the same, so a repeat in a
+/// long list is found in one pass over it. Keys are sorted, numbers are written by value.
+pub(crate) fn text_of(value: &Value, depth: usize, out: &mut String) {
+    if depth > MAX_TEXT_DEPTH {
+        out.push('…');
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                text_of(item, depth + 1, out);
+            }
+            out.push(']');
+        }
+        Value::Object(entries) => {
+            out.push('{');
+            let mut sorted: Vec<(&String, &Value)> = entries.iter().collect();
+            sorted.sort_by(|first, second| first.0.cmp(second.0));
+            for (index, (key, item)) in sorted.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&quote(key));
+                out.push(':');
+                text_of(item, depth + 1, out);
+            }
+            out.push('}');
+        }
+        Value::Number(number) => out.push_str(&number_text(number)),
+        Value::String(text) => out.push_str(&quote(text)),
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// A fingerprint of a value by what it holds, for keeping what was worked out for it. Walks the
+/// value without building text, and no deeper than a schema reads.
+pub(crate) fn fingerprint(value: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn walk(value: &Value, depth: usize, state: &mut std::collections::hash_map::DefaultHasher) {
+        if depth > MAX_TEXT_DEPTH {
+            return;
+        }
+        match value {
+            Value::Null => 0u8.hash(state),
+            Value::Bool(flag) => (1u8, flag).hash(state),
+            Value::Number(number) => (2u8, number.as_f64().map(f64::to_bits)).hash(state),
+            Value::String(text) => (3u8, text).hash(state),
+            Value::Array(items) => {
+                (4u8, items.len()).hash(state);
+                for item in items {
+                    walk(item, depth + 1, state);
+                }
+            }
+            Value::Object(entries) => {
+                (5u8, entries.len()).hash(state);
+                // Keys come in name order whatever the map keeps.
+                let mut sorted: Vec<(&String, &Value)> = entries.iter().collect();
+                sorted.sort_by(|first, second| first.0.cmp(second.0));
+                for (key, item) in sorted {
+                    key.hash(state);
+                    walk(item, depth + 1, state);
+                }
+            }
+        }
+    }
+    let mut state = std::collections::hash_map::DefaultHasher::new();
+    walk(value, 0, &mut state);
+    state.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

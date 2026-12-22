@@ -1,19 +1,27 @@
 //! Compiles schema nodes, as the datafile holds them, into validators: the port of the JavaScript package's engine.
 
+use crate::formats;
 use crate::issues::Issue;
+use crate::keywords::{self, Reader};
 use crate::messages::{self, Lookup, Scope, Sources};
+use crate::mutations::{self, matched};
 use crate::paths::PathPart;
 use crate::patterns;
-use crate::store::Store;
+use crate::reading::Reading;
+use crate::store::{Failure, Store};
 use crate::values;
+use crate::variants::{self, variants_of};
 use crate::Translator;
-use featurevisor::{
-    apply_variable_operations, get_portable_timestamp, is_valid_version, ConditionReader,
-    VariableMutationOperation, VariableValue,
-};
-use serde_json::{Map, Value};
-use std::collections::HashMap;
+use featurevisor::ConditionReader;
+use serde_json::{Map, Number, Value};
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
+
+pub(crate) use crate::mutations::{has_mutations, matching_mutations, mutated_rules};
+
+/// Where a reference keeps what mutations of the nodes around it change for this use of the schema.
+pub(crate) const OVERRIDES: &str = "\u{0}overrides";
 
 /// One validation: where issues go and how they are worded.
 pub(crate) struct Run<'a> {
@@ -28,15 +36,25 @@ pub(crate) struct Run<'a> {
     pub shapes: Vec<Vec<PathPart>>,
     // How many references the walk follows at this point, which only a value nested as deep can need.
     pub depth: usize,
+    // How many variants it passes through at this point, which a schema that leads to itself needs without a value.
+    pub variant_depth: usize,
     // Answers conditions in the schema's package evaluation, with the context its modules leave.
     pub matcher: Matcher<'a>,
+    // Reads what a keyword or an entry's param names, in the same evaluation.
+    pub reader: Reader<'a>,
     // Whether the evaluation has failed, a condition it read having failed, so no
     // issue is kept or worded: the value fails closed whatever the rules found.
     pub halted: &'a dyn Fn() -> bool,
+    // How the value is read, for a schema that does not read every value as given.
+    pub reading: Option<&'a Reading<'a>>,
 }
 
 fn never() -> bool {
     false
+}
+
+fn unread(_: &Value) -> Option<Value> {
+    None
 }
 
 /// Answers a schema's conditions in its package evaluation, with input leaves reading the value at the node.
@@ -56,12 +74,15 @@ impl<'a> Run<'a> {
             translate,
             store,
             matcher,
+            reader: &unread,
             halted: &never,
+            reading: None,
             issues: Vec::new(),
             trial: false,
             failed: false,
             shapes: Vec::new(),
             depth: 0,
+            variant_depth: 0,
         }
     }
 
@@ -78,25 +99,44 @@ impl<'a> Run<'a> {
 
 /// Where a validator is in the value, and how issues there are worded.
 #[derive(Clone)]
-pub(crate) struct Position {
+pub(crate) struct Position<'a> {
     pub path: Vec<PathPart>,
     pub lookup: Lookup,
+    /// The object the field sits in, whose fields a lookup's key can read.
+    pub around: Option<&'a Value>,
 }
 
-impl Position {
-    fn child(&self, part: PathPart, mpath: &str) -> Self {
+impl<'a> Position<'a> {
+    pub(crate) fn root() -> Position<'static> {
+        Position {
+            path: Vec::new(),
+            lookup: Lookup::default(),
+            around: None,
+        }
+    }
+
+    fn child<'b>(&self, part: PathPart, mpath: &str, around: Option<&'b Value>) -> Position<'b> {
         let mut path = self.path.clone();
         path.push(part);
         let mut lookup_path = self.lookup.mpath.clone();
         lookup_path.push(mpath.to_string());
-        Self {
+        Position {
             path,
             lookup: lookup(lookup_path, self.lookup.scopes.clone(), None, None),
+            around,
         }
     }
 }
 
-pub(crate) type Validator = Arc<dyn Fn(&Value, &mut Run<'_>, &Position) + Send + Sync>;
+pub(crate) type Validator =
+    Arc<dyn for<'r, 'p> Fn(&Value, &mut Run<'r>, &Position<'p>) + Send + Sync>;
+
+/// Judges a value against a list of choices.
+type Listed = Arc<dyn for<'r, 'p> Fn(&[Value], &Value, &mut Run<'r>, &Position<'p>) + Send + Sync>;
+
+/// A type's rules. `rules` is the node itself, or a copy whose keywords hold what they read.
+type Typed =
+    Arc<dyn for<'r, 'p> Fn(&Value, &mut Run<'r>, &Position<'p>, Option<&Value>) + Send + Sync>;
 
 /// Issues after which an object's issues could not trust the values they compare, `format` among
 /// them, since the operators that read timestamps and versions cannot compare a value that is neither.
@@ -116,7 +156,7 @@ const TYPES: [&str; 6] = ["string", "integer", "number", "boolean", "array", "ob
 /// schema can be 128 levels deep. A loop of references at one value, which lint
 /// rejects, reaches the limit too. Past it, and before a stack overflow could abort
 /// the process, the walk fails closed.
-const MAX_REFERENCE_DEPTH: usize = 128;
+pub(crate) const MAX_REFERENCE_DEPTH: usize = 128;
 
 pub(crate) fn lookup(
     mpath: Vec<String>,
@@ -145,7 +185,7 @@ fn params<const N: usize>(entries: [(&str, Value); N]) -> Map<String, Value> {
 
 pub(crate) fn report(
     run: &mut Run<'_>,
-    at: &Position,
+    at: &Position<'_>,
     code: &str,
     mut params: Map<String, Value>,
     own: Option<&str>,
@@ -191,11 +231,11 @@ pub(crate) fn translate(run: &mut Run<'_>, from: usize) {
 
 /// Where a missing field's issue sits: at the field, worded by the messages for that field, with its title.
 pub(crate) fn missing_field(
-    at: &Position,
+    at: &Position<'_>,
     key: &str,
     field: Option<&Value>,
     store: &Store,
-) -> Position {
+) -> Position<'static> {
     let mut mpath = at.lookup.mpath.clone();
     mpath.push(key.to_string());
     let mut scopes = at.lookup.scopes.clone();
@@ -210,7 +250,126 @@ pub(crate) fn missing_field(
             field.and_then(|field| title_of(field, store)),
             None,
         ),
+        around: None,
     }
+}
+
+/// A plain object's own value for a key.
+pub(crate) fn child_of<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    values::child(value, key)
+}
+
+/// Whether a node is left out of its object, whatever its value is.
+pub(crate) fn is_excluded(node: &Value) -> bool {
+    node.get("excluded") == Some(&Value::Bool(true))
+}
+
+/// A node, as it is or as a reference's use of a schema has it.
+pub(crate) enum Followed<'a> {
+    Own(&'a Value),
+    Shared(Arc<Value>),
+}
+
+impl Deref for Followed<'_> {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        match self {
+            Self::Own(value) => value,
+            Self::Shared(value) => value,
+        }
+    }
+}
+
+/// The schema a reference leads to, as this use of it has it: after the schema's own mutations
+/// come the changes that mutations around the reference make, so the use has the last word, and
+/// every other use stays as it is.
+pub(crate) fn reference_of(node: &Value, store: &Store) -> Option<Arc<Value>> {
+    let target = store.node(values::string(node, "schema")?)?;
+    let Some(overrides) = values::list(node, OVERRIDES) else {
+        return Some(target);
+    };
+    let mut mutations = values::list(&target, "mutations")
+        .cloned()
+        .unwrap_or_default();
+    mutations.extend(overrides.iter().cloned());
+    let mut used = (*target).clone();
+    if let Some(map) = used.as_object_mut() {
+        map.insert("mutations".into(), Value::Array(mutations));
+    }
+    Some(Arc::new(used))
+}
+
+/// The node a reference leads to, through any chain of references.
+pub(crate) fn follow_node<'a>(node: &'a Value, store: &Store) -> Option<Followed<'a>> {
+    if !node.is_object() {
+        return None;
+    }
+    let Some(key) = values::string(node, "schema") else {
+        return Some(Followed::Own(node));
+    };
+    let mut seen = vec![key.to_string()];
+    let mut current = reference_of(node, store)?;
+    loop {
+        if !current.is_object() {
+            return None;
+        }
+        let Some(key) = values::string(&current, "schema").map(str::to_string) else {
+            return Some(Followed::Shared(current));
+        };
+        if seen.contains(&key) {
+            return None;
+        }
+        seen.push(key);
+        current = reference_of(&current, store)?;
+    }
+}
+
+/// What a node says of a value: the node a reference leads to, and for one with variants, its
+/// shared fields with those of the variant the value says it is. Without a value, the shared
+/// fields alone.
+pub(crate) fn resolve_node<'a>(
+    node: &'a Value,
+    store: &Store,
+    value: Option<&Value>,
+) -> Option<Followed<'a>> {
+    let mut resolved = follow_node(node, store)?;
+    // A variant can have variants of its own, though never more than a value can nest.
+    for _ in 0..MAX_REFERENCE_DEPTH {
+        match variants::variant_for(&resolved, value, store) {
+            Some(variant) => resolved = Followed::Shared(Arc::new(variant)),
+            None => break,
+        }
+    }
+    Some(resolved)
+}
+
+/// What a node says with its references followed and its variants settled without a value, shared.
+pub(crate) fn resolved(node: &Value, store: &Store) -> Option<Arc<Value>> {
+    resolve_keyed(node, store).map(|(node, _)| node)
+}
+
+/// The same, with the key of the schema it is the entry of, none for a node that references
+/// nothing. A walk that describes a schema stops at a key already on its way.
+pub(crate) fn resolve_keyed(node: &Value, store: &Store) -> Option<(Arc<Value>, Option<String>)> {
+    if !node.is_object() {
+        return None;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut current = Arc::new(node.clone());
+    while let Some(key) = values::string(&current, "schema").map(str::to_string) {
+        if seen.contains(&key) {
+            return None;
+        }
+        current = reference_of(&current, store)?;
+        seen.push(key);
+    }
+    let resolved = resolve_node(&current, store, None)?;
+    let found = match resolved {
+        Followed::Own(_) => current,
+        Followed::Shared(shared) => shared,
+    };
+    Some((found, seen.last().cloned()))
 }
 
 /// A node's annotations, over those of the schema it references, so the reference's own win.
@@ -227,9 +386,8 @@ pub(crate) fn annotations_of(
         return own;
     }
     seen.push(key.to_string());
-    let referenced = store
-        .node(key)
-        .and_then(|target| annotations_of(&target, store, seen));
+    let referenced =
+        reference_of(node, store).and_then(|target| annotations_of(&target, store, seen));
     match (referenced, own) {
         (Some(mut referenced), Some(own)) => {
             referenced.extend(own);
@@ -239,11 +397,17 @@ pub(crate) fn annotations_of(
     }
 }
 
-pub(crate) fn title_of(node: &Value, store: &Store) -> Option<String> {
-    annotations_of(node, store, &mut Vec::new())?
+/// A title, which text that is empty or all white space is not.
+pub(crate) fn own_title(annotations: &Map<String, Value>) -> Option<String> {
+    annotations
         .get("title")?
         .as_str()
+        .filter(|title| !values::trim(title).is_empty())
         .map(str::to_string)
+}
+
+pub(crate) fn title_of(node: &Value, store: &Store) -> Option<String> {
+    own_title(&annotations_of(node, store, &mut Vec::new())?)
 }
 
 /// What an enum's options annotation says about one value, keyed by the value, or its JSON text.
@@ -292,38 +456,14 @@ pub(crate) fn own_scopes(
     if let Some(key) = values::string(node, "schema") {
         if !seen.iter().any(|item| item == key) {
             seen.push(key.to_string());
-            if let Some(target) = store.node(key) {
+            if let Some(target) = reference_of(node, store) {
                 own_scopes(Some(&target), base, store, scopes, seen);
             }
         }
     }
 }
 
-/// The node a reference resolves to, through any chain of references.
-pub(crate) fn resolve_node(node: &Value, store: &Store) -> Option<Arc<Value>> {
-    resolve_keyed(node, store).map(|(resolved, _)| resolved)
-}
-
-/// The node a reference resolves to, with the key of the schema it is the entry of, none for a node
-/// that references nothing. A walk that describes a schema stops at a key already on its way.
-pub(crate) fn resolve_keyed(node: &Value, store: &Store) -> Option<(Arc<Value>, Option<String>)> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut current = Arc::new(node.clone());
-    loop {
-        if !current.is_object() {
-            return None;
-        }
-        let Some(key) = values::string(&current, "schema").map(str::to_string) else {
-            return Some((current, seen.last().cloned()));
-        };
-        if seen.contains(&key) {
-            return None;
-        }
-        current = store.node(&key)?;
-        seen.push(key);
-    }
-}
-
+/// The kinds of value a branch takes, or none when the branch alone cannot say.
 fn branch_kinds(resolved: &Value) -> Option<Vec<String>> {
     if values::list(resolved, "oneOf").is_some() {
         return None;
@@ -354,14 +494,34 @@ fn branch_kinds(resolved: &Value) -> Option<Vec<String>> {
     Some(kinds)
 }
 
-/// Whether a node is a oneOf whose every branch is a const, a list of choices like an enum.
+/// Whether a node is a `oneOf` whose every branch is a `const`, a list of choices like an `enum`.
 pub(crate) fn is_const_list(node: &Value, store: &Store) -> bool {
     values::list(node, "oneOf").is_some_and(|branches| {
         !branches.is_empty()
             && branches.iter().all(|branch| {
-                resolve_node(branch, store).is_some_and(|resolved| values::has(&resolved, "const"))
+                resolve_node(branch, store, None)
+                    .is_some_and(|resolved| values::has(&resolved, "const"))
             })
     })
+}
+
+/// The one branch of a `oneOf` that takes a value's kind, or none when several do, none does, or
+/// a branch cannot say what it takes.
+pub(crate) fn sole_branch<'a>(node: &'a Value, value: &Value, store: &Store) -> Option<&'a Value> {
+    let kind = values::kind_of(value);
+    let mut sole = None;
+    for branch in values::list(node, "oneOf")? {
+        let kinds =
+            resolve_node(branch, store, None).and_then(|resolved| branch_kinds(&resolved))?;
+        if !kinds.iter().any(|known| known == kind) {
+            continue;
+        }
+        if sole.is_some() {
+            return None;
+        }
+        sole = Some(branch);
+    }
+    sole
 }
 
 fn compile_const_list(node: &Value) -> Validator {
@@ -371,7 +531,7 @@ fn compile_const_list(node: &Value) -> Validator {
         let options: Vec<Value> = branches
             .iter()
             .map(|branch| {
-                resolve_node(branch, store)
+                resolve_node(branch, store, None)
                     .and_then(|resolved| values::child(&resolved, "const").cloned())
                     .unwrap_or(Value::Null)
             })
@@ -393,7 +553,8 @@ fn compile_const_list(node: &Value) -> Validator {
 fn select_branch(branches: &[Value], store: &Store) -> Option<Vec<(String, usize)>> {
     let mut select: Vec<(String, usize)> = Vec::new();
     for (index, branch) in branches.iter().enumerate() {
-        let kinds = resolve_node(branch, store).and_then(|resolved| branch_kinds(&resolved))?;
+        let kinds =
+            resolve_node(branch, store, None).and_then(|resolved| branch_kinds(&resolved))?;
         for kind in kinds {
             match select.iter().find(|(known, _)| *known == kind) {
                 Some((_, other)) if *other != index => return None,
@@ -405,21 +566,110 @@ fn select_branch(branches: &[Value], store: &Store) -> Option<Vec<(String, usize
     Some(select)
 }
 
+/// What a `oneOf` with variants keeps of them, for the branches it led to when it was made.
+struct VariantCache {
+    /// The schemas a branch that references one led to, since a reference can lead to another
+    /// schema in a later datafile.
+    targets: Vec<Option<Arc<Value>>>,
+    found: Option<variants::Variants>,
+    /// The node and validator of each choice, by the branch chosen, or -1 for none.
+    settled: Mutex<HashMap<isize, (Arc<Value>, Validator)>>,
+}
+
+impl VariantCache {
+    fn made(node: &Value, store: &Store) -> Arc<Self> {
+        Arc::new(Self {
+            targets: targets_of(node, store),
+            found: variants_of(node, store),
+            settled: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn validator(&self, node: &Value, index: isize, store: &Store) -> Validator {
+        if let Some((_, validate)) = self
+            .settled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&index)
+        {
+            return Arc::clone(validate);
+        }
+        let found = self.found.as_ref().expect("variants");
+        let settled = Arc::new(variants::settle(node, found, index, store));
+        let validate = compile_node(&settled, store);
+        self.settled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(index, (settled, Arc::clone(&validate)));
+        validate
+    }
+}
+
+fn targets_of(node: &Value, store: &Store) -> Vec<Option<Arc<Value>>> {
+    values::list(node, "oneOf")
+        .into_iter()
+        .flatten()
+        .map(|branch| {
+            values::string(branch, "schema")
+                .is_some()
+                .then(|| store.node(values::string(branch, "schema").unwrap_or_default()))
+                .flatten()
+        })
+        .collect()
+}
+
+fn same_targets(first: &[Option<Arc<Value>>], second: &[Option<Arc<Value>>]) -> bool {
+    first.len() == second.len()
+        && first
+            .iter()
+            .zip(second)
+            .all(|(first, second)| match (first, second) {
+                (Some(first), Some(second)) => Arc::ptr_eq(first, second),
+                (None, None) => true,
+                _ => false,
+            })
+}
+
 fn compile_one_of(node: &Value, store: &Store) -> Validator {
     if is_const_list(node, store) {
         return compile_const_list(node);
     }
-    let branch_nodes = values::list(node, "oneOf").cloned().unwrap_or_default();
+    let node = node.clone();
+    let branch_nodes = values::list(&node, "oneOf").cloned().unwrap_or_default();
     let branches: Vec<Validator> = branch_nodes
         .iter()
         .map(|branch| compile_node(branch, store))
         .collect();
+    let print = values::fingerprint(&node);
+    // Kept until a branch's reference resolves to another schema.
+    let variants: Mutex<Arc<VariantCache>> = Mutex::new(VariantCache::made(&node, store));
     // Without a reference among the branches, what each takes cannot change, so it is worked out once.
     let fixed = branch_nodes
         .iter()
         .all(|branch| values::string(branch, "schema").is_none())
         .then(|| select_branch(&branch_nodes, store));
     Arc::new(move |value, run, at| {
+        let cache = {
+            let mut cache = variants.lock().unwrap_or_else(|error| error.into_inner());
+            if !same_targets(&cache.targets, &targets_of(&node, run.store)) {
+                *cache = VariantCache::made(&node, run.store);
+            }
+            Arc::clone(&cache)
+        };
+        // Objects told apart by a field: the one the value names judges it, with the shared fields.
+        if let Some(found) = &cache.found {
+            // Variants that lead to themselves, which lint refuses, fail closed where references do.
+            if run.variant_depth >= MAX_REFERENCE_DEPTH {
+                run.store.fail(run.schema, Failure::Depth);
+                report(run, at, "refineError", Map::new(), None);
+                return;
+            }
+            let validate = cache.validator(&node, found.chosen(value), run.store);
+            run.variant_depth += 1;
+            validate(value, run, at);
+            run.variant_depth -= 1;
+            return;
+        }
         // Read each time otherwise, since a branch's reference can resolve to another schema.
         let current;
         let select = match &fixed {
@@ -445,11 +695,18 @@ fn compile_one_of(node: &Value, store: &Store) -> Validator {
             return;
         }
         let mut matches = 0;
-        for branch in &branches {
+        let mut taken = None;
+        for (index, branch) in branches.iter().enumerate() {
             let mut trial = run.trial_run();
-            branch(value, &mut trial, at);
+            // Each branch can exclude, trim or leave blank other fields than the next.
+            let read = match run.reading {
+                Some(reading) => reading.read(&branch_nodes[index], value),
+                None => std::borrow::Cow::Borrowed(value),
+            };
+            branch(&read, &mut trial, at);
             if !trial.failed {
                 matches += 1;
+                taken = Some((index, read));
             }
         }
         if matches != 1 {
@@ -460,39 +717,59 @@ fn compile_one_of(node: &Value, store: &Store) -> Validator {
                 params([("matches", Value::from(matches))]),
                 None,
             );
+        } else if let (Some(reading), Some((index, read))) = (run.reading, &taken) {
+            reading.took(
+                &node,
+                value,
+                &branch_nodes[*index],
+                read,
+                matches!(read, std::borrow::Cow::Owned(_)),
+            );
         }
+        let _ = print;
     })
 }
 
-fn compile_string(node: &Value) -> Validator {
-    let min_length = values::number(node, "minLength").cloned();
-    let max_length = values::number(node, "maxLength").cloned();
-    let format = values::string(node, "format").map(str::to_string);
+fn code_point_length(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// A keyword that holds a number, or none without one.
+fn number_in(node: &Value, keyword: &str) -> Option<Number> {
+    values::number(node, keyword).cloned()
+}
+
+/// A string's rules, with the lengths a node holds or the rules it read in their place.
+fn compile_string(node: &Value) -> Typed {
+    let own = lengths(node);
+    let format = values::child(node, "format").cloned();
     let source = values::string(node, "pattern").map(str::to_string);
     let pattern = source.as_deref().and_then(patterns::compile);
-    Arc::new(move |value, run, at| {
+    Arc::new(move |value, run, at, rules| {
         let Some(text) = value.as_str() else {
             return;
         };
-        match format.as_deref() {
-            Some("date-time") if get_portable_timestamp(text).is_none() => report(
-                run,
-                at,
-                "format",
-                params([("format", Value::from("date-time"))]),
-                None,
-            ),
-            Some("semver") if !is_valid_version(text) => report(
-                run,
-                at,
-                "format",
-                params([("format", Value::from("semver"))]),
-                None,
-            ),
-            _ => {}
+        let read;
+        let (min_length, max_length) = match rules {
+            None => (&own.0, &own.1),
+            Some(rules) => {
+                read = lengths(rules);
+                (&read.0, &read.1)
+            }
+        };
+        if let Some(format) = &format {
+            if !formats::matches_format(format, text) {
+                report(
+                    run,
+                    at,
+                    "format",
+                    params([("format", format.clone())]),
+                    None,
+                );
+            }
         }
         if min_length.is_some() || max_length.is_some() {
-            let length = text.chars().count();
+            let length = code_point_length(text);
             if let Some(minimum) = min_length
                 .as_ref()
                 .filter(|minimum| (length as f64) < minimum.as_f64().unwrap_or(0.0))
@@ -528,7 +805,12 @@ fn compile_string(node: &Value) -> Validator {
             match &pattern {
                 // A pattern the regex crate cannot compile fails closed, since no value can be shown to match it.
                 None => {
-                    run.store.unsupported_pattern(source);
+                    run.store.fail(
+                        run.schema,
+                        Failure::Pattern {
+                            pattern: source.clone(),
+                        },
+                    );
                     report(
                         run,
                         at,
@@ -550,54 +832,148 @@ fn compile_string(node: &Value) -> Validator {
     })
 }
 
-fn compile_number(node: &Value) -> Validator {
-    let minimum = values::number(node, "minimum").cloned();
-    let maximum = values::number(node, "maximum").cloned();
-    Arc::new(move |value, run, at| {
+fn lengths(rules: &Value) -> (Option<Number>, Option<Number>) {
+    (number_in(rules, "minLength"), number_in(rules, "maxLength"))
+}
+
+/// The keywords a number's rules hold, each only when it is a number.
+struct Numbers {
+    minimum: Option<Number>,
+    maximum: Option<Number>,
+    exclusive_minimum: Option<Number>,
+    exclusive_maximum: Option<Number>,
+    multiple_of: Option<Number>,
+}
+
+pub(crate) fn numbers_of(node: &Value) -> [Option<Number>; 5] {
+    [
+        number_in(node, "minimum"),
+        number_in(node, "maximum"),
+        number_in(node, "exclusiveMinimum"),
+        number_in(node, "exclusiveMaximum"),
+        number_in(node, "multipleOf"),
+    ]
+}
+
+fn numbers(node: &Value) -> Numbers {
+    let [minimum, maximum, exclusive_minimum, exclusive_maximum, multiple_of] = numbers_of(node);
+    Numbers {
+        minimum,
+        maximum,
+        exclusive_minimum,
+        exclusive_maximum,
+        multiple_of,
+    }
+}
+
+fn compile_number(node: &Value) -> Typed {
+    let own = numbers(node);
+    Arc::new(move |value, run, at, rules| {
         let Some(number) = value.as_f64() else {
             return;
         };
-        if let Some(minimum) = minimum
-            .as_ref()
-            .filter(|minimum| number < minimum.as_f64().unwrap_or(f64::NEG_INFINITY))
-        {
-            report(
-                run,
-                at,
-                "minimum",
-                params([
-                    ("minimum", Value::Number(minimum.clone())),
-                    ("value", value.clone()),
-                ]),
-                None,
-            );
+        let read;
+        let numbers = match rules {
+            None => &own,
+            Some(rules) => {
+                read = self::numbers(rules);
+                &read
+            }
+        };
+        let limit = |bound: &Option<Number>| bound.as_ref().and_then(Number::as_f64);
+        if let Some(minimum) = &numbers.minimum {
+            if number < limit(&numbers.minimum).unwrap_or(f64::NEG_INFINITY) {
+                report(
+                    run,
+                    at,
+                    "minimum",
+                    params([
+                        ("minimum", Value::Number(minimum.clone())),
+                        ("value", value.clone()),
+                    ]),
+                    None,
+                );
+            }
         }
-        if let Some(maximum) = maximum
-            .as_ref()
-            .filter(|maximum| number > maximum.as_f64().unwrap_or(f64::INFINITY))
-        {
-            report(
-                run,
-                at,
-                "maximum",
-                params([
-                    ("maximum", Value::Number(maximum.clone())),
-                    ("value", value.clone()),
-                ]),
-                None,
-            );
+        if let Some(maximum) = &numbers.maximum {
+            if number > limit(&numbers.maximum).unwrap_or(f64::INFINITY) {
+                report(
+                    run,
+                    at,
+                    "maximum",
+                    params([
+                        ("maximum", Value::Number(maximum.clone())),
+                        ("value", value.clone()),
+                    ]),
+                    None,
+                );
+            }
+        }
+        if let Some(bound) = &numbers.exclusive_minimum {
+            if number <= limit(&numbers.exclusive_minimum).unwrap_or(f64::NEG_INFINITY) {
+                report(
+                    run,
+                    at,
+                    "exclusiveMinimum",
+                    params([
+                        ("exclusiveMinimum", Value::Number(bound.clone())),
+                        ("value", value.clone()),
+                    ]),
+                    None,
+                );
+            }
+        }
+        if let Some(bound) = &numbers.exclusive_maximum {
+            if number >= limit(&numbers.exclusive_maximum).unwrap_or(f64::INFINITY) {
+                report(
+                    run,
+                    at,
+                    "exclusiveMaximum",
+                    params([
+                        ("exclusiveMaximum", Value::Number(bound.clone())),
+                        ("value", value.clone()),
+                    ]),
+                    None,
+                );
+            }
+        }
+        if let Some(multiple) = &numbers.multiple_of {
+            let step = limit(&numbers.multiple_of).unwrap_or(f64::NAN);
+            if number % step != 0.0 {
+                report(
+                    run,
+                    at,
+                    "multipleOf",
+                    params([
+                        ("multipleOf", Value::Number(multiple.clone())),
+                        ("value", value.clone()),
+                    ]),
+                    None,
+                );
+            }
         }
     })
 }
 
-fn compile_array(node: &Value, store: &Store) -> Validator {
-    let min_items = values::number(node, "minItems").cloned();
-    let max_items = values::number(node, "maxItems").cloned();
+fn counts(rules: &Value) -> (Option<Number>, Option<Number>) {
+    (number_in(rules, "minItems"), number_in(rules, "maxItems"))
+}
+
+fn compile_array(node: &Value, store: &Store) -> Typed {
+    let own = counts(node);
     let items = values::child(node, "items").map(|items| compile_node(items, store));
     let unique = values::child(node, "uniqueItems") == Some(&Value::Bool(true));
-    Arc::new(move |value, run, at| {
+    Arc::new(move |value, run, at, rules| {
         let Some(list) = value.as_array() else {
             return;
+        };
+        let read;
+        let (min_items, max_items) = match rules {
+            None => (&own.0, &own.1),
+            Some(rules) => {
+                read = counts(rules);
+                (&read.0, &read.1)
+            }
         };
         let count = list.len();
         if let Some(minimum) = min_items
@@ -631,9 +1007,15 @@ fn compile_array(node: &Value, store: &Store) -> Validator {
             );
         }
         if unique {
-            if let Some(repeated) = (1..count)
-                .find(|&index| (0..index).any(|earlier| values::same(&list[earlier], &list[index])))
-            {
+            // One pass, since the length of a list is the sender's to choose.
+            let mut seen: HashSet<String> = HashSet::with_capacity(count);
+            let mut text = String::new();
+            let repeated = list.iter().position(|item| {
+                text.clear();
+                values::text_of(item, 0, &mut text);
+                !seen.insert(text.clone())
+            });
+            if let Some(repeated) = repeated {
                 report(
                     run,
                     at,
@@ -644,7 +1026,7 @@ fn compile_array(node: &Value, store: &Store) -> Validator {
             }
         }
         for (index, item) in list.iter().enumerate() {
-            let position = at.child(PathPart::Index(index), "[]");
+            let position = at.child(PathPart::Index(index), "[]", at.around);
             match &items {
                 Some(items) => items(item, run, &position),
                 // An array without items holds strings only.
@@ -665,7 +1047,7 @@ fn compile_array(node: &Value, store: &Store) -> Validator {
 }
 
 /// Where a key an object has no field for sits, worded by the object's messages, without a title of its own.
-fn untitled(at: &Position, key: &str) -> Position {
+fn untitled(at: &Position<'_>, key: &str) -> Position<'static> {
     let mut path = at.path.clone();
     path.push(PathPart::Key(key.to_string()));
     Position {
@@ -676,26 +1058,68 @@ fn untitled(at: &Position, key: &str) -> Position {
             None,
             None,
         ),
+        around: None,
     }
 }
 
-fn compile_object(node: &Value, store: &Store) -> Validator {
+/// The keys an object requires for a value, in order, each with the key that asks for it, or none
+/// for one `required` lists: those, then for each key of `dependentRequired` the value has, the
+/// ones it brings. Each comes once.
+pub(crate) fn required_keys(node: &Value, value: &Value) -> Vec<(String, Option<String>)> {
+    let mut keys: Vec<(String, Option<String>)> = Vec::new();
+    for key in values::list(node, "required").into_iter().flatten() {
+        if let Some(key) = key.as_str() {
+            if !keys.iter().any(|(known, _)| known == key) {
+                keys.push((key.to_string(), None));
+            }
+        }
+    }
+    // In name order, so a key two others bring names the same one in every SDK.
+    let dependent = values::map(node, "dependentRequired");
+    let mut triggers: Vec<&String> = dependent.into_iter().flat_map(Map::keys).collect();
+    triggers.sort();
+    for trigger in triggers {
+        let Some(brings) = dependent
+            .and_then(|map| map.get(trigger))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        if child_of(value, trigger).is_none() {
+            continue;
+        }
+        for key in brings.iter().filter_map(Value::as_str) {
+            if !keys.iter().any(|(known, _)| known == key) {
+                keys.push((key.to_string(), Some(trigger.clone())));
+            }
+        }
+    }
+    keys
+}
+
+/// The params of a missing key's issue, naming the key that asks for it when another does.
+pub(crate) fn missing_params(key: &str, depends_on: Option<&str>) -> Map<String, Value> {
+    match depends_on {
+        None => params([("key", Value::from(key))]),
+        Some(trigger) => params([
+            ("key", Value::from(key)),
+            ("dependentOn", Value::from(trigger)),
+        ]),
+    }
+}
+
+fn compile_object(node: &Value, store: &Store) -> Typed {
     let properties = values::map(node, "properties").cloned();
     let compiled: HashMap<String, Validator> = properties
         .iter()
         .flatten()
         .map(|(key, property)| (key.clone(), compile_node(property, store)))
         .collect();
-    let required: Vec<String> = values::list(node, "required")
-        .map(|required| {
-            required
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let additional = values::child(node, "additionalProperties").cloned();
+    let node = node.clone();
+    // Without `dependentRequired`, what an object requires is the same for every value.
+    let required = (!values::child(&node, "dependentRequired").is_some_and(Value::is_object))
+        .then(|| required_keys(&node, &Value::Null));
+    let additional = values::child(&node, "additionalProperties").cloned();
     let open = additional == Some(Value::Bool(true));
     let compiled_additional = additional
         .as_ref()
@@ -703,33 +1127,53 @@ fn compile_object(node: &Value, store: &Store) -> Validator {
         .map(|additional| compile_node(additional, store));
     // Anything but true or a schema, false included, takes no key beyond properties.
     let closed = additional.is_some() && !open && compiled_additional.is_none();
-    Arc::new(move |value, run, at| {
+    Arc::new(move |value, run, at, _| {
         let Some(object) = value.as_object() else {
             return;
         };
-        // Each key `required` lists must be there, whatever `properties` holds.
-        for key in &required {
+        // Each key the object requires must be there, whatever `properties` holds.
+        let computed;
+        let required = match &required {
+            Some(required) => required,
+            None => {
+                computed = required_keys(&node, value);
+                &computed
+            }
+        };
+        for (key, depends_on) in required {
             if object.contains_key(key) {
                 continue;
             }
             let field = properties
                 .as_ref()
                 .and_then(|properties| properties.get(key));
+            // What does not apply is never asked for.
+            if field.is_some_and(is_excluded) {
+                continue;
+            }
             report(
                 run,
                 &missing_field(at, key, field, run.store),
                 "required",
-                params([("key", Value::from(key.as_str()))]),
+                missing_params(key, depends_on.as_deref()),
                 None,
             );
         }
         for (key, child) in object {
             if let Some(validate) = compiled.get(key) {
-                validate(child, run, &at.child(PathPart::Key(key.clone()), key));
+                validate(
+                    child,
+                    run,
+                    &at.child(PathPart::Key(key.clone()), key, Some(value)),
+                );
             } else if open {
                 continue;
             } else if let Some(additional) = &compiled_additional {
-                additional(child, run, &at.child(PathPart::Key(key.clone()), "*"));
+                additional(
+                    child,
+                    run,
+                    &at.child(PathPart::Key(key.clone()), "*", Some(value)),
+                );
             } else if properties.is_some() || closed {
                 // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                 report(
@@ -768,73 +1212,8 @@ fn type_matches(kind: &str, value: &Value) -> bool {
     }
 }
 
-fn compile_rules(node: &Value, store: &Store) -> Validator {
-    if let Some(reference) = values::string(node, "schema").map(str::to_string) {
-        return Arc::new(move |value, run, at| {
-            if run.depth >= MAX_REFERENCE_DEPTH {
-                run.store.reference_too_deep(run.schema);
-                report(run, at, "refineError", Map::new(), None);
-                return;
-            }
-            match run.store.resolve(&reference) {
-                Some((_, validate)) => {
-                    run.depth += 1;
-                    validate(value, run, at);
-                    run.depth -= 1;
-                }
-                None => report(
-                    run,
-                    at,
-                    "schemaNotFound",
-                    params([("schema", Value::from(reference.as_str()))]),
-                    None,
-                ),
-            }
-        });
-    }
-    if values::list(node, "oneOf").is_some() {
-        return compile_one_of(node, store);
-    }
-    // A listed timestamp must still be one, so its typed rules run after the value matches.
-    let typed =
-        (values::string(node, "format") == Some("date-time")).then(|| compile_typed(node, store));
-    if let Some(constant) = values::child(node, "const").cloned() {
-        return Arc::new(move |value, run, at| {
-            if !values::same(value, &constant) {
-                report(
-                    run,
-                    at,
-                    "const",
-                    params([("const", constant.clone())]),
-                    None,
-                );
-            } else if let Some(typed) = &typed {
-                typed(value, run, at);
-            }
-        });
-    }
-    if let Some(options) = values::list(node, "enum").cloned() {
-        let entries: Vec<Option<Map<String, Value>>> = options
-            .iter()
-            .map(|option| option_entry(node, option).cloned())
-            .collect();
-        return Arc::new(move |value, run, at| {
-            if options.iter().any(|option| values::same(value, option)) {
-                if let Some(typed) = &typed {
-                    typed(value, run, at);
-                }
-                return;
-            }
-            let mut found = params([("options", Value::Array(options.clone()))]);
-            put_titles(&mut found, &entries);
-            report(run, at, "enum", found, None);
-        });
-    }
-    compile_typed(node, store)
-}
-
 /// A node's rules by its type: the type itself, then the keywords that type takes.
-fn compile_typed(node: &Value, store: &Store) -> Validator {
+fn compile_typed(node: &Value, store: &Store) -> Typed {
     // A type the package does not know, such as `null` or `"date"`, fails every value.
     let declared = values::child(node, "type").cloned();
     let kind = declared
@@ -852,7 +1231,7 @@ fn compile_typed(node: &Value, store: &Store) -> Validator {
     let number = applies(&["integer", "number"]).then(|| compile_number(node));
     let array = applies(&["array"]).then(|| compile_array(node, store));
     let object = applies(&["object"]).then(|| compile_object(node, store));
-    Arc::new(move |value, run, at| {
+    Arc::new(move |value, run, at, rules| {
         if let Some(declared) = &declared {
             let matches = known
                 && kind
@@ -880,12 +1259,137 @@ fn compile_typed(node: &Value, store: &Store) -> Validator {
             _ => return,
         };
         if let Some(validate) = validate {
-            validate(value, run, at);
+            validate(value, run, at, rules);
         }
     })
 }
 
-/// The value at a dot path inside a value, for input leaves, or None when absent.
+fn compile_rules(node: &Value, store: &Store) -> Validator {
+    if let Some(reference) = values::string(node, "schema").map(str::to_string) {
+        // A use that mutations around it changed keeps its own node, kept until the schema it leads to changes.
+        let overridden = values::child(node, OVERRIDES).is_some();
+        let node = node.clone();
+        let used: Mutex<Option<(Arc<Value>, Validator)>> = Mutex::new(None);
+        return Arc::new(move |value, run, at| {
+            if run.depth >= MAX_REFERENCE_DEPTH {
+                run.store.fail(run.schema, Failure::Depth);
+                report(run, at, "refineError", Map::new(), None);
+                return;
+            }
+            let resolved = if overridden {
+                run.store.node(&reference).map(|target| {
+                    let mut cached = used.lock().unwrap_or_else(|error| error.into_inner());
+                    match &*cached {
+                        Some((known, validate)) if Arc::ptr_eq(known, &target) => {
+                            Arc::clone(validate)
+                        }
+                        _ => {
+                            let validate = reference_of(&node, run.store)
+                                .map_or_else(nothing, |used| compile_node(&used, run.store));
+                            *cached = Some((target, Arc::clone(&validate)));
+                            validate
+                        }
+                    }
+                })
+            } else {
+                run.store.resolve(&reference).map(|(_, validate)| validate)
+            };
+            match resolved {
+                Some(validate) => {
+                    run.depth += 1;
+                    validate(value, run, at);
+                    run.depth -= 1;
+                }
+                None => report(
+                    run,
+                    at,
+                    "schemaNotFound",
+                    params([("schema", Value::from(reference.as_str()))]),
+                    None,
+                ),
+            }
+        });
+    }
+    if values::list(node, "oneOf").is_some() {
+        return compile_one_of(node, store);
+    }
+    let of_type = compile_typed(node, store);
+    let own: Validator = {
+        let of_type = Arc::clone(&of_type);
+        Arc::new(move |value, run, at| of_type(value, run, at, None))
+    };
+    // A listed timestamp must still be one, so its typed rules run after the value matches.
+    let typed: Option<Validator> =
+        (values::string(node, "format") == Some("date-time")).then(|| Arc::clone(&own));
+    if let Some(constant) = values::child(node, "const").cloned() {
+        return Arc::new(move |value, run, at| {
+            if !values::same(value, &constant) {
+                report(
+                    run,
+                    at,
+                    "const",
+                    params([("const", constant.clone())]),
+                    None,
+                );
+            } else if let Some(typed) = &typed {
+                typed(value, run, at);
+            }
+        });
+    }
+    let names = keywords::read_keywords(node);
+    let enumerated = values::list(node, "enum").is_some();
+    let node = node.clone();
+    let listed: Listed = {
+        let node = node.clone();
+        Arc::new(move |options, value, run, at| {
+            if options.iter().any(|option| values::same(value, option)) {
+                if let Some(typed) = &typed {
+                    typed(value, run, at);
+                }
+                return;
+            }
+            let entries: Vec<Option<Map<String, Value>>> = options
+                .iter()
+                .map(|option| option_entry(&node, option).cloned())
+                .collect();
+            let mut found = params([("options", Value::Array(options.to_vec()))]);
+            put_titles(&mut found, &entries);
+            report(run, at, "enum", found, None);
+        })
+    };
+    if !names.is_empty() {
+        return Arc::new(move |value, run, at| {
+            let found = keywords::resolve_keywords(&node, &names, run.reader, at.around);
+            if let Some(problem) = found.problem {
+                run.store.fail(
+                    run.schema,
+                    Failure::Read {
+                        code: problem.code,
+                        keyword: problem.keyword,
+                        read: problem.read,
+                    },
+                );
+                report(run, at, "refineError", Map::new(), None);
+                return;
+            }
+            for (keyword, read) in found.skipped {
+                run.store
+                    .fail(run.schema, Failure::Skipped { keyword, read });
+            }
+            match values::list(&found.rules, "enum") {
+                Some(options) => listed(options, value, run, at),
+                None => of_type(value, run, at, Some(&found.rules)),
+            }
+        });
+    }
+    if enumerated {
+        let options = values::list(&node, "enum").cloned().unwrap_or_default();
+        return Arc::new(move |value, run, at| listed(&options, value, run, at));
+    }
+    own
+}
+
+/// The value at a dot path inside a value, for input leaves, or none when absent.
 pub(crate) fn read_input(value: &Value, path: &str) -> Option<Value> {
     let parts: Vec<&str> = path.split('.').collect();
     let mut current = value;
@@ -906,117 +1410,9 @@ pub(crate) fn read_input(value: &Value, path: &str) -> Option<Value> {
     Some(current.clone())
 }
 
-pub(crate) fn input_reader(value: &Value) -> featurevisor::ConditionReader {
+pub(crate) fn input_reader(value: &Value) -> ConditionReader {
     let value = value.clone();
     Arc::new(move |path: &str| read_input(&value, path))
-}
-
-/// Where the rule an issue reports sits in a node's rules, such as
-/// properties.taxId.pattern, and whether the walk reached it, which it does
-/// not through a reference or a oneOf.
-fn rule_of(rules: &Value, path: &[PathPart], code: &str) -> (Vec<String>, bool) {
-    // A missing or an extra key is a rule of the object around it.
-    let steps = if matches!(code, "required" | "additionalProperties") {
-        &path[..path.len().saturating_sub(1)]
-    } else {
-        path
-    };
-    let mut at = Vec::new();
-    let mut current = rules;
-    for step in steps {
-        let property = match step {
-            PathPart::Key(key) => {
-                values::map(current, "properties").and_then(|properties| properties.get(key))
-            }
-            PathPart::Index(_) => None,
-        };
-        if let (Some(property), PathPart::Key(key)) = (property, step) {
-            at.push("properties".to_string());
-            at.push(key.clone());
-            current = property;
-        } else if let (PathPart::Index(_), Some(items)) = (
-            step,
-            values::child(current, "items").filter(|items| items.is_object()),
-        ) {
-            at.push("items".to_string());
-            current = items;
-        } else if let Some(additional) = values::child(current, "additionalProperties")
-            .filter(|additional| additional.is_object())
-        {
-            at.push("additionalProperties".to_string());
-            current = additional;
-        } else {
-            return (at, false);
-        }
-    }
-    match code {
-        "required" => at.push("required".to_string()),
-        "additionalProperties" => {
-            at.push("properties".to_string());
-            at.push(path.last().map(PathPart::to_string).unwrap_or_default());
-        }
-        _ => at.push(code.to_string()),
-    }
-    (at, true)
-}
-
-/// Whether an operation's path reaches a rule, as a prefix of it or, when the rule was reached, beyond it.
-fn reaches(operation: &[Value], rule: &[String], whole: bool) -> bool {
-    // A selector picks an item by its fields, as any item can.
-    operation
-        .iter()
-        .zip(rule)
-        .all(|(part, step)| part.is_object() || part.as_str() == Some(step.as_str()))
-        && (operation.len() <= rule.len() || whole)
-}
-
-pub(crate) fn has_mutations(node: &Value) -> bool {
-    values::list(node, "mutations").is_some_and(|mutations| !mutations.is_empty())
-}
-
-/// Which of a node's mutations match the value at it, as an id such as "0,2,".
-pub(crate) fn matching_mutations(node: &Value, value: &Value, matcher: Matcher<'_>) -> String {
-    // input reads the value at this node, so a mutation in address reads the address's own fields.
-    let reader = input_reader(value);
-    values::list(node, "mutations")
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter(|(_, mutation)| {
-            matcher(
-                values::child(mutation, "conditions").unwrap_or(&Value::Null),
-                &reader,
-            )
-        })
-        .map(|(index, _)| format!("{index},"))
-        .collect()
-}
-
-fn matched(id: &str) -> Vec<usize> {
-    id.split(',')
-        .filter_map(|index| index.parse().ok())
-        .collect()
-}
-
-/// A node's rules with the mutations an id names applied in order, without mutations.
-pub(crate) fn mutated_rules(node: &Value, id: &str) -> Result<Value, String> {
-    let mut rules = node.clone();
-    if let Some(rules) = rules.as_object_mut() {
-        rules.remove("mutations");
-    }
-    let mutations = values::list(node, "mutations").cloned().unwrap_or_default();
-    for index in matched(id) {
-        let operations = values::child(&mutations[index], "operations")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let operations: Vec<VariableMutationOperation> =
-            serde_json::from_value(operations).map_err(|error| error.to_string())?;
-        rules = apply_variable_operations(&VariableValue::from_json(rules), &operations)?.to_json();
-    }
-    if !rules.is_object() {
-        return Err("Mutations of a schema node must keep it an object".into());
-    }
-    Ok(rules)
 }
 
 struct Variant {
@@ -1026,10 +1422,10 @@ struct Variant {
     failure: Option<String>,
 }
 
-/// A node whose rules change under conditions: each value is validated
-/// against the node with every mutation whose conditions match applied, in
-/// order. Each combination of matches compiles once and is kept for the node.
-/// An issue whose rule a matching mutation set or changed names the last such mutation.
+/// A node whose rules change under conditions: each value is validated against the node with
+/// every mutation whose conditions match applied, in order. Each combination of matches compiles
+/// once and is kept for the node. An issue whose rule a matching mutation set or changed names
+/// the last such mutation.
 fn compile_mutations(node: &Value) -> Validator {
     let node = node.clone();
     let mutations = values::list(&node, "mutations")
@@ -1069,13 +1465,18 @@ fn compile_mutations(node: &Value) -> Validator {
         };
         let Some(validate) = &variant.validate else {
             // Operations the interpreter refuses fail closed: no value can be shown to meet rules nobody can read.
-            run.store
-                .mutation_failed(run.schema, variant.failure.as_deref().unwrap_or(""));
+            run.store.fail(
+                run.schema,
+                Failure::Mutation {
+                    error: variant.failure.clone().unwrap_or_default(),
+                },
+            );
             report(run, at, "refineError", Map::new(), None);
             return;
         };
         let start = run.issues.len();
         validate(value, run, at);
+        // Without a matching mutation, no issue names one.
         if variant.matched.is_empty() {
             return;
         }
@@ -1084,34 +1485,36 @@ fn compile_mutations(node: &Value) -> Validator {
             if run.issues[position].mutation.is_some() {
                 continue;
             }
-            let relative = run.issues[position]
-                .path
-                .get(at.path.len()..)
-                .unwrap_or(&[])
-                .to_vec();
+            let (code, issue_params, relative) = {
+                let issue = &run.issues[position];
+                (
+                    issue.code.clone(),
+                    issue.params.clone(),
+                    issue.path.get(at.path.len()..).unwrap_or(&[]).to_vec(),
+                )
+            };
             // An issue entry's issue sits at its own path, so the mutation is one that changed `issues`.
-            let refine = run.issues[position].code == "refine";
+            let refine = code == "refine";
             let (rule, whole) = if refine {
                 (Vec::new(), false)
             } else {
-                rule_of(&variant.rules, &relative, &run.issues[position].code)
-            };
-            let sets = |path: &[Value]| {
-                if refine {
-                    path.iter().any(|part| part.as_str() == Some("issues"))
-                } else {
-                    reaches(path, &rule, whole)
-                }
+                mutations::rule_of(&variant.rules, &relative, &code, &issue_params, run.store)
             };
             for &index in variant.matched.iter().rev() {
                 let mutation = &mutations[index];
-                if values::list(mutation, "operations")
+                let sets = values::list(mutation, "operations")
                     .into_iter()
                     .flatten()
                     .any(|operation| {
-                        sets(values::list(operation, "path").map_or(&[][..], Vec::as_slice))
-                    })
-                {
+                        let path = values::list(operation, "path").map_or(&[][..], Vec::as_slice);
+                        let reached = if refine {
+                            path.iter().any(|part| part.as_str() == Some("issues"))
+                        } else {
+                            mutations::reaches(path, &rule, whole)
+                        };
+                        reached && mutations::asks_for(operation, &rule, &code, &issue_params)
+                    });
+                if sets {
                     run.issues[position].mutation =
                         values::string(mutation, "key").map(str::to_string);
                     break;
@@ -1119,6 +1522,69 @@ fn compile_mutations(node: &Value) -> Validator {
             }
         }
     })
+}
+
+/// Conditions as a tree, since datafiles can carry them as JSON text, as features' are. As the
+/// SDK reads it, white space may come first.
+pub(crate) fn condition_tree(conditions: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    let Value::String(text) = conditions else {
+        return Some(std::borrow::Cow::Borrowed(conditions));
+    };
+    let trimmed = text.trim_start_matches(values::is_space);
+    if !trimmed.starts_with(['{', '[', '"']) {
+        return Some(std::borrow::Cow::Borrowed(conditions));
+    }
+    serde_json::from_str(text).ok().map(std::borrow::Cow::Owned)
+}
+
+/// Whether conditions read anything but the value validated: a segment, an attribute, a variable or a feature.
+pub(crate) fn reads_outside(conditions: &Value) -> bool {
+    let Some(tree) = condition_tree(conditions) else {
+        return false;
+    };
+    match &*tree {
+        Value::Array(items) => items.iter().any(reads_outside),
+        Value::Object(map) => {
+            let groups: Vec<&Value> = ["and", "or", "not"]
+                .iter()
+                .filter_map(|group| map.get(*group))
+                .collect();
+            if !groups.is_empty() {
+                return groups.into_iter().any(reads_outside);
+            }
+            !map.contains_key("input")
+                || map
+                    .get("valueFrom")
+                    .and_then(Value::as_object)
+                    .is_some_and(|from| !from.contains_key("input"))
+        }
+        Value::String(text) => text != "*",
+        _ => false,
+    }
+}
+
+/// An entry's `params` for its message: each literal as written, and each read answered, an
+/// `{ input }` from the value at the entry's node. One with no value is left out, so the message
+/// fills it with nothing.
+fn entry_params(
+    params: &Map<String, Value>,
+    value: &Value,
+    read: Reader<'_>,
+) -> Map<String, Value> {
+    let mut resolved = Map::new();
+    for (name, param) in params {
+        if name == "refine" || name == "title" {
+            continue;
+        }
+        let found = match param.as_object() {
+            Some(source) => keywords::read_source(source, read, Some(value)),
+            None => Some(param.clone()),
+        };
+        if let Some(found) = found {
+            resolved.insert(name.clone(), found);
+        }
+    }
+    resolved
 }
 
 /// Whether `inner`, a path relative to an object, is `outer` or a path inside it.
@@ -1130,11 +1596,10 @@ fn at_or_inside(inner: &[PathPart], outer: &[String]) -> bool {
             .all(|(part, own)| own.to_string() == *part)
 }
 
-/// An object's issues: after its own rules, each entry whose conditions match
-/// reports its issue at its path, with that field's title and the messages
-/// around it. An entry waits while an issue of shape sits at or inside its path,
-/// or anywhere in the object for an entry without one, as a check in code does,
-/// or at or inside a field its conditions read.
+/// An object's issues: after its own rules, each entry whose conditions match reports its issue
+/// at its path, with that field's title and the messages around it. An entry waits while an issue
+/// of shape sits at or inside its path, or anywhere in the object for an entry without one, as a
+/// check in code does, or at or inside a field its conditions read, whose value it could not trust.
 fn compile_issues(node: &Value, rules: Validator) -> Validator {
     let node = node.clone();
     let entries = values::list(&node, "issues").cloned().unwrap_or_default();
@@ -1162,6 +1627,7 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
             .iter()
             .map(|path| path[at.path.len().min(path.len())..].to_vec())
             .collect();
+        // `input` reads the value at this node, as a mutation's conditions do.
         let reader = input_reader(value);
         for (index, entry) in entries.iter().enumerate() {
             if shapes_found
@@ -1180,17 +1646,22 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
             }
             // The entry's own path, read once with the fields it waits for.
             let parts = &waits[index][0];
+            if run
+                .reading
+                .is_some_and(|reading| reading.excludes(&node, parts, value))
+            {
+                continue;
+            }
             let mut scopes = at.lookup.scopes.clone();
             let mut field: Option<Value> = Some(node.clone());
+            let mut held: Option<Value> = Some(value.clone());
             for (depth, part) in parts.iter().enumerate() {
-                field = field
-                    .as_ref()
-                    .and_then(|field| resolve_node(field, run.store))
-                    .and_then(|resolved| {
-                        values::map(&resolved, "properties")
-                            .and_then(|properties| properties.get(part))
-                            .cloned()
-                    });
+                field = field.as_ref().and_then(|field| {
+                    resolve_node(field, run.store, held.as_ref()).and_then(|resolved| {
+                        values::map(&resolved, "properties")?.get(part).cloned()
+                    })
+                });
+                held = held.as_ref().and_then(|held| child_of(held, part).cloned());
                 own_scopes(
                     field.as_ref(),
                     at.lookup.mpath.len() + depth + 1,
@@ -1216,10 +1687,104 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
                     title,
                     values::string(entry, "message").map(str::to_string),
                 ),
+                around: None,
             };
             let key = values::child(entry, "key").cloned().unwrap_or(Value::Null);
-            report(run, &target, "refine", params([("refine", key)]), None);
+            // The entry's own params, read only now that it reports, never over `refine` or `title`.
+            let mut found = values::map(entry, "params")
+                .map(|params| entry_params(params, value, run.reader))
+                .unwrap_or_default();
+            found.insert("refine".into(), key);
+            report(run, &target, "refine", found, None);
         }
+    })
+}
+
+/// The keys a delivered node may hold in this release: the keywords this package reads, and what
+/// sits beside them. Datafiles carry no authoring keys, so any other key is a keyword from a newer release.
+const KNOWN_KEYS: [&str; 31] = [
+    "type",
+    "schema",
+    "oneOf",
+    "format",
+    "enum",
+    "const",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "items",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "properties",
+    "required",
+    "dependentRequired",
+    "additionalProperties",
+    "excluded",
+    "blank",
+    "trim",
+    "messages",
+    "annotations",
+    "mutations",
+    "issues",
+    "hash",
+    OVERRIDES,
+];
+
+/// The keywords that hold a list, so anything else in one is from a newer release, such as a read.
+const LIST_KEYWORDS: [&str; 4] = ["required", "oneOf", "mutations", "issues"];
+
+/// A keyword that holds a list, `dependentRequired`, whose fields each do, or one that says how
+/// a field is read, when it holds anything else.
+fn unknown_shape(node: &Value) -> Option<String> {
+    for keyword in LIST_KEYWORDS {
+        if values::child(node, keyword).is_some_and(|value| !value.is_array()) {
+            return Some(keyword.to_string());
+        }
+    }
+    for (keyword, allowed) in [
+        ("excluded", &[Value::Bool(true), Value::Bool(false)][..]),
+        ("trim", &[Value::Bool(true), Value::Bool(false)][..]),
+        ("blank", &[Value::from("absent"), Value::from("value")][..]),
+    ] {
+        if values::child(node, keyword).is_some_and(|value| !allowed.contains(value)) {
+            return Some(keyword.to_string());
+        }
+    }
+    let dependent = values::child(node, "dependentRequired")?;
+    let Some(dependent) = dependent.as_object() else {
+        return Some("dependentRequired".into());
+    };
+    dependent
+        .iter()
+        .find(|(_, value)| !value.is_array())
+        .map(|(key, _)| format!("dependentRequired.{key}"))
+}
+
+/// What a node holds that this release cannot read, a key or a `format`: its name, and the format.
+fn unsupported_keyword(node: &Value) -> Option<(String, Option<String>)> {
+    let map = node.as_object()?;
+    if let Some(key) = map.keys().find(|key| !KNOWN_KEYS.contains(&key.as_str())) {
+        return Some((key.clone(), None));
+    }
+    if let Some(read) = unknown_shape(node).or_else(|| keywords::unsupported_read(node)) {
+        return Some((read, None));
+    }
+    let format = map.get("format")?;
+    (!formats::is_known(format)).then(|| {
+        (
+            "format".to_string(),
+            Some(
+                format
+                    .as_str()
+                    .map_or_else(|| values::stringify(format), str::to_string),
+            ),
+        )
     })
 }
 
@@ -1227,6 +1792,19 @@ fn compile_issues(node: &Value, rules: Validator) -> Validator {
 pub(crate) fn compile_node(node: &Value, store: &Store) -> Validator {
     if !node.is_object() {
         return nothing();
+    }
+    // A keyword from a newer release fails the node closed, rather than letting through what its rule would refuse.
+    if let Some((keyword, format)) = unsupported_keyword(node) {
+        return Arc::new(move |_, run, at| {
+            run.store.fail(
+                run.schema,
+                Failure::Keyword {
+                    keyword: keyword.clone(),
+                    format: format.clone(),
+                },
+            );
+            report(run, at, "refineError", Map::new(), None);
+        });
     }
     if has_mutations(node) {
         return compile_mutations(node);
@@ -1236,9 +1814,7 @@ pub(crate) fn compile_node(node: &Value, store: &Store) -> Validator {
         rules = compile_issues(node, rules);
     }
     let messages = values::map(node, "messages").cloned().map(Arc::new);
-    let title = values::child(node, "annotations")
-        .and_then(|annotations| values::string(annotations, "title"))
-        .map(str::to_string);
+    let title = values::map(node, "annotations").and_then(own_title);
     if messages.is_none() && title.is_none() {
         return rules;
     }
@@ -1263,6 +1839,7 @@ pub(crate) fn compile_node(node: &Value, store: &Store) -> Validator {
             &Position {
                 path: at.path.clone(),
                 lookup: found,
+                around: at.around,
             },
         );
     })

@@ -1,24 +1,116 @@
-//! What a handle's members describe with an input: rules with every matching mutation applied, at every depth.
+//! What a handle's members describe with an input: rules with every matching mutation applied,
+//! at every depth, and what a form needs to know about them.
 
-use crate::engine::{self, Matcher};
+use crate::engine::{
+    child_of, condition_tree, follow_node, is_excluded, reads_outside, reference_of, required_keys,
+    sole_branch, Matcher, MAX_REFERENCE_DEPTH,
+};
+use crate::keywords::{
+    describe_keywords, inputs_of_source, is_default_read, read_keywords, Reader, READ_KEYWORDS,
+};
+use crate::mutations::{has_mutations, matching_mutations, mutated_rules};
 use crate::paths::Step;
-use crate::store::{Adjust, Store};
+use crate::store::Store;
 use crate::values;
+use crate::variants::{assign, variant_for, variants_of};
 use serde_json::{Map, Value};
-use std::rc::Rc;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
-/// Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
-pub(crate) fn adjuster(matcher: Matcher<'_>) -> Adjust<'_> {
-    Rc::new(move |node, value| {
-        if !engine::has_mutations(node) {
-            return node.clone();
-        }
-        let id = engine::matching_mutations(node, value.unwrap_or(&Value::Null), matcher);
-        engine::mutated_rules(node, &id).unwrap_or_else(|_| node.clone())
-    })
+/// A node with the mutations that matched applied, and which they were.
+pub(crate) struct Adjusted<'n> {
+    pub rules: Cow<'n, Value>,
+    /// The matching mutations as an id such as `0,2,`, the same for the same ones.
+    pub id: String,
 }
 
-fn map_children(node: &Value, map: &dyn Fn(&Value, Option<&str>, bool) -> Value) -> Value {
+/// Applies a node's mutations whose conditions match the value at it and the context.
+pub(crate) type Adjust<'a> = &'a (dyn for<'n> Fn(&'n Value, Option<&Value>) -> Adjusted<'n> + 'a);
+
+/// Applies a node's matching mutations. A node whose mutations cannot be applied stays as it is,
+/// since a view describes a form and validating reports the failure.
+pub(crate) fn adjuster<'a>(
+    matcher: Matcher<'a>,
+) -> impl for<'n> Fn(&'n Value, Option<&Value>) -> Adjusted<'n> + 'a {
+    move |node, value| {
+        if !has_mutations(node) {
+            return Adjusted {
+                rules: Cow::Borrowed(node),
+                id: String::new(),
+            };
+        }
+        let id = matching_mutations(node, value.unwrap_or(&Value::Null), matcher);
+        match mutated_rules(node, &id) {
+            Ok(rules) => Adjusted {
+                rules: Cow::Owned(rules),
+                id,
+            },
+            Err(_) => Adjusted {
+                rules: Cow::Borrowed(node),
+                id: String::new(),
+            },
+        }
+    }
+}
+
+/// Applies the mutations that always apply, for what describes a schema without an input.
+pub(crate) fn always<'n>(node: &'n Value, _: Option<&Value>) -> Adjusted<'n> {
+    adjuster(&|conditions: &Value, _: &featurevisor::ConditionReader| {
+        conditions.as_str() == Some("*")
+    })(node, None)
+}
+
+/// A node as it is, where no mutation applies.
+pub(crate) fn unchanged<'n>(node: &'n Value, _: Option<&Value>) -> Adjusted<'n> {
+    Adjusted {
+        rules: Cow::Borrowed(node),
+        id: String::new(),
+    }
+}
+
+/// Whether a schema has mutations that always apply, at any depth, which the build could not apply itself.
+pub(crate) fn always_changes(node: &Value, store: &Store) -> bool {
+    some_node(
+        node,
+        store,
+        &|each| {
+            values::list(each, "mutations").is_some_and(|mutations| {
+                mutations.iter().any(|mutation| {
+                    values::child(mutation, "conditions").and_then(Value::as_str) == Some("*")
+                })
+            })
+        },
+        &mut Vec::new(),
+    )
+}
+
+/// The children of a node: a property with its key, the items and an open object's values with
+/// `[]` and `*`, and a `oneOf` branch with none.
+type MapChild<'a> = dyn FnMut(&Value, Option<&str>, Option<&'static str>) -> Value + 'a;
+
+type Kid<'a> = (&'a Value, Option<&'a str>, Option<&'static str>);
+
+fn kids(node: &Value) -> Vec<Kid<'_>> {
+    let mut found: Vec<Kid<'_>> = Vec::new();
+    for (key, property) in values::map(node, "properties").into_iter().flatten() {
+        found.push((property, Some(key.as_str()), None));
+    }
+    if let Some(items) = values::child(node, "items").filter(|items| items.is_object()) {
+        found.push((items, None, Some("[]")));
+    }
+    if let Some(additional) =
+        values::child(node, "additionalProperties").filter(|additional| additional.is_object())
+    {
+        found.push((additional, None, Some("*")));
+    }
+    for branch in values::list(node, "oneOf").into_iter().flatten() {
+        found.push((branch, None, None));
+    }
+    found
+}
+
+/// A copy of a node with each child mapped.
+fn map_children(node: &Value, map: &mut MapChild<'_>) -> Value {
     let mut copy = node.clone();
     let Some(object) = copy.as_object_mut() else {
         return copy;
@@ -26,82 +118,316 @@ fn map_children(node: &Value, map: &dyn Fn(&Value, Option<&str>, bool) -> Value)
     if let Some(properties) = values::map(node, "properties") {
         let mapped: Map<String, Value> = properties
             .iter()
-            .map(|(key, child)| (key.clone(), map(child, Some(key), false)))
+            .map(|(key, child)| (key.clone(), map(child, Some(key), None)))
             .collect();
         object.insert("properties".into(), Value::Object(mapped));
     }
     if let Some(items) = values::child(node, "items").filter(|items| items.is_object()) {
-        object.insert("items".into(), map(items, None, true));
+        object.insert("items".into(), map(items, None, Some("[]")));
     }
     if let Some(additional) =
         values::child(node, "additionalProperties").filter(|additional| additional.is_object())
     {
-        object.insert("additionalProperties".into(), map(additional, None, true));
+        object.insert(
+            "additionalProperties".into(),
+            map(additional, None, Some("*")),
+        );
     }
     if let Some(branches) = values::list(node, "oneOf") {
-        object.insert(
-            "oneOf".into(),
-            Value::Array(
-                branches
-                    .iter()
-                    .map(|branch| map(branch, None, false))
-                    .collect(),
-            ),
-        );
+        let mapped: Vec<Value> = branches
+            .iter()
+            .map(|branch| map(branch, None, None))
+            .collect();
+        object.insert("oneOf".into(), Value::Array(mapped));
     }
     copy
 }
 
-/// A node's subtree for a value, with the matching mutations applied at every
-/// node for the value there. References are inlined, so each use of a schema
-/// resolves for its own value. Items and an open object's values resolve for
-/// no value, since each is its own.
+/// Where a node of a view keeps the schemas it came through, whose references `resolve_tree` put it in place of.
+const INLINED: &str = "\u{0}inlined";
+
+/// The keys of the schemas a node references, one through another and through a nullable one's branch.
+pub(crate) fn references_of(node: &Value, store: &Store) -> Vec<String> {
+    if !node.is_object() {
+        return Vec::new();
+    }
+    if let Some(branches) = values::list(node, "oneOf") {
+        let others: Vec<&Value> = branches
+            .iter()
+            .filter(|branch| values::child(branch, "const") != Some(&Value::Null))
+            .collect();
+        return if others.len() == 1 {
+            references_of(others[0], store)
+        } else {
+            Vec::new()
+        };
+    }
+    let mut keys: Vec<String> = values::list(node, INLINED)
+        .into_iter()
+        .flatten()
+        .filter_map(|key| key.as_str().map(str::to_string))
+        .collect();
+    let mut current = Some(std::sync::Arc::new(node.clone()));
+    while let Some(each) = current {
+        let Some(key) = values::string(&each, "schema") else {
+            break;
+        };
+        if keys.iter().any(|known| known == key) {
+            break;
+        }
+        keys.push(key.to_string());
+        current = reference_of(&each, store);
+    }
+    keys
+}
+
+/// A node's subtree for a value, with the matching mutations applied at every node for the value
+/// there, and what its keywords read in their place. References are inlined, so each use of a
+/// schema, such as a billing and a shipping address, resolves for its own value. Items and the
+/// values of an open object resolve for no value, since each is its own, and keep every variant
+/// to choose from, as a node does outside a view.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_tree(
     node: &Value,
     value: Option<&Value>,
-    adjust: &Adjust,
+    adjust: Adjust<'_>,
     store: &Store,
+    // What its keywords read, or none for a schema that reads nothing, whose nodes hold their values.
+    read: Option<Reader<'_>>,
+    // The object the node's value sits in, whose fields a lookup's key can read.
+    around: Option<&Value>,
+    // Whether the node stands for no one value.
+    open: bool,
     seen: &[String],
+    // How many variants of itself the walk has passed through at this value.
+    hops: usize,
 ) -> Value {
-    let current = adjust(node, value);
-    if !current.is_object() {
-        return current;
+    let adjusted = adjust(node, value).rules.into_owned();
+    if !adjusted.is_object() {
+        return adjusted;
     }
-    let Some(key) = values::string(&current, "schema").map(str::to_string) else {
-        return map_children(&current, &|child, name, many| {
-            let child_value = if many {
+    let mut current = match read {
+        Some(read) if !read_keywords(&adjusted).is_empty() || is_default_read(&adjusted) => {
+            describe_keywords(&adjusted, read, around)
+        }
+        _ => adjusted,
+    };
+    let key = values::string(&current, "schema").map(str::to_string);
+    if !open && key.is_none() && hops < MAX_REFERENCE_DEPTH {
+        if let Some(variant) = variant_for(&current, value, store) {
+            return resolve_tree(
+                &variant,
+                value,
+                adjust,
+                store,
+                read,
+                around,
+                open,
+                seen,
+                hops + 1,
+            );
+        }
+    }
+    let Some(key) = key else {
+        // What the value's own keys bring is required of it as any key is.
+        if values::child(&current, "dependentRequired").is_some_and(Value::is_object) {
+            let required: Vec<Value> = required_keys(&current, value.unwrap_or(&Value::Null))
+                .into_iter()
+                .map(|(key, _)| Value::String(key))
+                .collect();
+            if let Some(map) = current.as_object_mut() {
+                map.insert("required".into(), Value::Array(required));
+            }
+        }
+        return map_children(&current, &mut |child, name, many| {
+            let child_value = if many.is_some() {
                 None
             } else if let Some(name) = name {
-                value.and_then(|value| values::child(value, name))
+                value.and_then(|value| child_of(value, name))
             } else {
                 value
             };
-            resolve_tree(child, child_value, adjust, store, seen)
+            resolve_tree(
+                child,
+                child_value,
+                adjust,
+                store,
+                read,
+                // A field's and an open value's is this object. An item's is the one around its list.
+                if name.is_some() || many == Some("*") {
+                    value
+                } else {
+                    around
+                },
+                open || many.is_some(),
+                seen,
+                0,
+            )
         });
     };
-    let target = (!seen.contains(&key)).then(|| store.node(&key)).flatten();
+    let target = (!seen.contains(&key))
+        .then(|| reference_of(&current, store))
+        .flatten();
     let Some(target) = target else {
         return current;
     };
     let mut nested = seen.to_vec();
-    nested.push(key);
-    let mut inner = resolve_tree(&target, value, adjust, store, &nested);
-    // The reference's own annotations win over the referenced schema's, as they do outside a view.
-    let mut annotations = values::map(&inner, "annotations")
-        .cloned()
-        .unwrap_or_default();
-    annotations.extend(
-        values::map(&current, "annotations")
-            .cloned()
-            .unwrap_or_default(),
+    nested.push(key.clone());
+    let inner = resolve_tree(
+        &target, value, adjust, store, read, around, open, &nested, hops,
     );
-    if let Some(inner) = inner.as_object_mut() {
-        inner.insert("annotations".into(), Value::Object(annotations));
+    // The reference's own annotations win over the referenced schema's, as they do outside a view.
+    let annotations = assign(&[
+        values::child(&inner, "annotations"),
+        values::child(&current, "annotations"),
+    ]);
+    let mut came: Vec<Value> = vec![Value::String(key)];
+    came.extend(values::list(&inner, INLINED).cloned().unwrap_or_default());
+    let mut found = inner;
+    if let Some(map) = found.as_object_mut() {
+        map.insert("annotations".into(), Value::Object(annotations));
+        map.insert(INLINED.into(), Value::Array(came));
     }
-    inner
+    found
 }
 
-/// A copy of values with a value at a path, so the fields around it read as they will.
+/// Whether a test holds for a node or any under it, at any depth and through references.
+pub(crate) fn some_node(
+    node: &Value,
+    store: &Store,
+    test: &dyn Fn(&Value) -> bool,
+    seen: &mut Vec<String>,
+) -> bool {
+    if !node.is_object() {
+        return false;
+    }
+    if test(node) {
+        return true;
+    }
+    if let Some(key) = values::string(node, "schema") {
+        if !seen.iter().any(|known| known == key) {
+            seen.push(key.to_string());
+            if let Some(target) = reference_of(node, store) {
+                if some_node(&target, store, test, seen) {
+                    return true;
+                }
+            }
+        }
+    }
+    kids(node)
+        .into_iter()
+        .any(|(child, _, _)| some_node(child, store, test, seen))
+}
+
+/// Whether a value a mutation writes holds a keyword that reads, at any depth.
+fn writes_reads(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(writes_reads),
+        Value::Object(map) => {
+            !read_keywords(value).is_empty()
+                || is_default_read(value)
+                || map.values().any(writes_reads)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a mutation's operation can leave a keyword that reads: one it writes, or one in a node it writes.
+fn operation_reads(operation: &Value) -> bool {
+    let last = values::list(operation, "path").and_then(|path| path.last());
+    let value = values::child(operation, "value");
+    value.is_some_and(writes_reads)
+        || (value.is_some_and(Value::is_object)
+            && last
+                .and_then(Value::as_str)
+                .is_some_and(|last| READ_KEYWORDS.contains(&last) || last == "default"))
+        || (last.and_then(Value::as_str) == Some("annotations")
+            && value.is_some_and(|value| {
+                is_default_read(&Value::Object(Map::from_iter([(
+                    "annotations".to_string(),
+                    value.clone(),
+                )])))
+            }))
+}
+
+/// Whether a node's own keywords or `default` are read, or can be once one of its mutations matches.
+fn holds_reads(node: &Value) -> bool {
+    !read_keywords(node).is_empty()
+        || is_default_read(node)
+        || values::list(node, "mutations").is_some_and(|mutations| {
+            mutations.iter().any(|mutation| {
+                values::list(mutation, "operations")
+                    .is_some_and(|operations| operations.iter().any(operation_reads))
+            })
+        })
+}
+
+/// Whether any keyword of a node, at any depth and through references, or any `default` beside
+/// them, is read rather than written, or can be once a mutation matches, so what describes the
+/// node depends on the context.
+pub(crate) fn reads_values(node: &Value, store: &Store) -> bool {
+    some_node(node, store, &holds_reads, &mut Vec::new())
+}
+
+/// Whether a node's answers follow the context, at any depth and through references: through
+/// what its keywords read, or through a condition of its mutations or issues that reads more than
+/// the value validated.
+pub(crate) fn follows_context(node: &Value, store: &Store) -> bool {
+    some_node(
+        node,
+        store,
+        &|each| {
+            holds_reads(each)
+                || ["mutations", "issues"].iter().any(|list| {
+                    values::list(each, list).is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry.is_object()
+                                && reads_outside(
+                                    values::child(entry, "conditions").unwrap_or(&Value::Null),
+                                )
+                        })
+                    })
+                })
+        },
+        &mut Vec::new(),
+    )
+}
+
+/// Whether a node's own keywords change how a value is read.
+fn reads_differently(node: &Value) -> bool {
+    values::has(node, "excluded")
+        || values::string(node, "blank") == Some("absent")
+        || node.get("trim") == Some(&Value::Bool(true))
+}
+
+/// Whether a value a mutation writes holds a keyword that changes how a value is read.
+fn holds_reading(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(holds_reading),
+        Value::Object(map) => reads_differently(value) || map.values().any(holds_reading),
+        _ => false,
+    }
+}
+
+/// Whether a value is read otherwise than as given anywhere under a node, or can be once a
+/// mutation matches, so a schema that never does costs nothing more.
+pub(crate) fn reads_input(node: &Value, store: &Store) -> bool {
+    some_node(
+        node,
+        store,
+        &|each| {
+            reads_differently(each)
+                || variants_of(each, store).is_some()
+                || writes_of(each, store)
+                    .iter()
+                    .any(|write| holds_reading(&write.written.part))
+        },
+        &mut Vec::new(),
+    )
+}
+
+/// A copy of values with a value at a path, so the fields around it read as they will. `[]` and
+/// `*` name no one place.
 pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Value {
     let Some((step, rest)) = steps.split_first() else {
         return value;
@@ -134,91 +460,722 @@ pub(crate) fn place(values: Option<&Value>, steps: &[Step], value: Value) -> Val
 
 /// Calls back with the input paths conditions read, in input and valueFrom, through every group.
 pub(crate) fn inputs_of(conditions: &Value, found: &mut dyn FnMut(&str)) {
-    if let Value::String(text) = conditions {
-        let text = text.trim();
-        if text.starts_with(['{', '[', '"']) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                inputs_of(&parsed, found);
+    let Some(conditions) = condition_tree(conditions) else {
+        return;
+    };
+    match &*conditions {
+        Value::Array(items) => {
+            for item in items {
+                inputs_of(item, found);
             }
         }
-        return;
-    }
-    if let Value::Array(items) = conditions {
-        for item in items {
-            inputs_of(item, found);
-        }
-        return;
-    }
-    if !conditions.is_object() {
-        return;
-    }
-    if let Some(input) = values::string(conditions, "input") {
-        found(input);
-    }
-    if let Some(input) =
-        values::child(conditions, "valueFrom").and_then(|source| values::string(source, "input"))
-    {
-        found(input);
-    }
-    for group in ["and", "or", "not"] {
-        if let Some(children) = values::child(conditions, group) {
-            inputs_of(children, found);
-        }
-    }
-}
-
-/// The fields, relative to a node, that the conditions of its mutations and
-/// issues read, at any depth and through references, as field takes paths.
-pub(crate) fn reads_of(node: Option<&Value>, store: &Store) -> Vec<String> {
-    fn join(at: &str, path: &str) -> String {
-        if at.is_empty() {
-            path.to_string()
-        } else {
-            format!("{at}.{path}")
-        }
-    }
-    fn visit(current: &Value, at: &str, seen: &[String], store: &Store, reads: &mut Vec<String>) {
-        if !current.is_object() {
-            return;
-        }
-        for list in ["mutations", "issues"] {
-            for entry in values::list(current, list).into_iter().flatten() {
-                inputs_of(
-                    values::child(entry, "conditions").unwrap_or(&Value::Null),
-                    &mut |path| {
-                        let joined = join(at, path);
-                        if !reads.contains(&joined) {
-                            reads.push(joined);
-                        }
-                    },
-                );
+        Value::Object(map) => {
+            if let Some(Value::String(input)) = map.get("input") {
+                found(input);
             }
-        }
-        if let Some(key) = values::string(current, "schema") {
-            if !seen.iter().any(|item| item == key) {
-                if let Some(target) = store.node(key) {
-                    let mut nested = seen.to_vec();
-                    nested.push(key.to_string());
-                    visit(&target, at, &nested, store, reads);
+            if let Some(Value::String(input)) =
+                map.get("valueFrom").and_then(|from| from.get("input"))
+            {
+                found(input);
+            }
+            for group in ["and", "or", "not"] {
+                if let Some(children) = map.get(group) {
+                    inputs_of(children, found);
                 }
             }
         }
-        for (name, child) in values::map(current, "properties").into_iter().flatten() {
-            visit(child, &join(at, name), seen, store, reads);
+        _ => {}
+    }
+}
+
+/// A field path joined as `reads_of` writes them: dots between keys, and `[]` after a list.
+fn join_read(at: &str, path: &str) -> String {
+    if at.is_empty() {
+        path.to_string()
+    } else {
+        format!("{at}.{path}")
+    }
+}
+
+/// A path relative to a node, which may be the node's own or start at its items, joined to the node's.
+fn placed(at: &str, path: &str) -> String {
+    if path.is_empty() {
+        at.to_string()
+    } else if path.starts_with('[') {
+        format!("{at}{path}")
+    } else {
+        join_read(at, path)
+    }
+}
+
+/// The part of a node that a mutation's operation writes.
+pub(crate) struct Written {
+    /// The field it writes into, relative to the mutation's node, or an empty path for that node.
+    pub at: String,
+    /// The object that field sits in, when it is not the mutation's node itself.
+    pub owner: Option<String>,
+    /// What the field's node holds where nothing matches.
+    pub before: Option<Value>,
+    /// The path left inside the field's node: empty when the whole node is written.
+    pub rest: Vec<Value>,
+    /// The field's node as the operation writes it, with nothing but what it writes.
+    pub part: Value,
+    /// The schemas its path goes past, each with the field that references it.
+    pub past: Vec<(String, Value)>,
+}
+
+/// Follows an operation's path through `properties`, `items` and references to the field it writes into.
+fn written_by(operation: &Value, node: &Value, store: &Store) -> Written {
+    let path = values::list(operation, "path").cloned().unwrap_or_default();
+    let mut at = String::new();
+    let mut owner: Option<String> = None;
+    let mut before: Option<Value> = Some(node.clone());
+    let mut index = 0;
+    let mut past: Vec<(String, Value)> = Vec::new();
+    while index < path.len() {
+        let next = path.get(index + 1);
+        let mut passed: Vec<String> = Vec::new();
+        let mut each = before.clone();
+        while let Some(key) = each
+            .as_ref()
+            .and_then(|each| values::string(each, "schema").map(str::to_string))
+        {
+            let target = each.as_ref().and_then(|each| reference_of(each, store));
+            let Some(target) = target.filter(|target| target.is_object() && !passed.contains(&key))
+            else {
+                break;
+            };
+            passed.push(key);
+            past.push((at.clone(), (*target).clone()));
+            each = Some((*target).clone());
         }
-        if let Some(items) = values::child(current, "items") {
-            visit(items, &format!("{at}[]"), seen, store, reads);
+        before = before
+            .as_ref()
+            .and_then(|before| follow_node(before, store))
+            .map(|followed| (*followed).clone());
+        match (path[index].as_str(), next) {
+            (Some("properties"), Some(Value::String(name))) => {
+                owner = Some(at.clone());
+                at = placed(&at, name);
+                before = before
+                    .as_ref()
+                    .and_then(|before| values::child(before, "properties"))
+                    .and_then(|properties| values::child(properties, name))
+                    .cloned();
+                index += 2;
+            }
+            (Some("items"), _) => {
+                at = format!("{at}[]");
+                before = before
+                    .as_ref()
+                    .and_then(|before| values::child(before, "items"))
+                    .cloned();
+                index += 1;
+            }
+            (Some("oneOf"), Some(Value::Number(number))) => {
+                // A branch's fields sit where the node's do.
+                before = before
+                    .as_ref()
+                    .and_then(|before| values::list(before, "oneOf"))
+                    .and_then(|branches| branches.get(number.as_u64().unwrap_or(u64::MAX) as usize))
+                    .cloned();
+                index += 2;
+            }
+            _ => break,
         }
-        if let Some(additional) = values::child(current, "additionalProperties") {
-            visit(additional, &join(at, "*"), seen, store, reads);
+    }
+    let rest: Vec<Value> = path[index..].to_vec();
+    let mut part = values::child(operation, "value")
+        .cloned()
+        .unwrap_or(Value::Null);
+    for step in rest.iter().rev() {
+        part = match step {
+            Value::String(key) => Value::Object(Map::from_iter([(key.clone(), part)])),
+            _ => Value::Array(vec![part]),
+        };
+    }
+    Written {
+        at,
+        owner,
+        before,
+        rest,
+        part,
+        past,
+    }
+}
+
+/// An operation of a node's mutations, with its mutation and what it writes.
+pub(crate) struct Write<'n> {
+    pub mutation: &'n Value,
+    pub operation: &'n Value,
+    pub written: Written,
+}
+
+/// Every operation of a node's mutations, with its mutation and what it writes.
+pub(crate) fn writes_of<'n>(node: &'n Value, store: &Store) -> Vec<Write<'n>> {
+    let mut writes = Vec::new();
+    for mutation in values::list(node, "mutations").into_iter().flatten() {
+        for operation in values::list(mutation, "operations").into_iter().flatten() {
+            if values::list(operation, "path").is_some() {
+                writes.push(Write {
+                    mutation,
+                    operation,
+                    written: written_by(operation, node, store),
+                });
+            }
         }
-        for branch in values::list(current, "oneOf").into_iter().flatten() {
-            visit(branch, at, seen, store, reads);
+    }
+    writes
+}
+
+/// The object around the field an operation writes into, whose fields a lookup there reads.
+fn owner_of(at: &str, written: &Written, owner: Option<&str>) -> Option<String> {
+    match &written.owner {
+        Some(own) => Some(placed(at, own)),
+        None => owner.map(str::to_string),
+    }
+}
+
+/// The fields, relative to a node, that the conditions of its mutations and issues read, at any
+/// depth and through references, and those a keyword looks up its value by, as `field` takes paths.
+pub(crate) fn reads_of(node: Option<&Value>, store: &Store) -> Vec<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        current: &Value,
+        at: &str,
+        seen: &[String],
+        owner: Option<&str>,
+        store: &Store,
+        reads: &mut Vec<String>,
+    ) {
+        if !current.is_object() {
+            return;
+        }
+        let add = |read: String, reads: &mut Vec<String>| {
+            if !reads.contains(&read) {
+                reads.push(read);
+            }
+        };
+        // A lookup's key is a field beside this one, which nothing names from the field itself.
+        if let Some(owner) = owner {
+            for keyword in read_keywords(current) {
+                let mut found = Vec::new();
+                inputs_of_source(&current[keyword], &mut |path| {
+                    found.push(join_read(owner, path))
+                });
+                for read in found {
+                    add(read, reads);
+                }
+            }
+        }
+        for list in ["mutations", "issues"] {
+            for entry in values::list(current, list).into_iter().flatten() {
+                let mut found = Vec::new();
+                inputs_of(
+                    entry
+                        .get("conditions")
+                        .filter(|_| entry.is_object())
+                        .unwrap_or(&Value::Null),
+                    &mut |path| found.push(join_read(at, path)),
+                );
+                for read in found {
+                    add(read, reads);
+                }
+            }
+        }
+        // What a mutation writes reads once it matches, as what the node holds does.
+        for write in writes_of(current, store) {
+            let written = &write.written;
+            visit(
+                &written.part,
+                &placed(at, &written.at),
+                seen,
+                owner_of(at, written, owner).as_deref(),
+                store,
+                reads,
+            );
+        }
+        // What tells variants apart is read, to know which fields there are.
+        if let Some(variants) = variants_of(current, store) {
+            add(join_read(at, &variants.key), reads);
+        }
+        // A key that brings others is read, to know whether they are required.
+        for trigger in values::map(current, "dependentRequired")
+            .into_iter()
+            .flat_map(Map::keys)
+        {
+            add(join_read(at, trigger), reads);
+        }
+        if let Some(key) = values::string(current, "schema") {
+            if !seen.iter().any(|known| known == key) {
+                if let Some(target) = reference_of(current, store) {
+                    let mut nested = seen.to_vec();
+                    nested.push(key.to_string());
+                    visit(&target, at, &nested, owner, store, reads);
+                }
+            }
+        }
+        for (child, name, many) in kids(current) {
+            let child_at = match (name, many) {
+                (Some(name), _) => join_read(at, name),
+                (None, Some("[]")) => format!("{at}[]"),
+                (None, Some(many)) => join_read(at, many),
+                (None, None) => at.to_string(),
+            };
+            let child_owner = if name.is_some() || many == Some("*") {
+                Some(at)
+            } else {
+                owner
+            };
+            visit(child, &child_at, seen, child_owner, store, reads);
         }
     }
     let mut reads = Vec::new();
     if let Some(node) = node {
-        visit(node, "", &[], store, &mut reads);
+        visit(node, "", &[], None, store, &mut reads);
     }
     reads
+}
+
+/// The names a value lists, a string, strings, or the lists of a map, for a change to what is required.
+fn names_in(value: &Value, into: &mut Vec<String>) {
+    match value {
+        Value::String(name) => {
+            if !into.contains(name) {
+                into.push(name.clone());
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| names_in(item, into)),
+        Value::Object(map) => map.values().for_each(|item| names_in(item, into)),
+        _ => {}
+    }
+}
+
+/// What `dependents_of` gathers: what each field read changes, the entries that report, and the
+/// fields whose exclusion another decides.
+struct Dependents {
+    index: BTreeMap<String, Vec<String>>,
+    entries: Vec<(Vec<String>, String)>,
+    hides: Vec<(String, String)>,
+}
+
+impl Dependents {
+    fn add(&mut self, read: &str, target: &str) {
+        if target.is_empty() || target == read {
+            return;
+        }
+        let list = self.index.entry(read.to_string()).or_default();
+        if !list.iter().any(|known| known == target) {
+            list.push(target.to_string());
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.index.values().map(Vec::len).sum()
+    }
+}
+
+/// The fields, relative to a node, that one of its mutation's operations changes: the field it
+/// writes into, or for a change to what that object requires, every field it names. One that sets
+/// or removes a whole list changes every field the list can hold too, whether the node, another
+/// mutation or a schema it reaches into put it there.
+fn changed_fields(
+    operation: &Value,
+    written: &Written,
+    listed: &dyn Fn(&str, &str) -> Vec<Value>,
+    store: &Store,
+) -> Vec<String> {
+    let at = &written.at;
+    let keyword = written.rest.first().and_then(Value::as_str);
+    if let Some(keyword @ ("required" | "dependentRequired")) = keyword {
+        let mut names = Vec::new();
+        if let Some(value) = values::child(operation, "value") {
+            names_in(value, &mut names);
+        }
+        if matches!(values::string(operation, "op"), Some("set" | "remove")) {
+            if let Some(held) = written
+                .before
+                .as_ref()
+                .and_then(|before| values::child(before, keyword))
+            {
+                names_in(held, &mut names);
+            }
+            for other in listed(at, keyword) {
+                names_in(&other, &mut names);
+            }
+            // A change to one use of a schema comes after the schema's own, so it undoes those too.
+            for (from, node) in &written.past {
+                for write in writes_of(node, store) {
+                    if &placed(from, &write.written.at) == at
+                        && write.written.rest.first().and_then(Value::as_str) == Some(keyword)
+                    {
+                        if let Some(value) = values::child(write.operation, "value") {
+                            names_in(value, &mut names);
+                        }
+                    }
+                }
+            }
+        }
+        return names.iter().map(|name| placed(at, name)).collect();
+    }
+    if at.is_empty() {
+        Vec::new()
+    } else {
+        vec![at.clone()]
+    }
+}
+
+/// Which fields, relative to a node, to validate again when another changes: for each field the
+/// conditions of a mutation or an issue entry read, at any depth and through references, the
+/// fields that mutation changes and the field that entry reports at, whether its conditions match
+/// now or not, as `reads_of` writes paths.
+pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<String, Vec<String>> {
+    fn visit(
+        current: &Value,
+        at: &str,
+        seen: &[String],
+        owner: Option<&str>,
+        store: &Store,
+        state: &mut Dependents,
+    ) {
+        if !current.is_object() {
+            return;
+        }
+        if let Some(owner) = owner {
+            for keyword in read_keywords(current) {
+                let mut found = Vec::new();
+                inputs_of_source(&current[keyword], &mut |path| {
+                    found.push(join_read(owner, path))
+                });
+                for read in found {
+                    state.add(&read, at);
+                }
+            }
+        }
+        let writes = writes_of(current, store);
+        let listed = |field: &str, keyword: &str| -> Vec<Value> {
+            writes
+                .iter()
+                .filter(|write| {
+                    write.written.at == field
+                        && write.written.rest.first().and_then(Value::as_str) == Some(keyword)
+                })
+                .filter_map(|write| values::child(write.operation, "value").cloned())
+                .collect()
+        };
+        for write in &writes {
+            let written = &write.written;
+            let fields = changed_fields(write.operation, written, &listed, store);
+            // A field written whole is excluded, or not, as what is written says.
+            let excludes = written.rest.is_empty() || child_of(&written.part, "excluded").is_some();
+            let mut paths = Vec::new();
+            inputs_of(
+                values::child(write.mutation, "conditions").unwrap_or(&Value::Null),
+                &mut |path| paths.push(join_read(at, path)),
+            );
+            for path in paths {
+                for field in &fields {
+                    let target = placed(at, field);
+                    state.add(&path, &target);
+                    if excludes {
+                        state.hides.push((path.clone(), target));
+                    }
+                }
+            }
+            // What it writes reads once the mutation matches, as what the node holds does.
+            visit(
+                &written.part,
+                &placed(at, &written.at),
+                seen,
+                owner_of(at, written, owner).as_deref(),
+                store,
+                state,
+            );
+        }
+        for entry in values::list(current, "issues").into_iter().flatten() {
+            if !entry.is_object() {
+                continue;
+            }
+            let target = match values::string(entry, "path") {
+                Some(path) => join_read(at, path),
+                None => at.to_string(),
+            };
+            let mut reads = Vec::new();
+            inputs_of(
+                values::child(entry, "conditions").unwrap_or(&Value::Null),
+                &mut |path| reads.push(join_read(at, path)),
+            );
+            for param in values::map(entry, "params")
+                .into_iter()
+                .flat_map(Map::values)
+            {
+                inputs_of_source(param, &mut |path| reads.push(join_read(at, path)));
+            }
+            state.entries.push((reads, target));
+        }
+        // Choosing another variant takes away the fields of the one before.
+        if let Some(variants) = variants_of(current, store) {
+            let by = join_read(at, &variants.key);
+            for branch in &variants.branches {
+                for name in values::map(&branch.node, "properties")
+                    .into_iter()
+                    .flat_map(Map::keys)
+                {
+                    state.add(&by, &join_read(at, name));
+                    if *name != variants.key {
+                        state.hides.push((by.clone(), join_read(at, name)));
+                    }
+                }
+            }
+        }
+        for (trigger, brings) in values::map(current, "dependentRequired")
+            .into_iter()
+            .flatten()
+        {
+            let mut names = Vec::new();
+            names_in(brings, &mut names);
+            for name in names {
+                state.add(&join_read(at, trigger), &join_read(at, &name));
+            }
+        }
+        if let Some(key) = values::string(current, "schema") {
+            if !seen.iter().any(|known| known == key) {
+                if let Some(target) = reference_of(current, store) {
+                    let mut nested = seen.to_vec();
+                    nested.push(key.to_string());
+                    visit(&target, at, &nested, owner, store, state);
+                }
+            }
+        }
+        for (child, name, many) in kids(current) {
+            let child_at = match (name, many) {
+                (Some(name), _) => join_read(at, name),
+                (None, Some("[]")) => format!("{at}[]"),
+                (None, Some(many)) => join_read(at, many),
+                (None, None) => at.to_string(),
+            };
+            let child_owner = if name.is_some() || many == Some("*") {
+                Some(at)
+            } else {
+                owner
+            };
+            visit(child, &child_at, seen, child_owner, store, state);
+        }
+    }
+    let mut state = Dependents {
+        index: BTreeMap::new(),
+        entries: Vec::new(),
+        hides: Vec::new(),
+    };
+    if let Some(node) = node {
+        visit(node, "", &[], None, store, &mut state);
+    }
+    // Entries judge no shape themselves, so one pass over what the rest can change is enough.
+    let shaped: Vec<(String, Vec<String>)> = state
+        .index
+        .iter()
+        .map(|(read, fields)| (read.clone(), fields.clone()))
+        .collect();
+    for (reads, target) in std::mem::take(&mut state.entries) {
+        for read in &reads {
+            state.add(read, &target);
+        }
+        for (changed, fields) in &shaped {
+            if fields.iter().any(|field| reads.contains(field)) {
+                state.add(changed, &target);
+            }
+        }
+    }
+    // Rules read an excluded field as absent, so what decides that decides what they answer too,
+    // through as many fields as exclude one another in turn.
+    let hides = std::mem::take(&mut state.hides);
+    let mut before = usize::MAX;
+    while !hides.is_empty() && before != state.size() {
+        before = state.size();
+        for (by, field) in &hides {
+            let snapshot: Vec<(String, Vec<String>)> = state
+                .index
+                .iter()
+                .map(|(read, fields)| (read.clone(), fields.clone()))
+                .collect();
+            for (read, fields) in snapshot {
+                if read == *field
+                    || read.starts_with(&format!("{field}."))
+                    || read.starts_with(&format!("{field}[]"))
+                {
+                    for target in fields {
+                        state.add(by, &target);
+                    }
+                }
+            }
+        }
+    }
+    state.index
+}
+
+/// A path as `reads_of` writes it, with `[]` for every index, and the indexes it held in order.
+pub(crate) fn canonical_read(steps: &[Step]) -> (String, Vec<usize>) {
+    let mut path = String::new();
+    let mut indexes = Vec::new();
+    for step in steps {
+        match step {
+            Step::Key(key) => path = join_read(&path, key),
+            Step::Values => path = join_read(&path, "*"),
+            Step::Items => path.push_str("[]"),
+            Step::Index(index) => {
+                path.push_str("[]");
+                indexes.push(*index);
+            }
+        }
+    }
+    (path, indexes)
+}
+
+/// A dependent's path for a form library, with the indexes of the field that changed where the
+/// two share a list, so a row's dependents are that row's: `items[].price` for `items.2.room` is
+/// `items.2.price`. A list they do not share keeps `[]`.
+pub(crate) fn place_indexes(dependent: &str, changed: &str, indexes: &[usize]) -> String {
+    let parts: Vec<&str> = dependent.split("[]").collect();
+    let changed_parts: Vec<&str> = changed.split("[]").collect();
+    let mut out = parts[0].to_string();
+    for list in 1..parts.len() {
+        // The same list in both, reached by the same fields, and an index the change names.
+        let shared = list - 1 < indexes.len()
+            && parts[..list].join("[]")
+                == changed_parts[..list.min(changed_parts.len())].join("[]");
+        if !shared {
+            return format!("{out}[]{}", parts[list..].join("[]"));
+        }
+        out = format!(
+            "{}{}{}",
+            if out.is_empty() {
+                String::new()
+            } else {
+                format!("{out}.")
+            },
+            indexes[list - 1],
+            parts[list]
+        );
+    }
+    out
+}
+
+/// What a form has yet to fill: every field required now, and those of them without a value.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct Progress {
+    /// Every field required now, by dots with each row's index, in the order the rules list them.
+    pub required: Vec<String>,
+    /// Those of them without a value.
+    pub missing: Vec<String>,
+}
+
+/// The fields required now in a value, by dots with each row's index, with each node's matching
+/// mutations applied for the value at it, inside the objects and rows the value holds, and those
+/// of them without a value.
+pub(crate) fn progress_of(
+    node: &Value,
+    value: &Value,
+    adjust: Adjust<'_>,
+    store: &Store,
+) -> Progress {
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        current: &Value,
+        at: &str,
+        value: &Value,
+        seen: &[String],
+        hops: usize,
+        adjust: Adjust<'_>,
+        store: &Store,
+        result: &mut Progress,
+    ) {
+        let mut resolved = adjust(current, Some(value)).rules.into_owned();
+        let mut followed: Vec<String> = seen.to_vec();
+        while let Some(key) = values::string(&resolved, "schema").map(str::to_string) {
+            if followed.contains(&key) {
+                return;
+            }
+            followed.push(key);
+            let Some(target) = reference_of(&resolved, store) else {
+                return;
+            };
+            resolved = adjust(&target, Some(value)).rules.into_owned();
+        }
+        // The variant the value says it is, or the branch that takes it, such as a nullable object's.
+        let branch = variant_for(&resolved, Some(value), store)
+            .or_else(|| sole_branch(&resolved, value, store).cloned());
+        if let Some(branch) = branch.filter(|_| hops < MAX_REFERENCE_DEPTH) {
+            return visit(
+                &branch,
+                at,
+                value,
+                &followed,
+                hops + 1,
+                adjust,
+                store,
+                result,
+            );
+        }
+        if !resolved.is_object() {
+            return;
+        }
+        if let Value::Array(list) = value {
+            let Some(items) = values::child(&resolved, "items") else {
+                return;
+            };
+            for (index, item) in list.iter().enumerate() {
+                visit(
+                    items,
+                    &join_read(at, &index.to_string()),
+                    item,
+                    &followed,
+                    0,
+                    adjust,
+                    store,
+                    result,
+                );
+            }
+            return;
+        }
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        let properties = values::map(&resolved, "properties");
+        for (name, _) in required_keys(&resolved, value) {
+            if properties
+                .and_then(|properties| properties.get(&name))
+                .is_some_and(is_excluded)
+            {
+                continue;
+            }
+            let path = join_read(at, &name);
+            result.required.push(path.clone());
+            if !object.contains_key(&name) {
+                result.missing.push(path);
+            }
+        }
+        if let Some(properties) = properties {
+            // In name order, which every SDK can follow whatever its maps keep.
+            let mut names: Vec<&String> = properties.keys().collect();
+            names.sort();
+            for name in names {
+                if let Some(child) = object.get(name) {
+                    visit(
+                        &properties[name],
+                        &join_read(at, name),
+                        child,
+                        &followed,
+                        0,
+                        adjust,
+                        store,
+                        result,
+                    );
+                }
+            }
+        }
+    }
+    let mut result = Progress::default();
+    visit(node, "", value, &[], 0, adjust, store, &mut result);
+    result
 }

@@ -175,7 +175,7 @@ fn validates_json_values_and_parses_into_a_type() {
             assert_eq!(error.schema, "signUp");
             assert_eq!(
                 error.to_string(),
-                r#"signUp: 2 issues. Value at "username" is required."#
+                "signUp: 2 issues. Username is required."
             );
             assert_eq!(
                 error.flatten().field_errors["password"],
@@ -197,7 +197,7 @@ fn validates_json_values_and_parses_into_a_type() {
     .unwrap();
     assert_eq!(
         issue,
-        json!({ "message": "Value at \"username\" is required.", "path": ["username"], "code": "required",
+        json!({ "message": "Username is required.", "path": ["username"], "code": "required",
                 "params": { "key": "username", "title": "Username" }, "schema": "signUp" })
     );
     assert_eq!(

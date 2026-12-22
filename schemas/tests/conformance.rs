@@ -70,65 +70,112 @@ fn validation_conformance() {
         "/../conformance/schemas-validation.json"
     ));
     assert_eq!(fixture["kind"], "featurevisor.schemas-validation");
-    assert_eq!(fixture["schemaVersion"], 2);
+    assert_eq!(fixture["schemaVersion"], 3);
     let cases = fixture["cases"].as_array().unwrap();
     assert!(!cases.is_empty());
+    let mut failures: Vec<String> = Vec::new();
     for case in cases {
-        let datafile = json!({
-            "schemaVersion": "4", "revision": "1", "segments": case.get("segments").cloned().unwrap_or(json!({})),
-            "features": {}, "variables": {}, "schemas": case["schemas"],
-        });
-        let diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
-        let reported = diagnostics.clone();
-        let f = create_featurevisor(FeaturevisorOptions {
-            datafile: Some(DatafileInput::Json(datafile.to_string())),
-            context: Some(context_of(&case["context"])),
-            // Errors reach on_diagnostic only at their own level or below.
-            log_level: Some(featurevisor::LogLevel::Error),
-            on_diagnostic: Some(Arc::new(move |diagnostic| {
-                reported.lock().unwrap().push(diagnostic.code.clone());
-            })),
-            ..Default::default()
-        });
-        let schemas = Schemas::new(&f);
-        let mut expected: Vec<String> = case["issues"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|issue| {
-                let mut fields = Map::new();
-                for key in ["code", "path", "params", "mutation"] {
-                    if let Some(item) = issue.get(key) {
-                        fields.insert(key.into(), item.clone());
-                    }
-                }
-                canonical(&Value::Object(fields))
-            })
-            .collect();
-        expected.sort();
-        // Twice, so a compiled schema answers as a fresh one does.
-        for _ in 0..2 {
-            let result = schemas.validate(case["schema"].as_str().unwrap(), &case["value"], None);
-            let mut actual: Vec<String> = result
-                .issues
-                .iter()
-                .map(|issue| portable(issue, false))
-                .collect();
-            actual.sort();
-            assert_eq!(actual, expected, "{}", case["name"]);
+        let name = case["name"].as_str().unwrap().to_string();
+        if std::env::var("TRACE_CASES").is_ok() {
+            eprintln!("case: {name}");
         }
-        // The error diagnostics the case reports, each once, when it gives them.
-        if let Some(wanted) = case.get("diagnostics").and_then(Value::as_array) {
-            let mut wanted: Vec<String> = wanted
-                .iter()
-                .filter_map(|code| code.as_str().map(String::from))
-                .collect();
-            wanted.sort();
-            let mut actual = diagnostics.lock().unwrap().clone();
-            actual.sort();
-            assert_eq!(actual, wanted, "{}", case["name"]);
+        let outcome = std::panic::catch_unwind(|| validation_case(case));
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => failures.push(format!("{name}: {message}")),
+            Err(_) => failures.push(format!("{name}: panicked")),
         }
     }
+    eprintln!("{} cases, {} failed", cases.len(), failures.len());
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases failed:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+fn validation_case(case: &Value) -> Result<(), String> {
+    let datafile = json!({
+        "schemaVersion": "4", "revision": "1", "segments": case.get("segments").cloned().unwrap_or(json!({})),
+        "features": {}, "variables": case.get("variables").cloned().unwrap_or(json!({})), "schemas": case["schemas"],
+    });
+    let diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reported = diagnostics.clone();
+    let f = create_featurevisor(FeaturevisorOptions {
+        datafile: Some(DatafileInput::Json(datafile.to_string())),
+        context: Some(context_of(&case["context"])),
+        // Errors reach on_diagnostic only at their own level or below.
+        log_level: Some(featurevisor::LogLevel::Error),
+        on_diagnostic: Some(Arc::new(move |diagnostic| {
+            reported.lock().unwrap().push(diagnostic.code.clone());
+        })),
+        ..Default::default()
+    });
+    let schemas = Schemas::new(&f);
+    let key = case["schema"].as_str().unwrap();
+    let mut expected: Vec<String> = case["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|issue| {
+            let mut fields = Map::new();
+            for key in ["code", "path", "params", "mutation"] {
+                if let Some(item) = issue.get(key) {
+                    fields.insert(key.into(), item.clone());
+                }
+            }
+            canonical(&Value::Object(fields))
+        })
+        .collect();
+    expected.sort();
+    // What a valid value answers with: what the case says was read, or the value itself.
+    let wanted = case
+        .get("validated")
+        .or_else(|| case.get("payload"))
+        .unwrap_or(&case["value"]);
+    // Twice, so a compiled schema answers as a fresh one does.
+    for _ in 0..2 {
+        let result = schemas.validate(key, &case["value"], None);
+        let mut actual: Vec<String> = result
+            .issues
+            .iter()
+            .map(|issue| portable(issue, false))
+            .collect();
+        actual.sort();
+        if actual != expected {
+            return Err(format!("issues {actual:?}, expected {expected:?}"));
+        }
+        if expected.is_empty()
+            && canonical(result.value.as_ref().unwrap_or(&Value::Null)) != canonical(wanted)
+        {
+            return Err(format!("validated {:?}, expected {wanted}", result.value));
+        }
+    }
+    if let Some(payload) = case.get("payload") {
+        let view = schemas
+            .get(key)
+            .with_input(&case["value"], Some(&context_of(&case["context"])));
+        let found = view.payload().unwrap_or(Value::Null);
+        if canonical(&found) != canonical(payload) {
+            return Err(format!("payload {found}, expected {payload}"));
+        }
+    }
+    // The error diagnostics the case reports, each once, when it gives them.
+    if let Some(wanted) = case.get("diagnostics").and_then(Value::as_array) {
+        let mut wanted: Vec<String> = wanted
+            .iter()
+            .filter_map(|code| code.as_str().map(String::from))
+            .collect();
+        wanted.sort();
+        let mut actual = diagnostics.lock().unwrap().clone();
+        actual.sort();
+        if actual != wanted {
+            return Err(format!("diagnostics {actual:?}, expected {wanted:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn schemas_for(datafile: &str, context: &Value) -> Schemas {
@@ -214,47 +261,135 @@ fn options_json(options: &[SchemaOption]) -> Value {
     )
 }
 
+fn texts(value: &Value) -> Vec<String> {
+    serde_json::from_value(value.clone()).unwrap()
+}
+
 #[test]
 fn a_built_datafile_describes_fields_as_javascript_does() {
     let (datafile, expected) = built();
     let schemas = schemas_for(&datafile, &json!({}));
     let sign_up = schemas.get("signUp");
     let business = sign_up.with_input(&json!({ "accountType": "business" }), None);
+    let bank = schemas.get("payment").with_input(
+        &json!({ "method": "bank", "amount": 5000, "cardToken": "a" }),
+        None,
+    );
+    let moving = schemas
+        .get("household")
+        .with_input(&json!({ "moving": true }), None);
+    let membership = schemas.get("membership").with_input(
+        &json!({
+            "accountType": "personal", "companyName": "Acme", "nickname": "", "seats": null,
+            "password": "", "billing": { "city": 5 }, "guests": [{ "email": " " }]
+        }),
+        None,
+    );
+    let member_business = schemas.get("membership").with_input(
+        &json!({
+            "accountType": "business", "companyName": " Acme ", "nickname": "  ",
+            "billing": { "country": "nl" }, "guests": [{ "email": " " }]
+        }),
+        None,
+    );
+    let booking = schemas.get("booking");
+    let booking_street = booking.with_input(
+        &json!({ "street": "Markt", "guests": [{ "idType": "passport" }, {}] }),
+        None,
+    );
+    let order = schemas.get("order");
+    let dutch_order = order.with_input(
+        &json!({ "country": "nl", "payment": "giftCard" }),
+        Some(&context_of(
+            &json!({ "country": "nl", "depositLimit": 500 }),
+        )),
+    );
+    let delivery = schemas.get("delivery");
+    let payment = schemas.get("payment");
+    let household = schemas.get("household");
+    let subscription = schemas.get("subscription");
     let handles = [
         ("signUp", sign_up.clone()),
         ("accountType", sign_up.field("accountType")),
         ("displayName", sign_up.field("displayName")),
         ("taxId", sign_up.field("taxId")),
         ("businessTaxId", business.field("taxId")),
+        ("business", business.clone()),
         ("newsletter", sign_up.field("newsletter")),
         ("businessNewsletter", business.field("newsletter")),
-        ("business", business.clone()),
         ("checkout", schemas.get("checkout")),
         ("register", schemas.get("register")),
         ("profile", schemas.get("profile")),
+        ("delivery", delivery.clone()),
+        (
+            "deliveryExpress",
+            delivery.with_input(&json!({ "country": "nl", "express": true }), None),
+        ),
+        ("payment", payment.clone()),
+        ("paymentIban", payment.field("iban")),
+        ("paymentBank", bank.clone()),
+        ("paymentBankMethod", bank.field("method")),
+        ("household", household.clone()),
+        ("householdHoliday", household.field("holiday")),
+        ("householdMoving", moving),
+        ("membership", membership.clone()),
+        ("membershipCompany", membership.field("companyName")),
+        ("membershipBusiness", member_business.clone()),
+        (
+            "membershipBusinessCompany",
+            member_business.field("companyName"),
+        ),
+        ("membershipGuest", member_business.field("guests.0")),
+        ("booking", booking.clone()),
+        ("bookingCheckIn", booking.field("checkIn")),
+        ("bookingStreet", booking_street.clone()),
+        ("bookingStreetCity", booking_street.field("city")),
+        ("bookingStreetGuest", booking_street.field("guests.0")),
+        ("subscription", subscription.clone()),
+        ("subscriptionReader", subscription.field("readers[]")),
+        ("subscriptionNotify", subscription.field("notify")),
+        ("order", order.clone()),
+        ("dutchOrder", dutch_order.clone()),
+        ("dutchOrderKind", dutch_order.field("documentKind")),
     ];
+    assert_eq!(
+        handles.len(),
+        expected["members"].as_object().unwrap().len()
+    );
+    let mut failures: Vec<String> = Vec::new();
     for (name, handle) in handles {
         let wanted = &expected["members"][name];
-        assert_eq!(handle.path(), wanted["path"].as_str().unwrap(), "{name}");
-        let field_keys: Vec<String> = handle.fields().iter().map(|field| field.name()).collect();
-        let wanted_keys: Vec<String> = serde_json::from_value(wanted["fieldKeys"].clone()).unwrap();
+        let mut check = |what: &str, found: String, wanted: String| {
+            if found != wanted {
+                failures.push(format!("{name} {what}: {found}, expected {wanted}"));
+            }
+        };
+        check(
+            "path",
+            handle.path().to_string(),
+            wanted["path"].as_str().unwrap().to_string(),
+        );
         // Fields an order leaves out come in name order by code point, in every SDK.
-        assert_eq!(field_keys, wanted_keys, "{name}");
-        assert_eq!(
-            handle.render_as().map(Value::from).unwrap_or(Value::Null),
-            wanted["renderAs"],
-            "{name}"
+        let field_keys: Vec<String> = handle.fields().iter().map(|field| field.name()).collect();
+        check(
+            "fieldKeys",
+            format!("{field_keys:?}"),
+            format!("{:?}", texts(&wanted["fieldKeys"])),
+        );
+        check(
+            "renderAs",
+            format!("{:?}", handle.render_as()),
+            format!("{:?}", wanted["renderAs"].as_str().map(str::to_string)),
         );
         let mut reads = handle.reads();
-        let mut wanted_reads: Vec<String> =
-            serde_json::from_value(wanted["reads"].clone()).unwrap();
+        let mut wanted_reads = texts(&wanted["reads"]);
         reads.sort();
         wanted_reads.sort();
-        assert_eq!(reads, wanted_reads, "{name}");
-        assert_eq!(
+        check("reads", format!("{reads:?}"), format!("{wanted_reads:?}"));
+        check(
+            "annotations",
             canonical(&Value::Object(handle.annotations())),
             canonical(&wanted["annotations"]),
-            "{name}"
         );
         let (constraints, options) = if handle.render_as().as_deref() == Some("object") {
             (
@@ -279,11 +414,116 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
                 options_json(&handle.options()),
             )
         };
-        assert_eq!(
+        check(
+            "constraints",
             canonical(&constraints),
             canonical(&wanted["constraints"]),
-            "{name}"
         );
-        assert_eq!(canonical(&options), canonical(&wanted["options"]), "{name}");
+        check(
+            "options",
+            canonical(&options),
+            canonical(&wanted["options"]),
+        );
+        check(
+            "hash",
+            format!("{:?}", handle.hash()),
+            format!("{:?}", wanted["hash"].as_str().map(str::to_string)),
+        );
+        // By each read, in whichever order the SDK finds them.
+        let mut dependents = Map::new();
+        for read in handle.reads() {
+            let mut found = handle.dependents(&read);
+            found.sort();
+            dependents.insert(read, json!(found));
+        }
+        let mut wanted_dependents = Map::new();
+        for (read, list) in wanted["dependents"].as_object().unwrap() {
+            let mut list = texts(list);
+            list.sort();
+            wanted_dependents.insert(read.clone(), json!(list));
+        }
+        check(
+            "dependents",
+            canonical(&Value::Object(dependents)),
+            canonical(&Value::Object(wanted_dependents)),
+        );
+        let progress = handle.progress();
+        check(
+            "progress",
+            format!("{:?} {:?}", progress.required, progress.missing),
+            format!(
+                "{:?} {:?}",
+                texts(&wanted["progress"]["required"]),
+                texts(&wanted["progress"]["missing"])
+            ),
+        );
+        check(
+            "excluded",
+            handle.excluded().to_string(),
+            wanted["excluded"].to_string(),
+        );
+        check(
+            "startingValues",
+            canonical(&handle.starting_values(None, None)),
+            canonical(&wanted["startingValues"]),
+        );
+        check(
+            "payload",
+            canonical(&handle.payload().unwrap_or(Value::Null)),
+            canonical(&wanted["payload"]),
+        );
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_built_datafile_starts_and_reads_forms_as_javascript_does() {
+    let (datafile, expected) = built();
+    let mut failures: Vec<String> = Vec::new();
+    for case in expected["starts"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &json!({}));
+        let saved = case.get("saved").cloned();
+        let before = saved.as_ref().map(canonical);
+        let context = context_of(&case["context"]);
+        let found = schemas
+            .get(case["schema"].as_str().unwrap())
+            .starting_values(saved.as_ref(), Some(&context));
+        if canonical(&found) != canonical(&case["startingValues"]) {
+            failures.push(format!(
+                "{} starts with {}, expected {}",
+                case["schema"],
+                canonical(&found),
+                canonical(&case["startingValues"])
+            ));
+        }
+        // What was saved is as it was.
+        assert_eq!(saved.as_ref().map(canonical), before);
+    }
+    for case in expected["forms"].as_array().unwrap() {
+        let schemas = schemas_for(&datafile, &json!({}));
+        let data: Vec<(String, String)> = case["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| {
+                (
+                    pair[0].as_str().unwrap().to_string(),
+                    pair[1].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let found = schemas
+            .get(case["schema"].as_str().unwrap())
+            .from_form_data(data.clone());
+        if canonical(&found) != canonical(&case["value"]) {
+            failures.push(format!(
+                "{} {:?} reads {}, expected {}",
+                case["schema"],
+                data,
+                canonical(&found),
+                canonical(&case["value"])
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

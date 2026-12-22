@@ -2,10 +2,14 @@
 //! API, and schemas compiled by the entry the datafile holds, so a datafile that
 //! changes one compiles it again and references resolve at call time.
 
+use crate::derived;
 use crate::engine::{self, Matcher, Validator};
+use crate::keywords::Reader;
 use crate::messages::Scope;
 use crate::paths::Step;
 use crate::values;
+use crate::variants;
+use crate::views::{self, Adjust};
 use featurevisor::{
     ConditionReader, Context, Diagnostic, Evaluation, EventName, Featurevisor, FeaturevisorModule,
     LogLevel, ModuleApi, PackageAnswer, PackageEvaluationRequest, Unsubscribe,
@@ -39,6 +43,9 @@ impl FeaturevisorModule for SchemasModule {
     }
 }
 
+/// A datafile revision's facts about schemas, by what they are and the schema's key.
+type Facts = (String, HashMap<(&'static str, String), bool>);
+
 struct Compiled {
     entry: Arc<Value>,
     validate: Validator,
@@ -51,6 +58,10 @@ pub(crate) struct Store {
     pub(crate) api: ModuleApi,
     remove: Mutex<Option<Unsubscribe>>,
     compiled: Mutex<HashMap<String, Compiled>>,
+    /// What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
+    facts: Mutex<Facts>,
+    /// Reads every value as it is written from now on, for lint.
+    as_written: AtomicBool,
     /// What was reported for the datafile of a revision, dropped for a new one.
     reported: Mutex<(String, HashSet<String>)>,
     /// How often the instance's context or sticky values changed, counted from the first view on.
@@ -84,6 +95,8 @@ impl Store {
             api,
             remove: Mutex::new(Some(remove)),
             compiled: Mutex::new(HashMap::new()),
+            facts: Mutex::new((String::new(), HashMap::new())),
+            as_written: AtomicBool::new(false),
             reported: Mutex::new((String::new(), HashSet::new())),
             context_changes: Arc::new(AtomicU64::new(0)),
             watching: Mutex::new(Vec::new()),
@@ -157,6 +170,26 @@ impl Store {
         })
     }
 
+    pub(crate) fn reads_values(&self, key: &str) -> bool {
+        self.fact("values", key, |entry| views::reads_values(entry, self))
+    }
+
+    /// Whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
+    pub(crate) fn reads_input(&self, key: &str) -> bool {
+        !self.as_written.load(Ordering::Relaxed)
+            && self.fact("input", key, |entry| views::reads_input(entry, self))
+    }
+
+    /// Whether a schema has mutations that always apply, which a handle outside a view describes it with.
+    pub(crate) fn always_changes(&self, key: &str) -> bool {
+        self.fact("always", key, |entry| views::always_changes(entry, self))
+    }
+
+    /// Whether what a schema says or accepts follows the context, through what its rules read.
+    pub(crate) fn follows_context(&self, key: &str) -> bool {
+        self.fact("context", key, |entry| views::follows_context(entry, self))
+    }
+
     /// A schema's node, without compiling it, for what reads a node: references, annotations and messages.
     pub(crate) fn node(&self, key: &str) -> Option<Arc<Value>> {
         self.entry(key)
@@ -217,13 +250,14 @@ impl Store {
         &self,
         schema: &str,
         context: Option<&Context>,
-        body: impl FnOnce(&Context, Matcher<'_>) -> T,
+        body: impl FnOnce(&Context, Matcher<'_>, Reader<'_>) -> T,
     ) -> T {
         self.api.read(&request(schema, context), |scope| {
             let matcher = |conditions: &Value, reader: &ConditionReader| {
                 scope.match_conditions(conditions, &input_reader(reader))
             };
-            body(scope.context(), &matcher)
+            let reader = |source: &Value| scope.read(source);
+            body(scope.context(), &matcher, &reader)
         })
     }
 
@@ -239,16 +273,17 @@ impl Store {
         &self,
         schema: &str,
         context: Option<&Context>,
-        body: impl FnOnce(&Context, Matcher<'_>, &dyn Fn() -> bool) -> PackageAnswer,
+        body: impl FnOnce(&Context, Matcher<'_>, Reader<'_>, &dyn Fn() -> bool) -> PackageAnswer,
     ) -> Evaluation {
         let mut thrown = None;
         let evaluation = self.api.evaluate(&request(schema, context), |scope| {
             let matcher = |conditions: &Value, reader: &ConditionReader| {
                 scope.match_conditions(conditions, &input_reader(reader))
             };
+            let reader = |source: &Value| scope.read(source);
             let failed = || scope.failed();
             match catch_unwind(AssertUnwindSafe(|| {
-                body(scope.context(), &matcher, &failed)
+                body(scope.context(), &matcher, &reader, &failed)
             })) {
                 Ok(answer) => answer,
                 Err(panic) => {
@@ -264,6 +299,32 @@ impl Store {
             resume_unwind(panic);
         }
         evaluation
+    }
+
+    /// A fact about a schema's rules, worked out once for the datafile and kept until it changes.
+    pub(crate) fn fact(
+        &self,
+        name: &'static str,
+        key: &str,
+        work: impl FnOnce(&Value) -> bool,
+    ) -> bool {
+        let revision = self.api.get_revision();
+        {
+            let mut facts = self.facts.lock().unwrap_or_else(|error| error.into_inner());
+            if facts.0 != revision {
+                *facts = (revision, HashMap::new());
+            }
+            if let Some(found) = facts.1.get(&(name, key.to_string())) {
+                return *found;
+            }
+        }
+        let found = self.entry(key).is_some_and(|entry| work(&entry));
+        self.facts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .1
+            .insert((name, key.to_string()), found);
+        found
     }
 
     /// Whether this is the first time of an id for the current datafile revision.
@@ -296,70 +357,90 @@ impl Store {
         self.api.report_diagnostic(diagnostic);
     }
 
-    pub(crate) fn unsupported_pattern(&self, pattern: &str) {
-        if self.once(format!("pattern {pattern}")) {
-            let message = format!(
-                "Pattern {} does not compile in Rust, so it fails every value.",
-                values::quote(pattern)
-            );
+    /// Says why a schema fails values closed, once per datafile and cause, as an error.
+    pub(crate) fn fail(&self, schema: &str, failure: Failure) {
+        let name = values::quote(schema);
+        // Every validation that runs without a limit says so, for telemetry that counts them.
+        if let Failure::Skipped { keyword, read } = &failure {
+            let message =
+                format!("Schema {name} validated without {keyword}, since {read} has no value.");
             self.report(
-                LogLevel::Error,
-                "schema_pattern_unsupported",
+                LogLevel::Debug,
+                "schema_read_skipped",
                 message,
+                json!({ "schemaKey": schema, "keyword": keyword, "read": read }),
+                None,
+            );
+            return;
+        }
+        let (code, id, message, details, error) = match failure {
+            // A pattern fails alike in every schema, so it is reported once whichever carries it.
+            Failure::Pattern { pattern } => (
+                "schema_pattern_unsupported",
+                format!("pattern {pattern}"),
+                format!(
+                    "Pattern {} does not compile in Rust, so it fails every value.",
+                    values::quote(&pattern)
+                ),
                 json!({ "pattern": pattern }),
                 None,
-            );
-        }
-    }
-
-    pub(crate) fn mutation_failed(&self, schema: &str, error: &str) {
-        if self.once(format!("mutation {schema}")) {
-            let message = format!(
-                "A mutation of schema {} cannot be applied, so the rules it changes fail every value.",
-                values::quote(schema)
-            );
-            self.report(
-                LogLevel::Error,
+            ),
+            Failure::Mutation { error } => (
                 "schema_mutation_error",
-                message,
+                format!("mutation {schema}"),
+                format!("A mutation of schema {name} cannot be applied, so the rules it changes fail every value."),
                 json!({ "schemaKey": schema }),
                 Some(error),
-            );
-        }
-    }
-
-    pub(crate) fn reference_too_deep(&self, schema: &str) {
-        if self.once(format!("depth {schema}")) {
-            let message = format!(
-                "Schema {} fails the value closed, since the value is nested more than 128 references deep.",
-                values::quote(schema)
-            );
-            self.report(
-                LogLevel::Error,
+            ),
+            Failure::Depth => (
                 "schema_reference_depth",
-                message,
+                format!("depth {schema}"),
+                format!("Schema {name} fails the value closed, since the value is nested more than 128 references deep."),
                 json!({ "schemaKey": schema }),
                 None,
-            );
-        }
-    }
-
-    /// A check in code, or an option source's lookup, that returned an error or panicked, so
-    /// the value it checks fails closed. Reported once per schema and check key.
-    pub(crate) fn check_failed(&self, schema: &str, check: &str, path: &str, error: &str) {
-        if self.once(format!("check {schema}\u{0}{check}")) {
-            let message = format!(
-                "Check {} of schema {} threw or rejected, so the value it checks fails closed.",
-                values::quote(check),
-                values::quote(schema)
-            );
-            self.report(
-                LogLevel::Error,
+            ),
+            Failure::Check { check, path, error } => (
                 "schema_check_error",
-                message,
+                format!("check {schema}\u{0}{check}"),
+                format!(
+                    "Check {} of schema {name} threw or rejected, so the value it checks fails closed.",
+                    values::quote(&check)
+                ),
                 json!({ "schemaKey": schema, "check": check, "path": path }),
                 Some(error),
-            );
+            ),
+            Failure::Keyword { keyword, format } => {
+                let what = match &format {
+                    Some(format) => format!("format {}", values::quote(format)),
+                    None => format!("keyword {}", values::quote(&keyword)),
+                };
+                let mut details = json!({ "schemaKey": schema, "keyword": keyword });
+                if let Some(format) = &format {
+                    details["format"] = json!(format);
+                }
+                (
+                    "schema_keyword_unsupported",
+                    format!("keyword {schema}\u{0}{keyword}\u{0}{}", format.unwrap_or_default()),
+                    format!("Schema {name} uses {what}, which this release of featurevisor-schemas does not read, so the values it applies to fail closed. Upgrade the package, or keep the keyword out of what this application's target delivers."),
+                    details,
+                    None,
+                )
+            }
+            Failure::Read { code, keyword, read } => (
+                code,
+                format!("{code} {schema}\u{0}{keyword}\u{0}{read}"),
+                if code == "schema_read_missing" {
+                    format!("Keyword {keyword} of schema {name} reads {read}, which has no value, so the values it applies to fail closed. Give it one, or say what the keyword does without it with ifMissing.")
+                } else {
+                    format!("Keyword {keyword} of schema {name} reads {read}, whose value it cannot use, so the values it applies to fail closed.")
+                },
+                json!({ "schemaKey": schema, "keyword": keyword, "read": read }),
+                None,
+            ),
+            Failure::Skipped { .. } => return,
+        };
+        if self.once(id) {
+            self.report(LogLevel::Error, code, message, details, error.as_deref());
         }
     }
 
@@ -388,6 +469,39 @@ fn request(schema: &str, context: Option<&Context>) -> PackageEvaluationRequest 
     }
 }
 
+/// Why a schema fails values closed, which is reported once per datafile as an error.
+pub(crate) enum Failure {
+    Pattern {
+        pattern: String,
+    },
+    Mutation {
+        error: String,
+    },
+    Depth,
+    /// A check in code, or an option source's lookup, that returned an error or panicked.
+    Check {
+        check: String,
+        path: String,
+        error: String,
+    },
+    /// A key or a `format` this release does not read, from a newer release.
+    Keyword {
+        keyword: String,
+        format: Option<String>,
+    },
+    /// A keyword's value that has none, or one the keyword cannot use.
+    Read {
+        code: &'static str,
+        keyword: String,
+        read: String,
+    },
+    /// What `ifMissing: skip` left out, which is said each time.
+    Skipped {
+        keyword: String,
+        read: String,
+    },
+}
+
 /// The readers a schema's conditions read with: `input`, the value at the node they sit on.
 fn input_reader(reader: &ConditionReader) -> HashMap<String, ConditionReader> {
     HashMap::from([("input".to_string(), Arc::clone(reader))])
@@ -407,47 +521,70 @@ pub(crate) struct Location {
     pub node: Value,
     pub mpath: Vec<String>,
     pub scopes: Vec<Scope>,
+    /// The field's value in a view's values.
     pub value: Option<Value>,
+    /// Whether the object the field sits in requires it, after that object's mutations in a view.
     pub required: bool,
+    /// The key beside the field, in a view's values, that brings it along through `dependentRequired`.
+    pub dependent_on: Option<String>,
+    /// The object the field sits in, in a view's values.
+    pub around: Option<Value>,
+    /// Whether the field, or one it sits in, is excluded.
+    pub excluded: bool,
+    /// Whether the path names no one value, outside a view or past `[]` or `*`, so any variant can be there.
+    pub open: bool,
 }
 
-pub(crate) type Adjust<'a> = std::rc::Rc<dyn Fn(&Value, Option<&Value>) -> Value + 'a>;
-
-/// A walk through a schema for a value: the value, the step a view starts at, and how each node there is adjusted for it.
+/// How a view walks: its values, from which step they apply, and what applies a node's matching mutations.
 pub(crate) struct Walk<'a> {
     pub value: Option<Value>,
     pub start: usize,
     pub adjust: Adjust<'a>,
+    /// Whether it has no values, and only applies the mutations that always do.
+    pub open: bool,
 }
 
-/// Follows a path from a node, through references, properties, array items
-/// and the values an open object allows. It stops at oneOf, and gives None for
-/// a path the schema does not describe. In a view, each node on the way, and
-/// each schema it references, has its matching mutations applied for the value there.
+/// Whether an object lists a field.
+fn has_field(node: &Value, key: &str) -> bool {
+    values::map(node, "properties").is_some_and(|properties| properties.contains_key(key))
+}
+
+/// Follows a path from a node, through references, properties, array items and the values an
+/// open object allows. It stops at oneOf, and gives None for a path the schema does not describe.
+/// In a view, each node on the way, and each schema it references, has its matching mutations
+/// applied for the value there.
 pub(crate) fn locate(
     store: &Store,
     root: &Value,
     steps: &[Step],
-    mpath: &[String],
-    scopes: &[Scope],
+    start: Option<(&[String], &[Scope])>,
     walk: Option<&Walk>,
 ) -> Option<Location> {
     let mut node = root.clone();
     let mut value = walk.and_then(|walk| walk.value.clone());
     let mut required = false;
+    let mut dependent_on: Option<String> = None;
+    let mut around: Option<Value> = None;
+    let mut excluded = false;
+    let mut open = walk.map_or(true, |walk| walk.open);
+    let (mpath, scopes) = start.unwrap_or((&[], &[]));
     let mut mpath = mpath.to_vec();
     let mut scopes = scopes.to_vec();
     for (index, step) in steps.iter().enumerate() {
         let in_view = walk.is_some_and(|walk| index >= walk.start);
-        let adjust = walk.filter(|_| in_view).map(|walk| &walk.adjust);
-        // The node's messages, then those of each schema it references, at the same depth.
-        let mut seen: Vec<String> = Vec::new();
-        let mut resolved = match adjust {
-            Some(adjust) => adjust(&node, value.as_ref()),
+        let adjust = walk.filter(|_| in_view).map(|walk| walk.adjust);
+        let adjusted = |node: &Value, value: &Option<Value>| match adjust {
+            Some(adjust) => adjust(node, value.as_ref()).rules.into_owned(),
             None => node.clone(),
         };
-        loop {
-            if !resolved.is_object() {
+        required = false;
+        dependent_on = None;
+        // The node's messages, then those of each schema it references, at the same depth.
+        let mut seen: Vec<String> = Vec::new();
+        let mut resolved = adjusted(&node, &value);
+        // A nullable branch can lead back to the node it is in, which no path goes through.
+        for hops in 0.. {
+            if !resolved.is_object() || hops > 2 * engine::MAX_REFERENCE_DEPTH {
                 return None;
             }
             if let Some(messages) = values::map(&resolved, "messages") {
@@ -456,33 +593,66 @@ pub(crate) fn locate(
                     base: mpath.len(),
                 });
             }
-            let Some(key) = values::string(&resolved, "schema").map(str::to_string) else {
+            let key = values::string(&resolved, "schema").map(str::to_string);
+            let mut variant = key
+                .is_none()
+                .then(|| variants::variant_for(&resolved, value.as_ref(), store))
+                .flatten();
+            if let (Some(chosen), Step::Key(name)) = (&variant, step) {
+                if !has_field(chosen, name) {
+                    // In a view, a field of a variant the value does not say it is does not apply.
+                    if let Some(other) = variants::variant_with(&resolved, name, store)
+                        .filter(|other| has_field(other, name))
+                    {
+                        variant = Some(other);
+                        excluded = excluded || (in_view && !open);
+                    }
+                }
+            }
+            // An object that can be null has the fields of its other branch.
+            let inner = variant.or_else(|| {
+                key.is_none()
+                    .then(|| derived::nullable_of(&resolved, store))
+                    .flatten()
+            });
+            if let Some(inner) = inner {
+                resolved = adjusted(&inner, &value);
+                continue;
+            }
+            if values::list(&resolved, "oneOf").is_some() {
+                return None;
+            }
+            let Some(key) = key else {
                 break;
             };
             if seen.contains(&key) {
                 return None;
             }
-            let target = store.node(&key)?;
             seen.push(key);
-            resolved = match adjust {
-                Some(adjust) => adjust(&target, value.as_ref()),
-                None => (*target).clone(),
-            };
+            let target = engine::reference_of(&resolved, store)?;
+            resolved = adjusted(&target, &value);
         }
-        if values::list(&resolved, "oneOf").is_some() {
-            return None;
-        }
-        required = false;
         match step {
-            Step::Key(key) => {
-                // A key `required` lists is required whatever `properties` holds.
+            Step::Key(name) => {
+                // A key the object requires is required whatever `properties` holds.
                 required = values::list(&resolved, "required")
-                    .is_some_and(|listed| listed.iter().any(|item| item.as_str() == Some(key)));
+                    .is_some_and(|listed| listed.iter().any(|item| item.as_str() == Some(name)));
+                if !required
+                    && values::child(&resolved, "dependentRequired").is_some_and(Value::is_object)
+                {
+                    let keys =
+                        engine::required_keys(&resolved, value.as_ref().unwrap_or(&Value::Null));
+                    if let Some((_, trigger)) = keys.into_iter().find(|(key, _)| key == name) {
+                        required = true;
+                        dependent_on = trigger;
+                    }
+                }
                 if let Some(property) =
-                    values::map(&resolved, "properties").and_then(|properties| properties.get(key))
+                    values::map(&resolved, "properties").and_then(|properties| properties.get(name))
                 {
                     node = property.clone();
-                    mpath.push(key.clone());
+                    excluded = excluded || engine::is_excluded(&node);
+                    mpath.push(name.clone());
                 } else {
                     node = values::child(&resolved, "additionalProperties")
                         .filter(|additional| additional.is_object())?
@@ -490,9 +660,10 @@ pub(crate) fn locate(
                     mpath.push("*".into());
                 }
                 if in_view {
+                    around = value.clone();
                     value = value
                         .as_ref()
-                        .and_then(|value| values::child(value, key))
+                        .and_then(|value| values::child(value, name))
                         .cloned();
                 }
             }
@@ -502,7 +673,9 @@ pub(crate) fn locate(
                     .clone();
                 mpath.push("*".into());
                 // * names no one value.
+                open = true;
                 if in_view {
+                    around = value.clone();
                     value = None;
                 }
             }
@@ -515,6 +688,7 @@ pub(crate) fn locate(
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "string" }));
                 mpath.push("[]".into());
+                open = open || matches!(step, Step::Items);
                 if in_view {
                     value = match step {
                         Step::Index(at) => value
@@ -534,5 +708,9 @@ pub(crate) fn locate(
         scopes,
         value,
         required,
+        dependent_on,
+        around,
+        excluded,
+        open,
     })
 }

@@ -80,6 +80,10 @@ impl FlattenedIssues {
 pub struct ValidationResult {
     /// The issues found, in the order the rules and checks reported them.
     pub issues: Vec<Issue>,
+    /// The value as the rules read it, without what is excluded or blank and with text trimmed
+    /// where they say so, when it has no issues. It is the value given where the rules change
+    /// nothing. None when the value has issues, or for a field that is not there.
+    pub value: Option<serde_json::Value>,
 }
 
 impl ValidationResult {

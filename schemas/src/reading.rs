@@ -1,0 +1,309 @@
+//! Reads a value once, before any rule: without what is excluded or blank, with text trimmed, and
+//! as the variant it says it is.
+
+use crate::engine::{
+    child_of, is_excluded, reference_of, resolve_node, sole_branch, MAX_REFERENCE_DEPTH,
+};
+use crate::store::Store;
+use crate::values;
+use crate::variants::{of_variant, stray_fields, variant_for};
+use crate::views::Adjust;
+use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+/// Whether a value says nothing was entered: null, or text that is empty or all white space.
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => values::trim(text).is_empty(),
+        _ => false,
+    }
+}
+
+/// How a schema whose fields can be excluded, blank or trimmed reads a value, before its rules
+/// see it. A node's mutations match the value as it is read, and can change how it is read, so
+/// the two are settled together: each round reads the value given under the mutations that
+/// matched the round before, until the same ones match.
+pub(crate) struct Reading<'a> {
+    store: &'a Store,
+    adjust: Adjust<'a>,
+    /// A value that nests through references is read once for each schema it meets, however many
+    /// rounds the nodes around it take. By the value, the schema and what is set over it.
+    known: RefCell<HashMap<(u64, String, u64), Option<Value>>>,
+    /// By the `oneOf` and the value, the branch that took it and how that branch read it.
+    taken: RefCell<HashMap<(u64, u64), (Value, Value)>>,
+    differs: Cell<bool>,
+    settling: Cell<bool>,
+}
+
+impl<'a> Reading<'a> {
+    pub(crate) fn new(store: &'a Store, adjust: Adjust<'a>) -> Self {
+        Self {
+            store,
+            adjust,
+            known: RefCell::default(),
+            taken: RefCell::default(),
+            differs: Cell::new(false),
+            settling: Cell::new(false),
+        }
+    }
+
+    /// The value as a node's rules see it, sharing what it leaves unchanged.
+    pub(crate) fn read<'v>(&self, node: &Value, value: &'v Value) -> Cow<'v, Value> {
+        self.read_at(node, value, 0, 0)
+    }
+
+    fn follow<'v>(
+        &self,
+        reference: &Value,
+        value: &'v Value,
+        depth: usize,
+        hops: usize,
+    ) -> Cow<'v, Value> {
+        let Some(target) = reference_of(reference, self.store) else {
+            return Cow::Borrowed(value);
+        };
+        // Validating fails closed at the same depth, so nothing past it needs reading.
+        if depth >= MAX_REFERENCE_DEPTH {
+            return Cow::Borrowed(value);
+        }
+        if !matches!(value, Value::Object(_) | Value::Array(_)) {
+            return self.read_at(&target, value, depth + 1, hops);
+        }
+        let key = (
+            values::fingerprint(value),
+            values::string(reference, "schema")
+                .unwrap_or_default()
+                .to_string(),
+            values::child(reference, crate::engine::OVERRIDES).map_or(0, values::fingerprint),
+        );
+        if let Some(known) = self.known.borrow().get(&key) {
+            return known
+                .as_ref()
+                .map_or(Cow::Borrowed(value), |read| Cow::Owned(read.clone()));
+        }
+        let read = self.read_at(&target, value, depth + 1, hops);
+        let kept = match &read {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(read) => Some(read.clone()),
+        };
+        self.known.borrow_mut().insert(key, kept);
+        read
+    }
+
+    fn fields_of<'v>(&self, node: &Value, value: &'v Value, depth: usize) -> Cow<'v, Value> {
+        let Some(object) = value.as_object() else {
+            return Cow::Borrowed(value);
+        };
+        let properties = values::map(node, "properties");
+        let additional = values::child(node, "additionalProperties");
+        let mut copy: Option<Map<String, Value>> = None;
+        for (key, given) in object {
+            let Some(field) = properties
+                .and_then(|properties| properties.get(key))
+                .or(additional)
+                .filter(|field| field.is_object())
+            else {
+                continue;
+            };
+            let absent = is_excluded(field)
+                || (is_blank(given)
+                    && resolve_node(field, self.store, None)
+                        .and_then(|resolved| values::string(&resolved, "blank").map(str::to_string))
+                        .as_deref()
+                        == Some("absent"));
+            let found = (!absent).then(|| self.read_at(field, given, depth, 0));
+            if matches!(found, Some(Cow::Borrowed(_))) {
+                continue;
+            }
+            let copy = copy.get_or_insert_with(|| object.clone());
+            match found {
+                Some(found) => {
+                    copy.insert(key.clone(), found.into_owned());
+                }
+                None => {
+                    copy.remove(key);
+                }
+            }
+        }
+        copy.map_or(Cow::Borrowed(value), |copy| Cow::Owned(Value::Object(copy)))
+    }
+
+    fn under<'v>(
+        &self,
+        node: &Value,
+        value: &'v Value,
+        depth: usize,
+        hops: usize,
+    ) -> Cow<'v, Value> {
+        if !node.is_object() {
+            return Cow::Borrowed(value);
+        }
+        if values::string(node, "schema").is_some() {
+            return self.follow(node, value, depth, hops);
+        }
+        // Steps that go no deeper into the value stop where references do, so no schema can run the stack out.
+        if hops >= MAX_REFERENCE_DEPTH {
+            return Cow::Borrowed(value);
+        }
+        if let Some(variant) = variant_for(node, Some(value), self.store) {
+            // Fields of a variant the value is not are left over from another choice, as an excluded one is.
+            let stray = stray_fields(node, value, self.store);
+            if stray.is_empty() {
+                return self.read_at(&variant, value, depth, hops + 1);
+            }
+            let mut own = value.clone();
+            if let Some(own) = own.as_object_mut() {
+                for key in &stray {
+                    own.remove(key);
+                }
+            }
+            return Cow::Owned(self.read_at(&variant, &own, depth, hops + 1).into_owned());
+        }
+        if values::list(node, "oneOf").is_some() {
+            if let Some(branch) = sole_branch(node, value, self.store) {
+                return self.read_at(branch, value, depth, hops + 1);
+            }
+            let took = self.settling.get().then(|| {
+                self.taken
+                    .borrow()
+                    .get(&(values::fingerprint(node), values::fingerprint(value)))
+                    .cloned()
+            });
+            return match took.flatten() {
+                Some((branch, read)) => {
+                    Cow::Owned(self.read_at(&branch, &read, depth, hops + 1).into_owned())
+                }
+                None => Cow::Borrowed(value),
+            };
+        }
+        match value {
+            Value::String(text) => {
+                if node.get("trim") == Some(&Value::Bool(true)) {
+                    let trimmed = values::trim(text);
+                    if trimmed.len() != text.len() {
+                        return Cow::Owned(Value::String(trimmed.to_string()));
+                    }
+                }
+                Cow::Borrowed(value)
+            }
+            Value::Array(list) => {
+                let Some(items) = values::child(node, "items").filter(|items| items.is_object())
+                else {
+                    return Cow::Borrowed(value);
+                };
+                let read: Vec<Cow<'v, Value>> = list
+                    .iter()
+                    .map(|item| self.read_at(items, item, depth, 0))
+                    .collect();
+                if read.iter().all(|item| matches!(item, Cow::Borrowed(_))) {
+                    Cow::Borrowed(value)
+                } else {
+                    Cow::Owned(Value::Array(
+                        read.into_iter().map(Cow::into_owned).collect(),
+                    ))
+                }
+            }
+            Value::Object(_) => self.fields_of(node, value, depth),
+            _ => Cow::Borrowed(value),
+        }
+    }
+
+    fn read_at<'v>(
+        &self,
+        node: &Value,
+        value: &'v Value,
+        depth: usize,
+        hops: usize,
+    ) -> Cow<'v, Value> {
+        if value.is_null() {
+            return Cow::Borrowed(value);
+        }
+        let mut rules = (self.adjust)(node, Some(value));
+        // It was read before it was judged, so the mutations that match it now are those that did.
+        if self.settling.get() {
+            return self.under(&rules.rules, value, depth, hops);
+        }
+        let rounds = values::list(node, "mutations").map_or(0, Vec::len);
+        for _ in 0..rounds {
+            let found = self.under(&rules.rules, value, depth, hops);
+            if matches!(found, Cow::Borrowed(_)) {
+                return found;
+            }
+            let next = (self.adjust)(node, Some(&found));
+            if next.id == rules.id {
+                return found;
+            }
+            rules = next;
+        }
+        self.under(&rules.rules, value, depth, hops)
+    }
+
+    /// Whether the field at a path from a node, or one it sits in, is excluded, for a value already read.
+    pub(crate) fn excludes(&self, node: &Value, path: &[String], value: &Value) -> bool {
+        let mut current = node.clone();
+        let mut at = Some(value.clone());
+        for part in path {
+            let mut rules = (self.adjust)(&current, at.as_ref()).rules.into_owned();
+            for _ in 0..MAX_REFERENCE_DEPTH {
+                if values::string(&rules, "schema").is_none() {
+                    break;
+                }
+                let Some(target) = reference_of(&rules, self.store) else {
+                    break;
+                };
+                rules = (self.adjust)(&target, at.as_ref()).rules.into_owned();
+            }
+            let properties = resolve_node(&rules, self.store, at.as_ref())
+                .and_then(|resolved| values::child(&resolved, "properties").cloned());
+            let next = properties
+                .as_ref()
+                .and_then(|properties| child_of(properties, part).cloned());
+            // Neither an excluded field applies, nor one of a variant the value does not say it is.
+            if next.as_ref().is_some_and(is_excluded) {
+                return true;
+            }
+            if next.is_none() && rules.is_object() && of_variant(&rules, part, self.store) {
+                return true;
+            }
+            current = next.unwrap_or(Value::Null);
+            at = at.as_ref().and_then(|at| child_of(at, part)).cloned();
+        }
+        false
+    }
+
+    /// Notes the branch that took a value under a `oneOf` its kind could not choose from, and the
+    /// value as that branch read it.
+    pub(crate) fn took(
+        &self,
+        node: &Value,
+        value: &Value,
+        branch: &Value,
+        read: &Value,
+        changed: bool,
+    ) {
+        self.taken.borrow_mut().insert(
+            (values::fingerprint(node), values::fingerprint(value)),
+            (branch.clone(), read.clone()),
+        );
+        if changed {
+            self.differs.set(true);
+        }
+    }
+
+    /// What validating answers with: a value already read and judged, with each branch noted
+    /// reading its part.
+    pub(crate) fn settled<'v>(&self, node: &Value, value: &'v Value) -> Cow<'v, Value> {
+        if !self.differs.get() {
+            return Cow::Borrowed(value);
+        }
+        self.known.borrow_mut().clear();
+        self.settling.set(true);
+        let found = self.read(node, value);
+        self.settling.set(false);
+        self.known.borrow_mut().clear();
+        found
+    }
+}

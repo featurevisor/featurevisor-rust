@@ -6,6 +6,7 @@ use crate::values;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A backstop for walks that follow a chain of branches, which also stop at a schema on their way.
 const MAX_DEPTH: usize = 64;
@@ -104,26 +105,26 @@ impl Serialize for SchemaOption {
     }
 }
 
-fn non_null_branch(node: &Value, store: &Store) -> Option<Value> {
+pub(crate) fn non_null_branch(node: &Value, store: &Store) -> Option<Value> {
     let Some(branches) = values::list(node, "oneOf") else {
         return Some(node.clone());
     };
     let branches: Vec<_> = branches
         .iter()
-        .filter_map(|branch| engine::resolve_node(branch, store))
+        .filter_map(|branch| engine::resolved(branch, store))
         .filter(|branch| values::child(branch, "const") != Some(&Value::Null))
         .collect();
     (branches.len() == 1).then(|| (*branches[0]).clone())
 }
 
-fn is_object_node(node: &Value) -> bool {
+pub(crate) fn is_object_node(node: &Value) -> bool {
     node.is_object()
         && (values::string(node, "type") == Some("object")
             || (!values::has(node, "type") && values::map(node, "properties").is_some()))
 }
 
-fn takes_null(node: &Value, store: &Store, depth: usize) -> bool {
-    let Some(resolved) = engine::resolve_node(node, store).filter(|_| depth <= MAX_DEPTH) else {
+pub(crate) fn takes_null(node: &Value, store: &Store, depth: usize) -> bool {
+    let Some(resolved) = engine::resolved(node, store).filter(|_| depth <= MAX_DEPTH) else {
         return false;
     };
     if let Some(constant) = values::child(&resolved, "const") {
@@ -162,8 +163,56 @@ fn empty_fails(rules: &Value, store: &Store) -> bool {
     }
 }
 
+/// A number's `min`, `max` and `step`. An integer above an exclusive bound starts at the next
+/// one, and a multiple at the next multiple, since a browser counts steps from `min`. A decimal
+/// has no next value, so its exclusive bound stays.
+fn range_of(rules: &Value) -> (Option<f64>, Option<f64>, Option<u64>) {
+    let [minimum, maximum, exclusive_minimum, exclusive_maximum, multiple_of] =
+        engine::numbers_of(rules).map(|number| number.and_then(|number| number.as_f64()));
+    let integer = values::string(rules, "type") == Some("integer");
+    let multiple = multiple_of.filter(|multiple| *multiple != 0.0);
+    if exclusive_minimum.is_none() && exclusive_maximum.is_none() && multiple.is_none() && !integer
+    {
+        return (minimum, maximum, None);
+    }
+    let step = integer.then(|| multiple.unwrap_or(1.0));
+    let limit = |bound: Option<f64>, exclusive: Option<f64>, upward: bool| {
+        let towards = if upward { 1.0 } else { -1.0 };
+        let mut limits: Vec<f64> = bound.into_iter().collect();
+        if let Some(exclusive) = exclusive {
+            limits.push(if integer && exclusive.fract() == 0.0 {
+                exclusive + towards
+            } else {
+                exclusive
+            });
+        }
+        let tightest = if upward {
+            limits.iter().copied().reduce(f64::max)
+        } else {
+            limits.iter().copied().reduce(f64::min)
+        }?;
+        Some(match step {
+            None => tightest,
+            // Adding zero turns the -0 that rounding up a negative can give into 0.
+            Some(step) if upward => (tightest / step).ceil() * step + 0.0,
+            Some(step) => (tightest / step).floor() * step + 0.0,
+        })
+    };
+    (
+        limit(minimum, exclusive_minimum, true),
+        limit(maximum, exclusive_maximum, false),
+        step.map(|step| step as u64),
+    )
+}
+
+/// The branch that holds the rules of a nullable node, or none for a node that is not one.
+pub(crate) fn nullable_of(node: &Value, store: &Store) -> Option<Value> {
+    values::list(node, "oneOf")?;
+    non_null_branch(node, store)
+}
+
 pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -> Constraints {
-    let resolved = node.and_then(|node| engine::resolve_node(node, store));
+    let resolved = node.and_then(|node| engine::resolved(node, store));
     let rules = resolved
         .as_ref()
         .and_then(|resolved| non_null_branch(resolved, store));
@@ -189,13 +238,16 @@ pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -
             max_length: number("maxLength").map(|value| value as u64),
             ..Default::default()
         },
-        Some(kind @ ("integer" | "number")) => Constraints {
-            required: is_required,
-            min: number("minimum"),
-            max: number("maximum"),
-            step: (kind == "integer").then_some(1),
-            ..Default::default()
-        },
+        Some("integer" | "number") => {
+            let (min, max, step) = range_of(&rules);
+            Constraints {
+                required: is_required,
+                min,
+                max,
+                step,
+                ..Default::default()
+            }
+        }
         kind => Constraints {
             required: is_required,
             multiple: kind == Some("array"),
@@ -232,8 +284,11 @@ fn collect_objects(
                 required
                     .is_some_and(|required| required.iter().any(|item| item.as_str() == Some(key))),
             );
-            if let Some((resolved, schema)) =
-                engine::resolve_keyed(child, store).filter(|(resolved, _)| is_object_node(resolved))
+            if let Some((resolved, schema)) = engine::resolve_keyed(child, store)
+                .and_then(|(resolved, schema)| {
+                    Some((Arc::new(non_null_branch(&resolved, store)?), schema))
+                })
+                .filter(|(resolved, _)| is_object_node(resolved))
             {
                 let mut path_of = ancestors.to_vec();
                 if let Some(schema) = schema {
@@ -248,6 +303,7 @@ fn collect_objects(
     }
     if let Some((resolved, schema)) = node
         .and_then(|node| engine::resolve_keyed(node, store))
+        .and_then(|(resolved, schema)| Some((Arc::new(non_null_branch(&resolved, store)?), schema)))
         .filter(|(resolved, _)| is_object_node(resolved))
     {
         // A schema's own handle starts on its entry, which is on the way already.
@@ -357,7 +413,9 @@ pub(crate) fn field_keys(node: Option<&Value>, store: &Store) -> Vec<String> {
     let Some(node) = node else {
         return Vec::new();
     };
-    let Some(resolved) = engine::resolve_node(node, store) else {
+    let Some(resolved) =
+        engine::resolved(node, store).and_then(|resolved| non_null_branch(&resolved, store))
+    else {
         return Vec::new();
     };
     let Some(properties) = values::map(&resolved, "properties") else {
@@ -366,9 +424,12 @@ pub(crate) fn field_keys(node: Option<&Value>, store: &Store) -> Vec<String> {
     let keys: Vec<String> = properties.keys().cloned().collect();
     let annotations = engine::annotations_of(node, store, &mut Vec::new());
     let mut first: Vec<String> = Vec::new();
+    let own =
+        values::child(&resolved, "annotations").and_then(|annotations| annotations.get("order"));
     for key in annotations
         .as_ref()
         .and_then(|annotations| annotations.get("order"))
+        .or(own)
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -387,6 +448,20 @@ pub(crate) fn field_keys(node: Option<&Value>, store: &Store) -> Vec<String> {
     rest.sort();
     first.extend(rest);
     first
+}
+
+/// Whether an object takes keys its `properties` do not list: any, for one without `properties`.
+pub(crate) fn allows_other_keys(node: Option<&Value>, store: &Store) -> bool {
+    let Some(rules) = node
+        .and_then(|node| engine::resolved(node, store))
+        .and_then(|resolved| non_null_branch(&resolved, store))
+    else {
+        return false;
+    };
+    !matches!(
+        values::child(&rules, "additionalProperties"),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    ) || values::map(&rules, "properties").is_none()
 }
 
 pub(crate) fn annotations(node: Option<&Value>, store: &Store) -> Map<String, Value> {
@@ -434,6 +509,7 @@ pub(crate) fn render_as(
     Some(
         match values::string(&resolved, "type") {
             Some("string") => match values::string(&resolved, "format") {
+                Some("date") => "date",
                 Some("date-time") => "date-time",
                 Some("semver") => "version",
                 _ => "text",

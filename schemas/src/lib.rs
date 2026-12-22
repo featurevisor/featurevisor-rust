@@ -33,13 +33,19 @@
 mod checks;
 mod derived;
 mod engine;
+mod form_data;
+mod formats;
 mod handle;
 mod issues;
+mod keywords;
 mod messages;
+mod mutations;
 mod paths;
 mod patterns;
+mod reading;
 mod store;
 mod values;
+mod variants;
 mod views;
 
 pub use checks::{CheckFn, CheckInfo, LookupFn, OptionSource, Refinement, SearchFn};
@@ -48,6 +54,7 @@ pub use handle::SchemaHandle;
 pub use issues::{FlattenedIssues, Issue, ParseError, ValidationError, ValidationResult};
 pub use messages::{Message, MessageFn, MessageInfo};
 pub use paths::PathPart;
+pub use views::Progress;
 
 use featurevisor::{Context, EventName, Featurevisor, Unsubscribe};
 use serde::de::DeserializeOwned;
@@ -192,6 +199,58 @@ impl Drop for Core {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Issues in the order a person reads the form, for an error summary or for focusing the first
+/// field with an issue: issues about the whole value first, then by the handle's fields in their
+/// order, depth first, rows by index, with a key the schema does not describe after those it does.
+/// Give it the handle `with_input` makes for the value, when mutations or a choice bring some of
+/// the fields. Issues at one place keep the order they came in. Validation itself promises no
+/// order, since each platform walks a value in its own.
+pub fn order_issues(issues: &[Issue], handle: &SchemaHandle) -> Vec<Issue> {
+    let mut ranked: Vec<(Vec<usize>, usize)> = issues
+        .iter()
+        .enumerate()
+        .map(|(index, issue)| {
+            let mut rank = Vec::with_capacity(issue.path.len());
+            let mut at = Some(handle.clone());
+            for step in &issue.path {
+                match step {
+                    PathPart::Index(index) => {
+                        rank.push(*index);
+                        at = at.map(|at| at.field(&index.to_string()));
+                    }
+                    PathPart::Key(key) => {
+                        let fields = at.as_ref().map(SchemaHandle::fields).unwrap_or_default();
+                        match fields.iter().position(|field| field.name() == *key) {
+                            Some(position) => {
+                                rank.push(position);
+                                at = Some(fields[position].clone());
+                            }
+                            None => {
+                                // Past every field the schema describes, and nothing below it is ordered.
+                                rank.push(usize::MAX);
+                                at = None;
+                            }
+                        }
+                    }
+                }
+            }
+            (rank, index)
+        })
+        .collect();
+    ranked.sort_by(|(first, first_index), (second, second_index)| {
+        let shared = first.len().min(second.len());
+        first[..shared]
+            .cmp(&second[..shared])
+            // A place before the places inside it, and otherwise the order they came in.
+            .then(first.len().cmp(&second.len()))
+            .then(first_index.cmp(second_index))
+    });
+    ranked
+        .into_iter()
+        .map(|(_, index)| issues[index].clone())
+        .collect()
 }
 
 /// Validates against the schemas of a Featurevisor instance's datafile. It
