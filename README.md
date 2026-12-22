@@ -834,7 +834,7 @@ A handle is one schema as an object your code holds: it validates, and describes
 | `subscribe(listener)`                           | A call when a [new datafile](#listen-for-changes) changes the schema                                                       |
 | `key()`, `path()`, `name()`                     | The schema's key, and the field's path and own name                                                                        |
 
-`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. `row(index)` is the handle of one row of a list. A key a path would read otherwise, one that holds a dot or a bracket, is empty or `*`, or is digits that read as an index, is written quoted in brackets, `labels["member.joined"]`, in every path a handle writes: an issue's `field()`, the keys of flattened issues, `reads()`, `dependents()`, `progress()`, constraints and messages. The reader takes such a key back whatever it holds. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
 
 Form libraries validate an empty field by passing no value, and Rust has none apart from `Value::Null`. So a field's handle reads `Value::Null` as the rules read it, as missing, as [Count an empty input as missing](https://featurevisor.com/docs/schemas/#count-an-empty-input-as-missing) says, unless the field says `blank: value`. `sign_up.field("taxId").validate(&Value::Null, None)` passes, `sign_up.field("displayName").validate(&Value::Null, None)` reports `required`, since `signUp` requires a display name, and `sign_up.field("password").validate(&Value::Null, None)` reports `type`, since its `blank: value` keeps null as a value, which is not text. Before the datafile has arrived, or when its target does not deliver the schema, `hash()` is `None`, so a form can wait for it.
 
@@ -898,7 +898,7 @@ sign_up.fields().iter().map(|field| field.path()).collect::<Vec<_>>();
 // ["displayName", "email", "country", "accountType", "address", ...]
 ```
 
-`default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/annotations/#start-a-field-with-a-value). The fields `order` lists come first, and the rest follow in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Schema annotations](https://featurevisor.com/docs/schemas/annotations/) writes them.
+`readOnly` on an object reaches every field inside it, so each field's `annotations()` say `readOnly: true`. `default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/annotations/#start-a-field-with-a-value). The fields `order` lists come first, and the rest follow in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Schema annotations](https://featurevisor.com/docs/schemas/annotations/) writes them.
 
 ### Start a form
 
@@ -977,7 +977,7 @@ progress.required; // ["email", "confirmEmail", "displayName", "country", "accou
 progress.missing;  // ["email", "confirmEmail", "country", "taxId"]
 ```
 
-`progress()` counts the fields that take a value, never an object: a required object's own required fields count, whether it holds a value yet or not. A list with nothing in it is missing, and so is a value, or every item of a list of choices, that is no longer one of the field's choices. Fields come in the order the rules list them, then those other keys bring, and then those the fields hold, by name and rows by index.
+`progress()` counts the fields that take a value, never an object: a required object's own required fields count, whether it holds a value yet or not. A list with nothing in it is missing, and so is a value, or every item of a list of choices, that is no longer one of the field's choices, a list a lookup gives included. Fields come in the order the rules list them, then those other keys bring, and then those the fields hold, by name and rows by index.
 
 ### Validate again at the right time
 
@@ -1047,6 +1047,7 @@ let result = sign_up.validate(&value, None);
 - With an empty path, the check gets the whole value, and runs only when the value has no issue at all. `.reads(["items"])` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns an error or panics gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic per schema and check key says why, with `schemaKey`, `check` and `path` in its details.
 - In the handle of a field, a check's `input` is the field's value. In a view made from the schema's root with `with_input`, it is the whole input with the field's value in its place.
+- A check runs only for a field the value's rules have now, so none runs in a variant the context does not offer. A check that reads its own field across rows, such as a unique email, lists the other rows' fields among each row's `dependents()`.
 - Checks run in order, synchronously, and the checks that reach one place run lookups first and stop at the first that fails, so a typo the first finds is never sent to the service the second asks. `reads()` and `dependents()` list the fields a check or an option source names in `reads`, with the field it checks among their dependents, so a form validates it again when they change.
 
 A check runs once for every row or value its path reaches, one after another, so a list of 1,000 rows calls it 1,000 times. A check that calls a service can keep its answers by value.
@@ -1072,6 +1073,7 @@ let suggestions = city.search("am", None)?;
 ```
 
 - `search` returns choices as `SchemaOption`s. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `can_search()` says whether a field has one.
+- A limit looked up by another field, such as a salary's bounds by role, waits while that field has no value and says nothing, unless `ifMissing` gives a value to use.
 - `lookup` returns what the source says about a value, `Some` with its fields when found, or `None` when there is none. A handle's `lookup(&value, None)` returns the schema's own choice first, then the source's.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
 
@@ -1103,7 +1105,7 @@ let result = sign_up.validate(&value, None);
 
 Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest, and `labels["member.joined"]` is one key, in form data and in `field`. An index has no cap, since the rows read are the rows posted.
 
-Where the schema has mutations, `from_form_data` reads again under a view of what it read, at most 10 times, so the fields a mutation brings for the `context` you pass or for what was posted are read too, such as a variant for business accounts.
+Where the schema has mutations or variants, `from_form_data` reads again under a view of what it read, so each name is found as validating walks to it: every row and every value of an open object under the mutations its own value brings, and a field several variants share by the variant the value chooses, so `0042` stays text for a bank and is 42 for a card. It stops at the first reading it has seen before, and always starts from its own place with no input. Only a box reads a missing answer as `false`: a question that is an `enum` of `true` and `false` stays missing, and an optional object nothing was posted for is absent. The keys of an object that allows any value are read as text.
 
 ### Validate on the server
 
@@ -1138,7 +1140,7 @@ A rule changed in your project reaches the browser and the server at their next 
 
 ### Listen for changes
 
-`subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns an `Unsubscribe` that stops it:
+`subscribe` calls back when the handle's `version()` changes: when a new datafile changes the schema, through a schema it references too, and when a context or sticky change moves an answer its rules read. One that nothing reads, such as a locale, calls nothing, and a datafile that keeps its revision but changes a segment, flag or variable the rules read changes the version too. It returns an `Unsubscribe` that stops it:
 
 ```rust
 let stop = s.get("signUp").field("country").subscribe(|| render_choices());
@@ -1147,6 +1149,8 @@ let stop = s.get("signUp").field("country").subscribe(|| render_choices());
 A datafile whose schema is unchanged calls nothing. `s.close()` stops every listener the instance started and removes its module from the Featurevisor instance.
 
 ### Values in other shapes
+
+An issue about a value of an open object, worded under `"*"`, carries the value's key in `params["key"]`, never over a `key` the issue has of its own.
 
 A value is a `serde_json::Value`, so what is not JSON becomes JSON before it gets here. A struct or a record goes through `serde_json::to_value`, a decimal as whatever its `Serialize` writes, and a symbol or any other key as the text serde writes for it. Two keys that serialize to the same text are the caller's to keep apart, since `serde_json` keeps the later one. An integer too large for a double is read as the double it is, so two that a double cannot tell apart are the same and one beyond what a double holds fails `type`.
 
@@ -1303,7 +1307,7 @@ Useful test options:
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
 - `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
-- A schema spec's assertion can expect `expectedConstraints`, which may name `minItems` and `maxItems` for a list field, and `expectedExcluded`, the fields the view of its value leaves out, each a path of keys and row indexes, `[]` for none. A difference is reported as `missing` and `unexpected` paths. `list --tests --execution-protocol` refuses a spec lint refuses, with its error, and stops.
+- A schema spec's assertion can expect `expectedConstraints`, which may name `minItems` and `maxItems` for a list field, and `expectedExcluded`, the fields the view of its value leaves out, each a path of keys and row indexes, `[]` for none, reached by walking keys and indexes and never by joining them with dots. A difference is reported as `missing` and `unexpected` paths. A spec lint refuses fails each case with that case's own refusals, which the listing gives in `_case.refusal`. `list --tests --execution-protocol` refuses a spec lint refuses, with its error, and stops.
 - `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
 - `--json --pretty` produces an indented JSON report.
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
