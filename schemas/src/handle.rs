@@ -1721,7 +1721,9 @@ impl SchemaHandle {
             validate: engine::compile_node(&field.node, store),
             node: Arc::new(field.node),
             lookup: engine::lookup(field.mpath, field.scopes, list_title, None),
-            required: field.required,
+            // An optional object the input does not hold, or that holds no values once read, asks for
+            // none of its fields, as validating the whole input does not.
+            required: field.required && !(placed && inside.len() > 1 && around.is_none()),
             dependent_on: field.dependent_on,
             around,
             excluded: field.excluded,
