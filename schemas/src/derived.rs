@@ -15,7 +15,7 @@ const MAX_DEPTH: usize = 64;
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
-pub struct Constraints {
+pub struct FieldConstraints {
     /// Whether the object the field sits in requires it, and an empty value fails it.
     #[serde(skip_serializing_if = "is_false")]
     pub required: bool,
@@ -43,7 +43,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-impl Constraints {
+impl FieldConstraints {
     /// The constraints as HTML attributes, only those set, such as `required` and `maxlength`.
     pub fn attributes(&self) -> Vec<(&'static str, String)> {
         let mut attributes = Vec::new();
@@ -230,7 +230,7 @@ pub(crate) fn nullable_of(node: &Value, store: &Store) -> Option<Value> {
     non_null_branch(node, store)
 }
 
-pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -> Constraints {
+pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -> FieldConstraints {
     let resolved = node.and_then(|node| engine::resolved(node, store));
     let rules = resolved
         .as_ref()
@@ -244,14 +244,14 @@ pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -
             .as_ref()
             .map_or(true, |rules| empty_fails(rules, store));
     let Some(rules) = rules else {
-        return Constraints {
+        return FieldConstraints {
             required: is_required,
             ..Default::default()
         };
     };
     let number = |key: &str| values::number(&rules, key).and_then(|number| number.as_f64());
     match values::string(&rules, "type") {
-        Some("string") => Constraints {
+        Some("string") => FieldConstraints {
             required: is_required,
             min_length: number("minLength").map(|value| value as u64),
             max_length: number("maxLength").map(|value| value as u64),
@@ -259,7 +259,7 @@ pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -
         },
         Some("integer" | "number") => {
             let (min, max, step) = range_of(&rules);
-            Constraints {
+            FieldConstraints {
                 required: is_required,
                 min,
                 max,
@@ -267,7 +267,7 @@ pub(crate) fn constraints(node: Option<&Value>, required: bool, store: &Store) -
                 ..Default::default()
             }
         }
-        kind => Constraints {
+        kind => FieldConstraints {
             required: is_required,
             multiple: kind == Some("array"),
             ..Default::default()
@@ -335,7 +335,7 @@ pub(crate) fn field_constraints(
     node: Option<&Value>,
     own: Option<&str>,
     store: &Store,
-) -> BTreeMap<String, Constraints> {
+) -> BTreeMap<String, FieldConstraints> {
     let mut result = BTreeMap::new();
     collect_objects(node, own, store, &mut |path, child, required| {
         result.insert(path.to_string(), constraints(Some(child), required, store));

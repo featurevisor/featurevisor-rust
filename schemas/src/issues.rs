@@ -9,7 +9,7 @@ use std::fmt;
 /// One problem with a value, with what an application needs to word it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[non_exhaustive]
-pub struct Issue {
+pub struct SchemaIssue {
     /// The issue worded, such as `Value at "email" is required.`.
     pub message: String,
     /// Where the issue is in the value: keys and indexes.
@@ -25,7 +25,7 @@ pub struct Issue {
     pub mutation: Option<String>,
 }
 
-impl Issue {
+impl SchemaIssue {
     /// An issue of your own, such as `That email is registered` from a unique index, to
     /// [`order_issues`](crate::order_issues) and [`flatten_issues`] with the ones validating found.
     /// Its schema is empty and its params are too.
@@ -54,7 +54,7 @@ impl Issue {
     }
 }
 
-impl fmt::Display for Issue {
+impl fmt::Display for SchemaIssue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.path.is_empty() {
             write!(formatter, "{}: ", self.field())?;
@@ -76,7 +76,7 @@ pub struct FlattenedIssues {
 
 impl FlattenedIssues {
     /// The messages of any list of issues, by field.
-    pub fn of(issues: &[Issue]) -> Self {
+    fn of(issues: &[SchemaIssue]) -> Self {
         let mut flattened = Self::default();
         for issue in issues {
             if issue.path.is_empty() {
@@ -95,7 +95,7 @@ impl FlattenedIssues {
 
 /// The messages of any list of issues by field, such as those validating found with your own,
 /// in the shape of Zod's flattenError.
-pub fn flatten_issues(issues: &[Issue]) -> FlattenedIssues {
+pub fn flatten_issues(issues: &[SchemaIssue]) -> FlattenedIssues {
     FlattenedIssues::of(issues)
 }
 
@@ -215,9 +215,9 @@ impl RenderAs {
 /// What validating a value found: its issues, none when it passes.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
-pub struct ValidationResult {
+pub struct SchemaResult {
     /// The issues found, in the order the rules and checks reported them.
-    pub issues: Vec<Issue>,
+    pub issues: Vec<SchemaIssue>,
     read: Read,
 }
 
@@ -233,8 +233,8 @@ pub(crate) enum Read {
     Absent,
 }
 
-impl ValidationResult {
-    pub(crate) fn new(issues: Vec<Issue>, read: Read) -> Self {
+impl SchemaResult {
+    pub(crate) fn new(issues: Vec<SchemaIssue>, read: Read) -> Self {
         Self { issues, read }
     }
 
@@ -259,7 +259,7 @@ impl ValidationResult {
     }
 
     /// The issues by field, for showing them next to inputs or in an error response.
-    pub fn flatten(&self) -> FlattenedIssues {
+    pub fn flattened(&self) -> FlattenedIssues {
         FlattenedIssues::of(&self.issues)
     }
 }
@@ -267,21 +267,21 @@ impl ValidationResult {
 /// A value that failed its schema, with the issues found.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-pub struct ValidationError {
+pub struct SchemaError {
     /// The schema's key.
     pub schema: String,
     /// The issues found.
-    pub issues: Vec<Issue>,
+    pub issues: Vec<SchemaIssue>,
 }
 
-impl ValidationError {
+impl SchemaError {
     /// The issues by field, for showing them next to inputs or in an error response.
-    pub fn flatten(&self) -> FlattenedIssues {
+    pub fn flattened(&self) -> FlattenedIssues {
         FlattenedIssues::of(&self.issues)
     }
 }
 
-impl fmt::Display for ValidationError {
+impl fmt::Display for SchemaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = if self.issues.len() == 1 {
             "1 issue".to_string()
@@ -296,7 +296,7 @@ impl fmt::Display for ValidationError {
     }
 }
 
-impl std::error::Error for ValidationError {}
+impl std::error::Error for SchemaError {}
 
 /// Why [`parse`](crate::SchemaHandle::parse) gave no value: the value failed its schema, or
 /// passed it but does not deserialize into the type asked for.
@@ -304,7 +304,7 @@ impl std::error::Error for ValidationError {}
 #[non_exhaustive]
 pub enum ParseError {
     /// The value failed its schema.
-    Invalid(ValidationError),
+    Invalid(SchemaError),
     /// The value passed its schema but is not the type asked for.
     Deserialize(serde_json::Error),
 }
@@ -327,8 +327,8 @@ impl std::error::Error for ParseError {
     }
 }
 
-impl From<ValidationError> for ParseError {
-    fn from(error: ValidationError) -> Self {
+impl From<SchemaError> for ParseError {
+    fn from(error: SchemaError) -> Self {
         Self::Invalid(error)
     }
 }

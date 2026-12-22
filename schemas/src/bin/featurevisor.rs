@@ -4,11 +4,11 @@
 use clap::Parser;
 use featurevisor::cli::{register_schema_validator, run, Cli, SchemaChecked};
 use featurevisor::Featurevisor;
-use featurevisor_schemas::{Constraints, PathPart, SchemaHandle, Schemas};
+use featurevisor_schemas::{FieldConstraints, PathPart, SchemaHandle, Schemas};
 use serde_json::{json, Map, Value};
 
 /// What a spec's constraints are called, the ones the rules set only. A whole number is written as one.
-fn constraints_map(constraints: &Constraints) -> Value {
+fn constraints_map(constraints: &FieldConstraints) -> Value {
     let number = |value: f64| {
         if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
             json!(value as i64)
@@ -51,7 +51,7 @@ fn constraints_at(view: &SchemaHandle, path: &Value) -> Value {
     };
     let Some(last) = path.last() else {
         // An object has no constraints of its own, only its fields have.
-        return if view.render_as().as_deref() == Some("object") {
+        return if view.render_as() == Some("object") {
             json!({})
         } else {
             constraints_map(&view.constraints())

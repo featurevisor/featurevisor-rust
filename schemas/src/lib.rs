@@ -49,15 +49,15 @@ mod variants;
 mod views;
 
 pub use checks::{CheckFn, CheckInfo, LookupFn, OptionSource, Refinement, SearchFn};
-pub use derived::{Constraints, SchemaOption};
+pub use derived::{FieldConstraints, SchemaOption};
 pub use handle::SchemaHandle;
 pub use issues::{
-    flatten_issues, FlattenedIssues, Issue, IssueCode, ParseError, RenderAs, ValidationError,
-    ValidationResult,
+    flatten_issues, FlattenedIssues, IssueCode, ParseError, RenderAs, SchemaError, SchemaIssue,
+    SchemaResult,
 };
 pub use messages::{Message, MessageFn, MessageInfo};
 pub use paths::PathPart;
-pub use views::Progress;
+pub use views::SchemaProgress;
 
 use featurevisor::{Context, EventName, Featurevisor, Unsubscribe};
 use serde::de::DeserializeOwned;
@@ -68,7 +68,7 @@ use std::sync::{Arc, Mutex};
 use store::Store;
 
 /// Words an issue, or returns None to keep the chosen message.
-pub type Translator = Arc<dyn Fn(&Issue, &MessageInfo) -> Option<String> + Send + Sync>;
+pub type Translator = Arc<dyn Fn(&SchemaIssue, &MessageInfo) -> Option<String> + Send + Sync>;
 
 /// What a check in code, a search or a lookup returns when it cannot answer, which reports `refineError`.
 pub type CheckError = Box<dyn std::error::Error + Send + Sync>;
@@ -98,7 +98,7 @@ impl SchemasOptions {
     /// Words every issue, such as through the application's translations.
     pub fn translate(
         mut self,
-        translate: impl Fn(&Issue, &MessageInfo) -> Option<String> + Send + Sync + 'static,
+        translate: impl Fn(&SchemaIssue, &MessageInfo) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.translate = Some(Arc::new(translate));
         self
@@ -246,7 +246,7 @@ impl Drop for Core {
 /// Give it the handle `with_input` makes for the value, when mutations or a choice bring some of
 /// the fields. Issues at one place keep the order they came in. Validation itself promises no
 /// order, since each platform walks a value in its own.
-pub fn order_issues(issues: &[Issue], handle: &SchemaHandle) -> Vec<Issue> {
+pub fn order_issues(issues: &[SchemaIssue], handle: &SchemaHandle) -> Vec<SchemaIssue> {
     // The fields of each place, listed once however many issues are about it.
     let mut listed: HashMap<Vec<PathPart>, Vec<SchemaHandle>> = HashMap::new();
     let mut ranked: Vec<(Vec<usize>, usize)> = issues
@@ -375,12 +375,7 @@ impl Schemas {
     }
 
     /// Validates a value against a schema. A context given is merged over the instance's.
-    pub fn validate(
-        &self,
-        key: &str,
-        value: &Value,
-        context: Option<&Context>,
-    ) -> ValidationResult {
+    pub fn validate(&self, key: &str, value: &Value, context: Option<&Context>) -> SchemaResult {
         self.get(key).validate(value, context)
     }
 

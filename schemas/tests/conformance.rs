@@ -4,7 +4,7 @@
 use featurevisor::{
     create_featurevisor, AttributeValue, Context, DatafileInput, FeaturevisorOptions,
 };
-use featurevisor_schemas::{Constraints, Issue, SchemaOption, Schemas};
+use featurevisor_schemas::{FieldConstraints, SchemaIssue, SchemaOption, Schemas};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ fn canonical(value: &Value) -> String {
     }
 }
 
-fn portable(issue: &Issue, message: bool) -> String {
+fn portable(issue: &SchemaIssue, message: bool) -> String {
     let mut fields = Map::new();
     fields.insert("code".into(), Value::from(issue.code.as_str()));
     fields.insert("path".into(), serde_json::to_value(&issue.path).unwrap());
@@ -239,7 +239,7 @@ fn a_built_datafile_validates_as_javascript_does() {
         written.sort();
         assert_eq!(written, wanted, "{} {}", case["schema"], case["value"]);
         assert_eq!(
-            canonical(&serde_json::to_value(result.flatten()).unwrap()),
+            canonical(&serde_json::to_value(result.flattened()).unwrap()),
             canonical(&case["flattened"]),
             "{} {}",
             case["schema"],
@@ -248,7 +248,7 @@ fn a_built_datafile_validates_as_javascript_does() {
     }
 }
 
-fn constraints_json(value: &Constraints) -> Value {
+fn constraints_json(value: &FieldConstraints) -> Value {
     let mut fields = Map::new();
     if value.required {
         fields.insert("required".into(), json!(true));
@@ -409,7 +409,7 @@ fn a_built_datafile_describes_fields_as_javascript_does() {
             canonical(&Value::Object(handle.annotations())),
             canonical(&wanted["annotations"]),
         );
-        let (constraints, options) = if handle.render_as().as_deref() == Some("object") {
+        let (constraints, options) = if handle.render_as() == Some("object") {
             (
                 Value::Object(
                     handle
@@ -581,7 +581,7 @@ fn a_built_datafile_merges_orders_and_translates_as_javascript_does() {
         let handle = schemas.get(case["schema"].as_str().unwrap());
         let mut issues = Vec::new();
         for extra in case["extra"].as_array().unwrap() {
-            issues.push(Issue::new(
+            issues.push(SchemaIssue::new(
                 path_of(&extra["path"]),
                 extra["code"].as_str().unwrap(),
                 extra["message"].as_str().unwrap(),

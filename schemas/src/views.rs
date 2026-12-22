@@ -1129,7 +1129,7 @@ pub(crate) fn place_indexes(dependent: &str, changed: &str, indexes: &[usize]) -
 /// What a form has yet to fill: every field required now, and those of them without a value.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
-pub struct Progress {
+pub struct SchemaProgress {
     /// Every field required now, by dots with each row's index, in the order the rules list them.
     pub required: Vec<String>,
     /// Those of them without a value.
@@ -1144,7 +1144,7 @@ pub(crate) fn progress_of(
     value: &Value,
     adjust: Adjust<'_>,
     store: &Store,
-) -> Progress {
+) -> SchemaProgress {
     #[allow(clippy::too_many_arguments)]
     fn visit(
         current: &Value,
@@ -1154,7 +1154,7 @@ pub(crate) fn progress_of(
         hops: usize,
         adjust: Adjust<'_>,
         store: &Store,
-        result: &mut Progress,
+        result: &mut SchemaProgress,
     ) {
         let mut resolved = adjust(current, Some(value)).rules.into_value();
         let mut followed: Vec<String> = seen.to_vec();
@@ -1241,7 +1241,7 @@ pub(crate) fn progress_of(
             }
         }
     }
-    let mut result = Progress::default();
+    let mut result = SchemaProgress::default();
     visit(node, "", value, &[], 0, adjust, store, &mut result);
     result
 }

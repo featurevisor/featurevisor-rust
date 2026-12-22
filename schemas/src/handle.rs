@@ -1,17 +1,17 @@
 //! A schema's handle, or a field's.
 
 use crate::checks::{CheckFn, CheckInfo, LookupFn, OptionSource};
-use crate::derived::{self, Constraints, SchemaOption};
+use crate::derived::{self, FieldConstraints, SchemaOption};
 use crate::engine::{self, Followed, Matcher, Position, Run, Validator};
 use crate::form_data;
-use crate::issues::{Issue, ParseError, Read, ValidationError, ValidationResult};
+use crate::issues::{ParseError, Read, SchemaError, SchemaIssue, SchemaResult};
 use crate::keywords::Reader;
 use crate::messages::{self, Lookup, MessageInfo, Sources};
 use crate::paths::{self, PathPart, Step};
 use crate::reading::Reading;
 use crate::store::{self, Store, Walk};
 use crate::values;
-use crate::views::{self, Adjust, Progress};
+use crate::views::{self, Adjust, SchemaProgress};
 use crate::{CheckError, Core, HandleOptions};
 use featurevisor::{Context, EvaluationReason, PackageAnswer};
 use serde::de::DeserializeOwned;
@@ -212,7 +212,7 @@ impl SchemaHandle {
     /// Validates a value. Checks in code run in order, after the rules.
     /// A context given is merged over the instance's. `value` on the result gives the
     /// value as the rules read it.
-    pub fn validate(&self, value: &Value, context: Option<&Context>) -> ValidationResult {
+    pub fn validate(&self, value: &Value, context: Option<&Context>) -> SchemaResult {
         // The rules answer in the schema's evaluation, which modules see through every
         // phase, and checks in code run after it.
         let (rule_issues, located, sources, judged) = self.answered(value, context);
@@ -223,7 +223,7 @@ impl SchemaHandle {
         };
         // The value as the rules read it, which is only built for one that passes.
         let Some(located) = located.filter(|_| !checks.is_empty()) else {
-            return ValidationResult::new(rule_issues, judged);
+            return SchemaResult::new(rule_issues, judged);
         };
         let store = self.store();
         let sources = &sources;
@@ -309,7 +309,7 @@ impl SchemaHandle {
                 }
             }
         }
-        ValidationResult::new(issues, judged)
+        SchemaResult::new(issues, judged)
     }
 
     /// Validates the value against the schema's rules in the schema's evaluation, as an
@@ -323,7 +323,7 @@ impl SchemaHandle {
         &self,
         value: &Value,
         given: Option<&Context>,
-    ) -> (Vec<Issue>, Option<Located>, Sources, Read) {
+    ) -> (Vec<SchemaIssue>, Option<Located>, Sources, Read) {
         let store = self.store();
         let merged = self.context_for(given);
         let mut ran = None;
@@ -464,7 +464,7 @@ impl SchemaHandle {
             return T::deserialize(result.value(value).unwrap_or(&Value::Null))
                 .map_err(ParseError::Deserialize);
         }
-        Err(ParseError::from(ValidationError {
+        Err(ParseError::from(SchemaError {
             schema: self.inner.key.clone(),
             issues: result.issues,
         }))
@@ -590,11 +590,11 @@ impl SchemaHandle {
     /// and context, inside the objects and rows the input holds, by dots with each row's index, and
     /// those of them without a value. It describes, and validates nothing. Without an input, the
     /// fields the value itself requires, all missing.
-    pub fn progress(&self) -> Progress {
-        self.derive("progress", Progress::default(), false, |_| {
+    pub fn progress(&self) -> SchemaProgress {
+        self.derive("progress", SchemaProgress::default(), false, |_| {
             let store = self.store();
             let Some(root) = store.node(&self.inner.key) else {
-                return Progress::default();
+                return SchemaProgress::default();
             };
             let view = self.inner.view.as_deref();
             store.read(
@@ -616,7 +616,7 @@ impl SchemaHandle {
                     let Some(field) =
                         store::locate(store, &root, &self.inner.steps, None, walk.as_ref())
                     else {
-                        return Progress::default();
+                        return SchemaProgress::default();
                     };
                     let value = if view.is_some() {
                         field.value.unwrap_or(Value::Null)
@@ -678,7 +678,7 @@ impl SchemaHandle {
             values = next;
         }
         values.unwrap_or_else(|| {
-            if self.render_as().as_deref() == Some("object") {
+            if self.render_as() == Some("object") {
                 Value::Object(Map::new())
             } else {
                 Value::Null
@@ -719,7 +719,7 @@ impl SchemaHandle {
             return None;
         }
         let render_as = self.render_as();
-        if let (Some("list"), Some(Value::Array(rows))) = (render_as.as_deref(), &given) {
+        if let (Some("list"), Some(Value::Array(rows))) = (render_as, &given) {
             return Some(Value::Array(
                 rows.iter()
                     .enumerate()
@@ -735,9 +735,7 @@ impl SchemaHandle {
                     .collect(),
             ));
         }
-        if render_as.as_deref() != Some("object")
-            || given.as_ref().is_some_and(|given| !given.is_object())
-        {
+        if render_as != Some("object") || given.as_ref().is_some_and(|given| !given.is_object()) {
             return given;
         }
         let mut found = Map::new();
@@ -837,18 +835,23 @@ impl SchemaHandle {
     }
 
     /// The HTML validation attributes its rules imply, with required from the object it sits in.
-    pub fn constraints(&self) -> Constraints {
-        self.derive("constraints", Constraints::default(), true, |described| {
-            derived::constraints(
-                described.map(|described| &*described.node),
-                described.is_some_and(|described| described.required),
-                self.store(),
-            )
-        })
+    pub fn constraints(&self) -> FieldConstraints {
+        self.derive(
+            "constraints",
+            FieldConstraints::default(),
+            true,
+            |described| {
+                derived::constraints(
+                    described.map(|described| &*described.node),
+                    described.is_some_and(|described| described.required),
+                    self.store(),
+                )
+            },
+        )
     }
 
     /// An object's fields' constraints by dot path, such as `address.city`.
-    pub fn field_constraints(&self) -> BTreeMap<String, Constraints> {
+    pub fn field_constraints(&self) -> BTreeMap<String, FieldConstraints> {
         self.derive("fieldConstraints", BTreeMap::new(), true, |described| {
             derived::field_constraints(
                 described.map(|described| &*described.node),
@@ -892,15 +895,20 @@ impl SchemaHandle {
     }
 
     /// What the rules say the field renders as, such as `text`, `select` or `date-time`, or None for a oneOf of shapes.
-    pub fn render_as(&self) -> Option<String> {
-        self.derive("render_as", None, true, |described| {
+    pub fn render_as(&self) -> Option<&'static str> {
+        let kind: Option<String> = self.derive("render_as", None, true, |described| {
             derived::render_as(
                 described.map(|described| &*described.node),
                 self.store(),
                 0,
                 &[],
             )
-        })
+        });
+        let kind = kind?;
+        crate::RenderAs::ALL
+            .iter()
+            .copied()
+            .find(|known| *known == kind)
     }
 
     /// Whether an option source suggests choices for this field.
@@ -1470,7 +1478,7 @@ impl SchemaHandle {
         result
     }
 
-    fn root_rule_issues(&self, input: &Value, given: Option<&Context>) -> Vec<Issue> {
+    fn root_rule_issues(&self, input: &Value, given: Option<&Context>) -> Vec<SchemaIssue> {
         let store = self.store();
         let Some((_, validate)) = store.resolve(&self.inner.key) else {
             return Vec::new();
@@ -1490,7 +1498,7 @@ impl SchemaHandle {
         code: &str,
         check: &Check,
         path: Vec<PathPart>,
-    ) -> Vec<Issue> {
+    ) -> Vec<SchemaIssue> {
         let store = self.store();
         let found = &located.lookup;
         let field = store::locate(
@@ -1785,8 +1793,8 @@ fn expand<'a>(
 fn is_blocked(
     target: &[PathPart],
     check: &Check,
-    rule_issues: &[Issue],
-    read_issues: &[Issue],
+    rule_issues: &[SchemaIssue],
+    read_issues: &[SchemaIssue],
 ) -> bool {
     rule_issues
         .iter()

@@ -1,7 +1,7 @@
 //! Compiles schema nodes, as the datafile holds them, into validators: the port of the JavaScript package's engine.
 
 use crate::formats;
-use crate::issues::Issue;
+use crate::issues::SchemaIssue;
 use crate::keywords::{self, Reader};
 use crate::messages::{self, Lookup, Scope, Sources};
 use crate::mutations::{self, matched};
@@ -29,7 +29,7 @@ pub(crate) struct Run<'a> {
     pub sources: &'a Sources,
     pub translate: Option<&'a Translator>,
     pub store: &'a Store,
-    pub issues: Vec<Issue>,
+    pub issues: Vec<SchemaIssue>,
     pub trial: bool,
     pub failed: bool,
     // The paths of the issues of shape found so far, which hold back the issues entries that read them.
@@ -414,7 +414,7 @@ pub(crate) fn report(
         params.insert("title".into(), Value::String(title.clone()));
     }
     let message = messages::choose(code, &params, &path, &found, run.sources, own);
-    run.issues.push(Issue {
+    run.issues.push(SchemaIssue {
         message,
         path,
         code: code.to_string(),

@@ -56,7 +56,7 @@ fn valid() -> Value {
     json!({ "username": "ada", "password": "long enough", "confirm": "long enough" })
 }
 
-fn codes(issues: &[featurevisor_schemas::Issue]) -> Vec<&str> {
+fn codes(issues: &[featurevisor_schemas::SchemaIssue]) -> Vec<&str> {
     issues.iter().map(|issue| issue.code.as_str()).collect()
 }
 
@@ -95,7 +95,7 @@ fn gives_the_context_a_module_adds_to_mutations_issue_entries_and_views_as_it_gi
         ..Default::default()
     });
     let s = Schemas::new(&f);
-    let at = |issues: &[featurevisor_schemas::Issue]| {
+    let at = |issues: &[featurevisor_schemas::SchemaIssue]| {
         issues
             .iter()
             .map(|issue| {
@@ -175,7 +175,7 @@ fn validates_json_values_and_parses_into_a_type() {
             assert_eq!(error.schema, "signUp");
             assert_eq!(error.to_string(), "signUp: 2 issues. Username is required.");
             assert_eq!(
-                error.flatten().field_errors["password"],
+                error.flattened().field_errors["password"],
                 [r#"Value at "password" must be at least 8 characters long (got 1)."#]
             );
         }
@@ -198,7 +198,7 @@ fn validates_json_values_and_parses_into_a_type() {
                 "params": { "key": "username", "title": "Username" }, "schema": "signUp" })
     );
     assert_eq!(
-        serde_json::to_value(schemas.validate("signUp", &valid(), None).flatten()).unwrap(),
+        serde_json::to_value(schemas.validate("signUp", &valid(), None).flattened()).unwrap(),
         json!({ "formErrors": [], "fieldErrors": {} })
     );
 }
@@ -810,7 +810,7 @@ fn serialises_issues_flattened_issues_constraints_options_and_progress_as_javasc
         ])
     );
     assert_eq!(
-        serde_json::to_value(result.flatten()).unwrap(),
+        serde_json::to_value(result.flattened()).unwrap(),
         json!({
             "formErrors": [],
             "fieldErrors": {
@@ -849,16 +849,24 @@ fn serialises_issues_flattened_issues_constraints_options_and_progress_as_javasc
 
 #[test]
 fn flattens_and_orders_a_list_of_issues_that_holds_ones_of_your_own() {
-    use featurevisor_schemas::{flatten_issues, order_issues, Issue, IssueCode};
+    use featurevisor_schemas::{flatten_issues, order_issues, IssueCode, SchemaIssue};
     let (f, _) = instance();
     let schemas = Schemas::new(&f);
     let sign_up = schemas.get("signUp");
     let mut issues = sign_up.validate(&json!({}), None).issues;
     assert_eq!(issues[0].code, IssueCode::REQUIRED);
     let given = issues.len();
-    issues.push(Issue::new(["city"], "taken", "That city is registered"));
-    issues.push(Issue::new(["username"], "taken", "That name is registered"));
-    issues.push(Issue::new(Vec::<&str>::new(), "busy", "Try again"));
+    issues.push(SchemaIssue::new(
+        ["city"],
+        "taken",
+        "That city is registered",
+    ));
+    issues.push(SchemaIssue::new(
+        ["username"],
+        "taken",
+        "That name is registered",
+    ));
+    issues.push(SchemaIssue::new(Vec::<&str>::new(), "busy", "Try again"));
     let ordered = order_issues(&issues, &sign_up);
     let flat = flatten_issues(&ordered);
     assert_eq!(flat.form_errors, vec!["Try again".to_string()]);
@@ -879,15 +887,9 @@ fn names_codes_and_render_kinds_as_constants() {
     let (f, _) = instance();
     let schemas = Schemas::new(&f);
     let sign_up = schemas.get("signUp");
-    assert_eq!(sign_up.render_as().as_deref(), Some(RenderAs::OBJECT));
-    assert_eq!(
-        sign_up.field("country").render_as().as_deref(),
-        Some(RenderAs::SELECT)
-    );
-    assert_eq!(
-        sign_up.field("tags").render_as().as_deref(),
-        Some(RenderAs::LIST)
-    );
+    assert_eq!(sign_up.render_as(), Some(RenderAs::OBJECT));
+    assert_eq!(sign_up.field("country").render_as(), Some(RenderAs::SELECT));
+    assert_eq!(sign_up.field("tags").render_as(), Some(RenderAs::LIST));
     let missing = schemas.validate("nope", &json!({}), None);
     assert_eq!(missing.issues[0].code, IssueCode::SCHEMA_NOT_FOUND);
 }

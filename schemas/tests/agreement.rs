@@ -3,7 +3,7 @@
 //! `scripts/generate-schemas-agreement-conformance.mjs`, to run it instead.
 
 use featurevisor::{create_featurevisor, DatafileInput, FeaturevisorOptions, LogLevel};
-use featurevisor_schemas::{Constraints, SchemaOption, Schemas};
+use featurevisor_schemas::{FieldConstraints, SchemaOption, Schemas};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -27,7 +27,7 @@ fn canonical(value: &Value) -> String {
     }
 }
 
-fn constraints_json(value: &Constraints) -> Value {
+fn constraints_json(value: &FieldConstraints) -> Value {
     let mut fields = Map::new();
     if value.required {
         fields.insert("required".into(), json!(true));
@@ -168,7 +168,7 @@ fn check(case: &Value) -> Result<(), String> {
         }
         for (path, wanted) in expected["fields"].as_object().into_iter().flatten() {
             let field = view.field(path);
-            let (constraints, options) = if field.render_as().as_deref() == Some("object") {
+            let (constraints, options) = if field.render_as() == Some("object") {
                 (
                     Value::Object(
                         field
