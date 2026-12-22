@@ -1159,13 +1159,16 @@ fn a_built_datafile_runs_checks_in_code_as_javascript_does() {
         }
         for source in case["optionSources"].as_array().unwrap() {
             let key = source["key"].as_str().unwrap().to_string();
-            let finds = source["finds"] == true;
             let (seen, name) = (Arc::clone(&asked), key.clone());
-            let mut option =
-                OptionSource::new(key, source["path"].as_str().unwrap()).lookup(move |value, _| {
+            let option = OptionSource::new(key, source["path"].as_str().unwrap());
+            // One that says nothing of finding only searches.
+            let mut option = match source["finds"].as_bool() {
+                None => option.search(|_, _| Ok(Vec::new())),
+                Some(finds) => option.lookup(move |value, _| {
                     told(&seen, &name, value);
                     Ok(finds.then(Map::new))
-                });
+                }),
+            };
             if source.get("reads").is_some() {
                 option = option.reads(texts(&source["reads"]));
             }
@@ -1212,6 +1215,10 @@ fn a_built_datafile_runs_checks_in_code_as_javascript_does() {
             .collect();
         wanted.sort();
         check("asked", format!("{seen:?}"), format!("{wanted:?}"));
+        let (mut reads, mut wanted) = (handle.reads(), texts(&case["reads"]));
+        reads.sort();
+        wanted.sort();
+        check("reads", format!("{reads:?}"), format!("{wanted:?}"));
         for (path, dependents) in case["dependents"].as_object().unwrap() {
             check(
                 path,
@@ -1219,6 +1226,66 @@ fn a_built_datafile_runs_checks_in_code_as_javascript_does() {
                 canonical(dependents),
             );
         }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// What validating a value reports of schemas, as the fixture records it, sorted.
+fn sorted_canonical(values: &[Value]) -> Vec<String> {
+    let mut texts: Vec<String> = values.iter().map(canonical).collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn a_built_datafile_reports_diagnostics_as_javascript_does() {
+    let (_, expected) = built();
+    let section = &expected["diagnostics"];
+    let cases = section["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    let mut failures: Vec<String> = Vec::new();
+    for case in cases {
+        let key = case["schema"].as_str().unwrap();
+        let told = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let reported = Arc::clone(&told);
+        let f = create_featurevisor(FeaturevisorOptions {
+            datafile: Some(DatafileInput::Json(section["first"].to_string())),
+            context: Some(context_of(&section["context"])),
+            log_level: Some(featurevisor::LogLevel::Debug),
+            on_diagnostic: Some(Arc::new(move |diagnostic| {
+                if diagnostic.code.starts_with("schema_") {
+                    reported.lock().unwrap().push(json!({
+                        "level": diagnostic.level,
+                        "code": diagnostic.code,
+                        "details": diagnostic.details,
+                    }));
+                }
+            })),
+            ..Default::default()
+        });
+        let schemas = Schemas::new(&f);
+        let mut check = |what: &str, actual: Vec<String>, wanted: &Value| {
+            let wanted = sorted_canonical(wanted.as_array().unwrap());
+            if actual != wanted {
+                failures.push(format!("{key} {what}: {actual:?}\n  expected: {wanted:?}"));
+            }
+        };
+        let validate = || {
+            told.lock().unwrap().clear();
+            let result = schemas.validate(key, &case["value"], None);
+            (sorted_canonical(&told.lock().unwrap()), result)
+        };
+        let (first, result) = validate();
+        check("first", first, &case["first"]);
+        let issues: Vec<Value> = result
+            .issues
+            .iter()
+            .map(|issue| serde_json::to_value(issue).unwrap())
+            .collect();
+        check("issues", sorted_canonical(&issues), &case["issues"]);
+        check("again", validate().0, &case["again"]);
+        assert!(f.set_datafile(DatafileInput::Json(section["second"].to_string()), false));
+        check("renewed", validate().0, &case["renewed"]);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

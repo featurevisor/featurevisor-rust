@@ -31,6 +31,7 @@
 //! ```
 
 mod checks;
+mod dependents;
 mod derived;
 mod engine;
 mod form_data;

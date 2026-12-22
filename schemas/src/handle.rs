@@ -1,6 +1,7 @@
 //! A schema's handle, or a field's.
 
 use crate::checks::{CheckAnswer, CheckFn, CheckInfo, LookupFn, OptionSource};
+use crate::dependents::{canonical_read, dependents_of, place_dependent, Dependents};
 use crate::derived::{self, FieldConstraints, SchemaOption};
 use crate::engine::{self, Followed, Matcher, Position, Run, Validator};
 use crate::form_data;
@@ -19,6 +20,7 @@ use serde_json::{Map, Value};
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -92,6 +94,13 @@ struct Check {
     reads: Vec<Vec<Step>>,
 }
 
+/// The field a check or an option source is for, and what it says it reads.
+struct CheckPath {
+    target: String,
+    steps: Vec<Step>,
+    reads: Vec<Vec<Step>>,
+}
+
 /// Where a field sits, and how its value is read there.
 #[derive(Clone)]
 struct Located {
@@ -159,6 +168,8 @@ struct HandleInner {
     handles: Mutex<HashMap<String, SchemaHandle>>,
     compiled: Mutex<FieldCache>,
     memo: Mutex<Memo>,
+    /// The paths of the checks in `options`, read when first needed.
+    check_paths: OnceLock<Vec<CheckPath>>,
 }
 
 /// A schema's handle, or a field's. Everything it does reads the current
@@ -204,6 +215,7 @@ impl SchemaHandle {
                 steps,
                 path,
                 view,
+                check_paths: OnceLock::new(),
                 handles: Mutex::new(HashMap::new()),
                 compiled: Mutex::new(None),
                 memo: Mutex::default(),
@@ -600,38 +612,44 @@ impl SchemaHandle {
         let mut own = self.derive("reads", Vec::new(), false, |now, _| {
             views::reads_of(self.written(&now.edition).as_deref(), &now.edition)
         });
-        for (read, _) in self.check_reads() {
-            if !own.contains(&read) {
-                own.push(read);
+        for check in self.check_paths() {
+            for steps in &check.reads {
+                let read = canonical_read(steps);
+                if !own.contains(&read) {
+                    own.push(read);
+                }
             }
         }
         own
     }
 
-    /// What the checks of the schema's handle read, each beside the field it checks, as canonical paths.
-    fn check_reads(&self) -> Vec<(String, String)> {
+    /// The paths of the checks of the schema's handle, read once per handle.
+    fn check_paths(&self) -> &[CheckPath] {
         if !self.inner.steps.is_empty() {
-            return Vec::new();
+            return &[];
         }
-        let options = &self.inner.options;
-        let owners = options
-            .option_sources
-            .iter()
-            .map(|source| (&source.path, &source.read_paths))
-            .chain(
-                options
-                    .refine
-                    .iter()
-                    .map(|refinement| (&refinement.path, &refinement.read_paths)),
-            );
-        let mut found = Vec::new();
-        for (path, reads) in owners {
-            let target = views::canonical_read(&paths::parse(path));
-            for read in reads {
-                found.push((views::canonical_read(&paths::parse(read)), target.clone()));
-            }
-        }
-        found
+        self.inner.check_paths.get_or_init(|| {
+            let options = &self.inner.options;
+            options
+                .option_sources
+                .iter()
+                .map(|source| (&source.path, &source.read_paths))
+                .chain(
+                    options
+                        .refine
+                        .iter()
+                        .map(|refinement| (&refinement.path, &refinement.read_paths)),
+                )
+                .map(|(path, reads)| {
+                    let steps = paths::parse(path);
+                    CheckPath {
+                        target: paths::format(&steps),
+                        steps,
+                        reads: reads.iter().map(|read| paths::parse(read)).collect(),
+                    }
+                })
+                .collect()
+        })
     }
 
     /// The hash the build wrote for the schema, which names the rules that answer, or none when
@@ -661,79 +679,73 @@ impl SchemaHandle {
     /// The fields, relative to this handle, whose rules read the field at `path`, so a form
     /// validates them again when it changes: where a mutation's or an issue entry's conditions
     /// read it, the fields that mutation changes and the field that entry reports at, matching
-    /// now or not. A row's path, such as `items.2.room`, gives that row's fields, `items.2.price`.
-    /// A change inside a value changes what contains it, and one to a group or a list changes
-    /// everything inside it, so what reads around the path and what reads inside it are
-    /// dependents too, bar the fields at or inside the path.
+    /// now or not. A field told of what is inside it, such as a list whose items may not repeat,
+    /// is one of what is inside. A row's path, such as `items.2.room`, gives that row's fields,
+    /// `items.2.price`. A change inside a value changes what contains it, and one to a group or a
+    /// list changes everything inside it, so what reads around the path and what reads inside it
+    /// are dependents too, bar the fields at or inside the path. The fields of checks in code and
+    /// option sources come last.
     pub fn dependents(&self, path: &str) -> Vec<String> {
         let own = paths::parse(path);
         // No form holds a field so deep, so a path a request makes up costs nothing.
         if own.len() > paths::MAX_PATH_STEPS {
             return Vec::new();
         }
-        let index = self.derive("dependents", BTreeMap::new(), false, |now, _| {
-            views::dependents_of(self.written(&now.edition).as_deref(), &now.edition)
+        let known: Arc<Dependents> = self.derive("dependents", Arc::default(), false, |now, _| {
+            Arc::new(dependents_of(
+                self.written(&now.edition).as_deref(),
+                &now.edition,
+            ))
         });
         let now = self.store().moment();
         let general =
             store::with_open_keys(&now.edition, self.written(&now.edition).as_deref(), &own);
-        let read = views::canonical_read(&general);
-        let mut found: Vec<String> = index
-            .get(&read)
-            .into_iter()
-            .flatten()
-            .map(|dependent| views::place_dependent(dependent, &read, &own))
+        let mut list = named_by(&known.index, &own, &general);
+        // What a check in code or an option source reads makes its field one to validate again,
+        // named as the check names it. One that reads its own field across rows or keys, such
+        // as a unique email, makes the fields of the others dependents. A check can name any
+        // one row or key, which a schema's rules cannot, so its paths are compared by step.
+        let checks = self.check_paths();
+        if checks.is_empty() {
+            return list;
+        }
+        let changed: Vec<Vec<Step>> = list.iter().map(|path| paths::parse(path)).collect();
+        let reached: Vec<Vec<Step>> = named_by(&known.reaching, &own, &general)
+            .iter()
+            .map(|path| paths::parse(path))
             .collect();
-        // What a check in code or an option source reads makes its field one to validate again. A
-        // check reads every row its reads name, so its field stays every row's, and one that reads
-        // its own field across rows, such as a unique email, makes the other rows' fields dependents.
-        let checks = self.check_reads();
-        let checked = |key: &str, found: &mut Vec<String>| {
-            for (at, target) in &checks {
-                if at == key && (target != key || target.contains("[]")) {
-                    found.push(target.clone());
-                }
-            }
+        // A check also waits while a field it reads, or its own, is malformed, so what changes
+        // the rules there changes its answer.
+        let waits_for = |steps: &[Step]| {
+            changed
+                .iter()
+                .any(|field| field.len() >= steps.len() && meets(steps, field))
+                || reached.iter().any(|field| meets(steps, field))
         };
-        checked(&read, &mut found);
-        // A change inside what a rule reads changes what it reads, so what reads around this field
-        // is a dependent too, the nearest first and never the whole value. Only the prefixes are
-        // looked up, not the whole index.
-        let mut around = Vec::new();
-        for length in (1..own.len()).rev() {
-            let key = views::canonical_read(&general[..length]);
-            for dependent in index.get(&key).into_iter().flatten() {
-                around.push(views::place_dependent(dependent, &key, &own));
+        // Asked for every row or key at once, the field of the others is the field itself.
+        let others = own
+            .iter()
+            .any(|step| matches!(step, Step::Items | Step::Values))
+            .then(|| canonical_read(&general));
+        let mut listed: HashSet<String> = list.iter().cloned().collect();
+        for check in checks {
+            if listed.contains(&check.target)
+                || (check.steps.starts_with(&own) && others.as_ref() != Some(&check.target))
+            {
+                continue;
             }
-            checked(&key, &mut around);
-        }
-        // A change here changes everything inside it, so what reads a field inside is a dependent
-        // too. Both leave out the fields at or inside this one, which validating it covers.
-        let canonical = paths::parse(&read);
-        let within = |inner: &str| {
-            inner.len() > read.len()
-                && inner.starts_with(&read)
-                && matches!(inner.as_bytes()[read.len()], b'.' | b'[')
-                && paths::parse(inner).starts_with(&canonical)
-        };
-        let mut inner = Vec::new();
-        for (key, dependents) in index.iter().filter(|(key, _)| within(key)) {
-            for dependent in dependents {
-                inner.push(views::place_dependent(dependent, key, &own));
+            if check
+                .reads
+                .iter()
+                .any(|read| meets(read, &own) || waits_for(read))
+                || (check.steps.len() < own.len() && meets(&check.steps, &own))
+                || waits_for(&check.steps)
+            {
+                listed.insert(check.target.clone());
+                list.push(check.target.clone());
             }
         }
-        for (key, _) in checks.iter().filter(|(key, _)| within(key)) {
-            checked(key, &mut inner);
-        }
-        for dependent in around.into_iter().chain(inner) {
-            if !paths::parse(&dependent).starts_with(&own) {
-                found.push(dependent);
-            }
-        }
-        // Once each, where it first appears.
-        let mut listed = HashSet::new();
-        found.retain(|dependent| listed.insert(dependent.clone()));
-        found
+        list
     }
 
     /// Every field required now, relative to this handle, under the mutations that match its input
@@ -2291,6 +2303,64 @@ fn step_reaches(step: &Step, own: &Step) -> bool {
         Step::Key(key) => matches!(own, Step::Key(own) if own == key),
         Step::Index(index) => matches!(own, Step::Index(own) if own == index),
     }
+}
+
+/// Whether steps lead to, around or inside what others do, where [] is every index and * every key.
+fn meets(steps: &[Step], others: &[Step]) -> bool {
+    steps
+        .iter()
+        .zip(others)
+        .all(|(step, other)| step_reaches(step, other) || step_reaches(other, step))
+}
+
+/// What an index names for a change at a path, once each, placed by the path's rows and keys.
+/// `general` is the path with * for the keys an open object does not list.
+fn named_by(index: &BTreeMap<String, Vec<String>>, own: &[Step], general: &[Step]) -> Vec<String> {
+    let read = canonical_read(general);
+    let at = |key: &str, targets: &[String], into: &mut Vec<String>| {
+        let steps = paths::parse(key);
+        into.extend(
+            targets
+                .iter()
+                .map(|dependent| place_dependent(dependent, &steps, own)),
+        );
+    };
+    let looked_up = |key: &str, into: &mut Vec<String>| {
+        if let Some(targets) = index.get(key) {
+            at(key, targets, into);
+        }
+    };
+    let mut named = Vec::new();
+    looked_up(&read, &mut named);
+    let own_text = paths::format(own);
+    named.retain(|dependent| *dependent != own_text);
+    // A change inside what a rule reads changes what it reads, so what reads around this field is
+    // a dependent too, the nearest first and never the whole value. Only the prefixes are looked
+    // up, not the whole index.
+    let mut others = Vec::new();
+    for length in (1..own.len()).rev() {
+        looked_up(&canonical_read(&general[..length]), &mut others);
+    }
+    // A change here changes everything inside it, so what reads a field inside is a dependent
+    // too. Both leave out the fields at or inside this one, which validating it covers.
+    let canonical = paths::parse(&read);
+    for (key, targets) in index
+        .range::<str, _>((Bound::Excluded(read.as_str()), Bound::Unbounded))
+        .take_while(|(key, _)| key.starts_with(&read))
+    {
+        if key[read.len()..].starts_with(['.', '[']) && paths::parse(key).starts_with(&canonical) {
+            at(key, targets, &mut others);
+        }
+    }
+    named.extend(
+        others
+            .into_iter()
+            .filter(|dependent| !paths::parse(dependent).starts_with(own)),
+    );
+    // Once each, where it first appears.
+    let mut listed = HashSet::new();
+    named.retain(|dependent| listed.insert(dependent.clone()));
+    named
 }
 
 /// The concrete paths a check's steps reach in a value, with the value at each.
