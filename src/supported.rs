@@ -48,9 +48,10 @@ fn unknown_key<'a>(
     known: fn(&str) -> bool,
     own: Option<&str>,
 ) -> Option<&'a str> {
-    record
-        .keys()
-        .map(String::as_str)
+    // In order of code points, whatever order the map keeps, so every SDK names the same key.
+    let mut keys: Vec<&str> = record.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys.into_iter()
         .find(|key| Some(*key) != own && !known(key))
 }
 
@@ -64,11 +65,9 @@ fn reader_of<'a>(record: &'a Map<String, JsonValue>, readers: Option<&Readers>) 
 }
 
 fn keys(record: &Map<String, JsonValue>) -> String {
-    record
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(",")
+    let mut keys: Vec<&str> = record.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys.join(",")
 }
 
 /// The first construct in `conditions` this SDK does not know, described for a
