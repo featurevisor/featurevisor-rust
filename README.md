@@ -989,6 +989,8 @@ sign_up.dependents("email"); // ["confirmEmail", "displayName"]
 sign_up.dependents("invites.2.admin"); // ["invites.2.name"]
 ```
 
+A change to a field also changes what it sits in, and a change to a group or a list changes everything inside it. So a check that reads `lines` is a dependent of `lines.0.qty`, and a rule that asks whether `other` exists is one of `other.city`, since filling the city in is what makes the group exist. A form that saves a whole group, or removes a row, needs the fields that read what is inside too. `dependents` gives what reads the path itself, then what reads around it, the nearest group first, then what reads inside it, and leaves out the fields at or inside the path, since validating the path covers them. For `invites.0`, a check for a unique email across rows still gives `invites[].email`, since it names the other rows, and a dependent such as `invites.0.name` is left out. The fields of an object its parent always requires do not list each other, since the object is there whatever they hold.
+
 The rules can change while a form is open too. `version()` changes when the same value could validate otherwise: with a datafile that changes the schema, and with what the context or the sticky values its rules read now answer, such as a limit your application fetched late. It holds the schema's hash and a digest of those answers, never the context, so a language switch changes nothing:
 
 ```rust
@@ -1048,6 +1050,7 @@ let result = sign_up.validate(&value, None);
 - Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns an error or panics gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic per schema and check key says why, with `schemaKey`, `check` and `path` in its details.
 - In the handle of a field, a check's `input` is the field's value. In a view made from the schema's root with `with_input`, it is the whole input with the field's value in its place.
 - A check runs only for a field the value's rules have now, so none runs in a variant the context does not offer. A check that reads its own field across rows, such as a unique email, lists the other rows' fields among each row's `dependents()`.
+- A field's handle runs a check with `reads` only when every field it reads is inside that field, since the handle holds nothing else. A check of `emergencyContacts` that reads `emergencyContacts[].primary` runs on `sign_up.field("emergencyContacts")`. On the handle of one row, `[]` names the other rows, so it does not. A check that reads another field runs on the schema's handle, and on a field's handle from `with_input`, which holds the whole input.
 - Checks run in order, synchronously, and the checks that reach one place run lookups first and stop at the first that fails, so a typo the first finds is never sent to the service the second asks. `reads()` and `dependents()` list the fields a check or an option source names in `reads`, with the field it checks among their dependents, so a form validates it again when they change.
 
 A check runs once for every row or value its path reaches, one after another, so a list of 1,000 rows calls it 1,000 times. A check that calls a service can keep its answers by value.
