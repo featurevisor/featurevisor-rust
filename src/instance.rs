@@ -2154,7 +2154,7 @@ struct EntityDependencies {
 fn visit_conditions(value: &JsonValue, output: &mut EntityDependencies) {
     match value {
         JsonValue::String(raw) if raw != "*" => {
-            if matches!(raw.trim_start().chars().next(), Some('{' | '[' | '"')) {
+            if crate::helpers::is_json_text(raw) {
                 if let Ok(value) = serde_json::from_str::<JsonValue>(raw) {
                     visit_conditions(&value, output);
                 }

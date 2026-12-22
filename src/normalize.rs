@@ -110,7 +110,7 @@ const INVALID: &str = "__featurevisor_invalid_conditions";
 /// rewrites it, so an empty object stays one.
 fn parse(value: Value, kind: &str, key: &str, found: &mut Found) -> Value {
     let parsed = match value.as_str() {
-        Some(raw) if matches!(raw.trim_start().chars().next(), Some('{' | '[' | '"')) => {
+        Some(raw) if crate::helpers::is_json_text(raw) => {
             parse_text(raw, kind, key, &mut found.errors)
         }
         _ => value,

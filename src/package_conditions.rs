@@ -137,12 +137,7 @@ impl PackageCache {
     /// JSON text parsed once per text for the current datafile, until the cache
     /// holds its bound of texts and starts over. Text that does not parse is
     /// reported on every call, as JavaScript does, and never kept.
-    fn text(
-        &self,
-        text: &str,
-        trimmed: &str,
-        options: &EvaluateOptions,
-    ) -> Option<Arc<PackageText>> {
+    fn text(&self, text: &str, options: &EvaluateOptions) -> Option<Arc<PackageText>> {
         if let Some(parsed) = self
             .texts
             .read()
@@ -151,7 +146,7 @@ impl PackageCache {
         {
             return Some(Arc::clone(parsed));
         }
-        match serde_json::from_str::<JsonValue>(trimmed) {
+        match serde_json::from_str::<JsonValue>(text) {
             Ok(parsed) => {
                 let parsed = Arc::new(PackageText {
                     parsed,
@@ -247,8 +242,8 @@ pub(crate) fn matches(
     let text;
     let conditions = match conditions {
         // Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
-        JsonValue::String(raw) if raw.trim_start().starts_with(['{', '[', '"']) => {
-            let Some(parsed) = cache.text(raw, raw.trim_start(), options) else {
+        JsonValue::String(raw) if crate::helpers::is_json_text(raw) => {
+            let Some(parsed) = cache.text(raw, options) else {
                 return Ok(false);
             };
             if let Some((construct, report)) = parsed.unsupported(readers, kind, key) {
