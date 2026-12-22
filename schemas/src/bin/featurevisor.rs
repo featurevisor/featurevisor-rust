@@ -4,7 +4,7 @@
 use clap::Parser;
 use featurevisor::cli::{register_schema_validator, run, Cli, SchemaChecked};
 use featurevisor::Featurevisor;
-use featurevisor_schemas::{FieldConstraints, PathPart, SchemaHandle, Schemas};
+use featurevisor_schemas::{FieldConstraints, PathPart, SchemaHandle, SchemaIssue, Schemas};
 use serde_json::{json, Map, Value};
 
 /// What a spec's constraints are called, the ones the rules set only. A whole number is written as one.
@@ -51,22 +51,16 @@ fn constraints_map(constraints: &FieldConstraints) -> Value {
     Value::Object(found)
 }
 
-/// A field path written from its steps, never by joining them with dots: a key is quoted in
-/// brackets so it reads as that one key whatever it holds, and an index follows a dot.
+/// A field path of keys and indexes as a handle writes it, never joined with dots by hand.
 fn field_path(steps: &[Value]) -> String {
-    let mut text = String::new();
-    for step in steps {
-        match step.as_str() {
-            Some(key) => text.push_str(&format!("[{}]", json!(key))),
-            None => {
-                if !text.is_empty() {
-                    text.push('.');
-                }
-                text.push_str(&step.to_string());
-            }
-        }
-    }
-    text
+    let path = steps
+        .iter()
+        .map(|step| match step.as_str() {
+            Some(key) => PathPart::Key(key.to_string()),
+            None => PathPart::Index(step.as_u64().unwrap_or_default() as usize),
+        })
+        .collect::<Vec<_>>();
+    SchemaIssue::new(path, "", "").field()
 }
 
 /// A field's constraints as a form reads them from a view: the object holding it lists them by
@@ -84,29 +78,17 @@ fn constraints_at(view: &SchemaHandle, path: &Value) -> Value {
         };
     };
     // A row's own place has no constraints of its own.
-    let Some(name) = last.as_str() else {
+    if !last.is_string() {
         return json!({});
-    };
+    }
     let parent = if path.len() > 1 {
         view.field(&field_path(&path[..path.len() - 1]))
     } else {
         view.clone()
     };
-    // How a handle writes the key: quoted where a path would read it otherwise.
-    let reads_as_index = name == "0"
-        || (name.len() <= 9
-            && !name.starts_with('0')
-            && !name.is_empty()
-            && name.bytes().all(|byte| byte.is_ascii_digit()));
-    let written =
-        if name.is_empty() || name == "*" || name.contains(['.', '[', ']']) || reads_as_index {
-            format!("[{}]", json!(name))
-        } else {
-            name.to_string()
-        };
     parent
         .field_constraints()
-        .get(&written)
+        .get(&field_path(std::slice::from_ref(last)))
         .map_or_else(|| json!({}), constraints_map)
 }
 

@@ -536,11 +536,6 @@ impl SchemaHandle {
         }))
     }
 
-    /// The handle of one row of a list, such as `row(2)` for `items.2`.
-    pub fn row(&self, index: usize) -> SchemaHandle {
-        self.field(&index.to_string())
-    }
-
     /// The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`.
     pub fn field(&self, path: &str) -> SchemaHandle {
         self.handle(path.to_string(), || paths::parse(path))

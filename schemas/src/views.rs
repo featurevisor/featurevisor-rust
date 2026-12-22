@@ -628,7 +628,18 @@ pub(crate) fn inputs_of(conditions: &Value, found: &mut dyn FnMut(&str)) {
     }
 }
 
-/// A field path joined as `reads_of` writes them: dots between keys, and `[]` after a list.
+/// A dot path, as conditions and entries write the fields they read, from a node's path, written as
+/// `field` takes paths, a key quoted where a path would read it otherwise.
+fn join_dots(at: &str, path: &str) -> String {
+    if path.is_empty() {
+        return at.to_string();
+    }
+    path.split('.')
+        .fold(at.to_string(), |joined, key| join_key(&joined, key))
+}
+
+/// A path relative to a node joined to the node's, as `reads_of` writes them: dots between keys, and
+/// none before `[]` or a key quoted in brackets. An empty path is the node's own.
 fn join_read(at: &str, path: &str) -> String {
     if at.is_empty() || path.is_empty() || path.starts_with('[') {
         format!("{at}{path}")
@@ -640,17 +651,6 @@ fn join_read(at: &str, path: &str) -> String {
 /// A path with a key after it, quoted where a path would read the key otherwise.
 fn join_key(at: &str, key: &str) -> String {
     crate::paths::join_key(at, key)
-}
-
-/// A path relative to a node, which may be the node's own or start at its items, joined to the node's.
-fn placed(at: &str, path: &str) -> String {
-    if path.is_empty() {
-        at.to_string()
-    } else if path.starts_with('[') {
-        format!("{at}{path}")
-    } else {
-        join_read(at, path)
-    }
 }
 
 /// The part of a node that a mutation's operation writes.
@@ -715,7 +715,7 @@ fn written_by(operation: &Value, node: &Value, store: &Store) -> Written {
         match (path[index].as_str(), next) {
             (Some("properties"), Some(Value::String(name))) => {
                 owner = Some(at.clone());
-                at = placed(&at, name);
+                at = join_key(&at, name);
                 before = before.and_then(|before| {
                     down(&before, &|node| {
                         values::child(values::child(node, "properties")?, name)
@@ -799,7 +799,7 @@ pub(crate) fn writes_of<'n>(node: &'n Value, store: &Store) -> Vec<Write<'n>> {
 /// The object around the field an operation writes into, whose fields a lookup there reads.
 fn owner_of(at: &str, written: &Written, owner: Option<&str>) -> Option<String> {
     match &written.owner {
-        Some(own) => Some(placed(at, own)),
+        Some(own) => Some(join_read(at, own)),
         None => owner.map(str::to_string),
     }
 }
@@ -829,7 +829,7 @@ pub(crate) fn reads_of(node: Option<&Value>, store: &Store) -> Vec<String> {
             for keyword in read_keywords(current) {
                 let mut found = Vec::new();
                 inputs_of_source(&current[keyword], &mut |path| {
-                    found.push(join_read(owner, path))
+                    found.push(join_dots(owner, path))
                 });
                 for read in found {
                     add(read, reads);
@@ -844,7 +844,7 @@ pub(crate) fn reads_of(node: Option<&Value>, store: &Store) -> Vec<String> {
                         .get("conditions")
                         .filter(|_| entry.is_object())
                         .unwrap_or(&Value::Null),
-                    &mut |path| found.push(join_read(at, path)),
+                    &mut |path| found.push(join_dots(at, path)),
                 );
                 for read in found {
                     add(read, reads);
@@ -856,7 +856,7 @@ pub(crate) fn reads_of(node: Option<&Value>, store: &Store) -> Vec<String> {
             let written = &write.written;
             visit(
                 &written.part,
-                &placed(at, &written.at),
+                &join_read(at, &written.at),
                 seen,
                 owner_of(at, written, owner).as_deref(),
                 store,
@@ -974,7 +974,7 @@ fn changed_fields(
             // A change to one use of a schema comes after the schema's own, so it undoes those too.
             for (from, node) in &written.past {
                 for write in writes_of(node, store) {
-                    if &placed(from, &write.written.at) == at
+                    if &join_read(from, &write.written.at) == at
                         && write.written.rest.first().and_then(Value::as_str) == Some(keyword)
                     {
                         if let Some(value) = values::child(write.operation, "value") {
@@ -984,7 +984,7 @@ fn changed_fields(
                 }
             }
         }
-        return names.iter().map(|name| placed(at, name)).collect();
+        return names.iter().map(|name| join_key(at, name)).collect();
     }
     if at.is_empty() {
         Vec::new()
@@ -1120,7 +1120,7 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
             for keyword in read_keywords(current) {
                 let mut found = Vec::new();
                 inputs_of_source(&current[keyword], &mut |path| {
-                    found.push(join_read(owner, path))
+                    found.push(join_dots(owner, path))
                 });
                 for read in found {
                     state.add(&read, at);
@@ -1146,11 +1146,11 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
             let mut paths = Vec::new();
             inputs_of(
                 values::child(write.mutation, "conditions").unwrap_or(&Value::Null),
-                &mut |path| paths.push(join_read(at, path)),
+                &mut |path| paths.push(join_dots(at, path)),
             );
             for path in paths {
                 for field in &fields {
-                    let target = placed(at, field);
+                    let target = join_read(at, field);
                     state.add(&path, &target);
                     if excludes {
                         state.hides.push((path.clone(), target));
@@ -1160,7 +1160,7 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
             // What it writes reads once the mutation matches, as what the node holds does.
             visit(
                 &written.part,
-                &placed(at, &written.at),
+                &join_read(at, &written.at),
                 seen,
                 owner_of(at, written, owner).as_deref(),
                 store,
@@ -1172,19 +1172,19 @@ pub(crate) fn dependents_of(node: Option<&Value>, store: &Store) -> BTreeMap<Str
                 continue;
             }
             let target = match values::string(entry, "path") {
-                Some(path) => join_read(at, path),
+                Some(path) => join_dots(at, path),
                 None => at.to_string(),
             };
             let mut reads = Vec::new();
             inputs_of(
                 values::child(entry, "conditions").unwrap_or(&Value::Null),
-                &mut |path| reads.push(join_read(at, path)),
+                &mut |path| reads.push(join_dots(at, path)),
             );
             for param in values::map(entry, "params")
                 .into_iter()
                 .flat_map(Map::values)
             {
-                inputs_of_source(param, &mut |path| reads.push(join_read(at, path)));
+                inputs_of_source(param, &mut |path| reads.push(join_dots(at, path)));
             }
             state.entries.push((reads, target));
         }
