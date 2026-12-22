@@ -737,22 +737,22 @@ Every issue has a `message`, a `path` of object keys and array indices, the `cod
 
 Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
 
-| Code                                   | Raised when                                                                          |
-| -------------------------------------- | ------------------------------------------------------------------------------------ |
-| `type`                                 | The value has another type                                                           |
-| `const`, `enum`                        | The value is not one allowed                                                         |
-| `minimum`, `maximum`                   | A number is out of range                                                             |
-| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                   |
-| `multipleOf`                           | An integer is not a whole multiple                                                   |
-| `minLength`, `maxLength`               | A string is too short or too long                                                    |
-| `pattern`, `format`                    | A string has the wrong shape                                                         |
-| `minItems`, `maxItems`                 | An array has too few or too many items                                               |
-| `uniqueItems`                          | An array repeats an item                                                             |
-| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                                  |
-| `oneOf`                                | No branch matches, or more than one does                                             |
-| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                |
+| Code                                   | Raised when                                                                                |
+| -------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `type`                                 | The value has another type                                                                 |
+| `const`, `enum`                        | The value is not one allowed                                                               |
+| `minimum`, `maximum`                   | A number is out of range                                                                   |
+| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                         |
+| `multipleOf`                           | An integer is not a whole multiple                                                         |
+| `minLength`, `maxLength`               | A string is too short or too long                                                          |
+| `pattern`, `format`                    | A string has the wrong shape                                                               |
+| `minItems`, `maxItems`                 | An array has too few or too many items                                                     |
+| `uniqueItems`                          | An array repeats an item                                                                   |
+| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                                        |
+| `oneOf`                                | No branch matches, or more than one does                                                   |
+| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                      |
 | `refineError`                          | A check in code fails with an error, a limit has no value, or the schema cannot be applied |
-| `schemaNotFound`                       | The datafile has no such schema or field                                             |
+| `schemaNotFound`                       | The datafile has no such schema or field                                                   |
 
 A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about. `required` carries `dependentOn` in its params when another key [brings it](https://featurevisor.com/docs/schemas/#require-keys-together).
 
@@ -783,26 +783,26 @@ let sign_up = s.get("signUp");
 
 A handle is one schema as an object your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. It is stable, and reads the current datafile whenever it is used, so keep one for the life of the service.
 
-| Member                                          | What it is                                                                                                   |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `validate`, `is_valid`, `parse`                 | As on `s`, without the key                                                                                   |
-| `field(path)`                                   | The handle of one field, such as `field("displayName")`                                                      |
-| `fields()`                                      | An object's fields' handles, in [order](#read-annotations), each with its `name()`                           |
-| `constraints()`, `field_constraints()`          | HTML validation attributes, by field path from `field_constraints()`, [below](#read-constraints-and-choices) |
-| `options()`, `field_options()`, `option(value)` | Its choices, by field path from `field_options()`, and one choice by value                                   |
-| `render_as()`                                   | What its rules say the field renders as, such as `Some("select")`                                            |
-| `annotations()`                                 | Its [annotations](#read-annotations)                                                                         |
-| `with_input(&input, context)`                   | The same handle with an [input](#follow-the-values-typed-so-far)                                             |
-| `starting_values(saved, context)`               | The values [a form starts with](#start-a-form)                                                               |
-| `from_form_data(data)`                          | A value read from [form data](#read-form-data)                                                               |
-| `excluded()`                                    | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                       |
-| `payload()`                                     | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                             |
-| `progress()`                                    | The fields required now, and those [without a value](#show-what-is-left)                                     |
-| `reads()`                                       | The fields its rules' conditions read                                                                        |
-| `dependents(path)`                              | The fields to [validate again](#validate-again-at-the-right-time) when one changes                           |
+| Member                                          | What it is                                                                                                                 |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `validate`, `is_valid`, `parse`                 | As on `s`, without the key                                                                                                 |
+| `field(path)`                                   | The handle of one field, such as `field("displayName")`                                                                    |
+| `fields()`                                      | An object's fields' handles, in [order](#read-annotations), each with its `name()`                                         |
+| `constraints()`, `field_constraints()`          | HTML validation attributes, by field path from `field_constraints()`, [below](#read-constraints-and-choices)               |
+| `options()`, `field_options()`, `option(value)` | Its choices, by field path from `field_options()`, and one choice by value                                                 |
+| `render_as()`                                   | What its rules say the field renders as, such as `Some("select")`                                                          |
+| `annotations()`                                 | Its [annotations](#read-annotations)                                                                                       |
+| `with_input(&input, context)`                   | The same handle with an [input](#follow-the-values-typed-so-far)                                                           |
+| `starting_values(saved, context)`               | The values [a form starts with](#start-a-form)                                                                             |
+| `from_form_data(data)`                          | A value read from [form data](#read-form-data)                                                                             |
+| `excluded()`                                    | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                     |
+| `payload()`                                     | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                           |
+| `progress()`                                    | The fields required now, and those [without a value](#show-what-is-left)                                                   |
+| `reads()`                                       | The fields its rules' conditions read                                                                                      |
+| `dependents(path)`                              | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                         |
 | `version()`, `hash()`                           | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time), and the schema's hash |
-| `subscribe(listener)`                           | A call when a [new datafile](#listen-for-changes) changes the schema                                         |
-| `key()`, `path()`, `name()`                     | The schema's key, and the field's path and own name                                                          |
+| `subscribe(listener)`                           | A call when a [new datafile](#listen-for-changes) changes the schema                                                       |
+| `key()`, `path()`, `name()`                     | The schema's key, and the field's path and own name                                                                        |
 
 `field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
 
